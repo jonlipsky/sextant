@@ -1456,6 +1456,11 @@ public sealed partial class SnapshotService : IDisposable
             _metrics.RecordQueuedEnsureStarted(seq);
             EnsureLeaseHeld();
 
+            if (ensureIntent is not null
+                && ReadCatalog(conn => new BranchIntentStore(conn).Get(ensureIntent.Id))
+                    is { State: "settled", Outcome: "coalesced" } replaced)
+                return CoalescedEnsureResult(replaced, hash);
+
             // From its turn on, this ensure can no longer be superseded. Locate mode retains linked handovers
             // on every branch; remote mode converges through its durable refresh marker instead.
             AdvanceTicket? supersededBy = null;
@@ -1470,6 +1475,7 @@ public sealed partial class SnapshotService : IDisposable
                         supersededBy = successor;
                 }
             }
+
             if (ticket is not null)
                 await ticket.Persisted.ConfigureAwait(false);
             if (!NeedsBranchConvergence(request))
@@ -1533,6 +1539,22 @@ public sealed partial class SnapshotService : IDisposable
             var production = StartProduction(request, hash, job.Id, existed, principal, seq, isRefresh: false);
             return await production.ConfigureAwait(false);
         }
+    }
+
+    private EnsureSnapshotResult CoalescedEnsureResult(BranchIntent intent, string hash)
+    {
+        var job = new SnapshotJobStore(_conn).GetJobByIdentity(hash);
+        return new EnsureSnapshotResult
+        {
+            JobId = job?.Id,
+            IdentityHash = hash,
+            Status = SnapshotJobStatus.Coalesced,
+            AdmissionId = intent.AdmissionId,
+            ReplacedByAdmissionId = intent.ReplacedByAdmissionId,
+            Reason = intent.ReplacedByAdmissionId is { } replacement
+                ? $"coalesced by admission {replacement}"
+                : "coalesced"
+        };
     }
 
     // Terminal-attach step, run under the write gate: registers (or attaches to) the identity's durable job and,

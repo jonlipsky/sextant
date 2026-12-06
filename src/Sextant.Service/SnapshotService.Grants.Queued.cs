@@ -67,7 +67,8 @@ public sealed partial class SnapshotService
 
     // The branch intent an ensure admission resolved to (issue #273, D2): its own queued sequence, or the sequence of the
     // identical earlier ensure it shares, with that intent's public admission id.
-    private readonly record struct EnsureAdmissionOutcome(long Seq, string? AdmissionId)
+    private readonly record struct EnsureAdmissionOutcome(
+        long Seq, string? AdmissionId, IReadOnlyList<string>? CoalescedKinds = null)
     {
         public bool SharedWith(long seq) => Seq != seq;
     }
@@ -76,10 +77,7 @@ public sealed partial class SnapshotService
     private sealed record EnsureShareCandidate(Task<EnsureAdmissionOutcome> Admission, Func<bool> Live);
 
     // Records the queued ensure and, for a branch-moving remote ensure, its intent and following refresh, in one catalog
-    // transaction. Issue #273 (D2): when an identical earlier ensure is still live, the same transaction first decides
-    // whether a LIVE request shares it: only while that ensure's intent is the branch's newest (only its own following
-    // refresh may follow it). Otherwise this ensure is admitted on its own and runs after every intervening intent.
-    // The decision is stored by its effect: a share admits no intent, and an admitted intent always takes its own turn.
+    // transaction. A new advance intent coalesces only replaceable unclaimed intents at its branch tail.
     private EnsureAdmissionOutcome PersistQueuedEnsure(
         long seq, EnsureSnapshotRequest request, string hash, AuditCaller principal, long admittedAt,
         bool bestEffort = false, string? admissionId = null,
@@ -90,8 +88,9 @@ public sealed partial class SnapshotService
             var outcome = GrantWrite(conn =>
             {
                 var convergence = NeedsBranchConvergence(request);
-                // The share decision is made here, once, for a live request: a share admits nothing, so a replayed
-                // queued ensure (durable, so never a share) always takes its own turn and nothing re-derives it.
+                var coalescedKinds = new List<string>();
+                // The share decision is made here, once, for a live request: a share admits nothing. Replay already has
+                // its durable intent and must not coalesce older work as though it were a new admission.
                 if (convergence && shareWithSeq is long target && target != seq && (shareLive?.Invoke() ?? true))
                 {
                     var shareIntents = new BranchIntentStore(conn);
@@ -127,16 +126,24 @@ public sealed partial class SnapshotService
                         ?? snapshots.EnsureRepository(request.RepositoryRemoteUrl, admittedAt);
                     var intents = new BranchIntentStore(conn);
                     var ensureIntent = intents.GetByQueuedEnsureId(seq);
+                    var isNewIntent = ensureIntent is null;
                     ensureIntent ??= intents.Admit(repository, request.BranchName ?? "main", "ensure", seq, admissionId,
                         JsonSerializer.Serialize(request, ServiceJson.Options), admittedAt);
                     admitted = ensureIntent.AdmissionId;
+                    if (isNewIntent)
+                    {
+                        var replaced = CoalesceReplaceableTail(conn, ensureIntent, admitted!, admittedAt);
+                        coalescedKinds.AddRange(replaced.Select(intent => intent.Kind));
+                    }
                     AdmitFollowingRefresh(conn, ensureIntent);
                 }
                 onAdmitted?.Invoke();
-                return new EnsureAdmissionOutcome(seq, admitted);
+                return new EnsureAdmissionOutcome(seq, admitted, coalescedKinds);
             }, synchronizeQueuedMetrics: true);
             if (outcome.SharedWith(seq))
                 return outcome;
+            foreach (var kind in outcome.CoalescedKinds ?? [])
+                _metrics.RecordBranchIntentCoalesced(kind);
             if (NeedsBranchConvergence(request))
                 WakeBranchIntentForQueuedEnsure(seq);
             ProgressForTesting?.Invoke();
@@ -162,6 +169,69 @@ public sealed partial class SnapshotService
             return;
         var refresh = new BranchIntentStore(conn).AdmitFollowingRefresh(ensureIntent, Guid.NewGuid().ToString("N"));
         new PendingRefreshStore(conn).Admit(refresh.RepositoryId, refresh.Branch, refresh.AdmissionId!, refresh.AdmittedAt);
+    }
+
+    private IReadOnlyList<BranchIntent> CoalesceReplaceableTail(
+        Microsoft.Data.Sqlite.SqliteConnection conn, BranchIntent newIntent, string replacingAdmissionId, long now)
+    {
+        var replaced = new BranchIntentStore(conn).CoalesceTailBefore(
+            newIntent.RepositoryId, newIntent.Branch, newIntent.Id, replacingAdmissionId, now, CanReplaceIntent);
+        var refreshes = new PendingRefreshStore(conn);
+        foreach (var intent in replaced)
+        {
+            if (intent.Kind == "refresh")
+            {
+                if (intent.AdmissionId is null || !refreshes.DeleteUnclaimed(intent.AdmissionId))
+                    throw new InvalidOperationException($"Coalesced refresh intent {intent.Id} has no unclaimed marker.");
+                continue;
+            }
+
+            if (intent.QueuedEnsureId is not long seq)
+                throw new InvalidOperationException($"Coalesced ensure intent {intent.Id} has no queued ensure id.");
+            if (ReadQueuedRow(conn, seq) is not { } row)
+                continue;
+
+            var request = TryReadQueuedRequest(row)
+                ?? throw new InvalidOperationException($"Coalesced ensure {seq} has an unusable request payload.");
+            var jobs = new SnapshotJobStore(conn);
+            if (jobs.GetJobByIdentity(row.IdentityHash) is null)
+            {
+                var jobId = _jobIds.ForRegistration(
+                    row.IdentityHash, request.RepositoryRemoteUrl, request.CommitSha, request.BranchName);
+                var (job, _) = jobs.EnsureJob(
+                    row.IdentityHash, request.RepositoryRemoteUrl, request.CommitSha, request.BranchName, jobId);
+                jobs.MarkCoalesced(job.Id, replacingAdmissionId);
+            }
+            using var delete = conn.CreateCommand();
+            delete.CommandText = "DELETE FROM queued_ensures WHERE seq = @seq;";
+            delete.Parameters.AddWithValue("@seq", seq);
+            delete.ExecuteNonQuery();
+        }
+        return replaced;
+    }
+
+    private static bool CanReplaceIntent(BranchIntent intent)
+    {
+        if (intent.Kind == "refresh")
+            return true;
+        if (intent.Kind != "ensure" || intent.PayloadJson is null)
+            return false;
+        try
+        {
+            var request = JsonSerializer.Deserialize<EnsureSnapshotRequest>(intent.PayloadJson, ServiceJson.Options);
+            return request is not null
+                && !request.SuppressesBranchUpdate
+                && (request.BranchUpdate is null
+                    || string.Equals(request.BranchUpdate, BranchUpdateMode.Advance, StringComparison.OrdinalIgnoreCase))
+                && request.TreeSha is null
+                && request.ConfigHash is null
+                && request.RebuildGeneration is null
+                && request.BranchHeadSequence is null;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private bool CanAttachWithoutAdmission(EnsureSnapshotRequest request, string hash)
@@ -190,20 +260,21 @@ public sealed partial class SnapshotService
     {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT seq, request_json, restricts_implicit_default, lookup_tenant, hashed_actor, detail_suffix,
+            SELECT seq, identity_hash, request_json, restricts_implicit_default, lookup_tenant, hashed_actor, detail_suffix,
                    caller_tenant, caller_subject, admitted_at
             FROM queued_ensures WHERE seq = @seq;
             """;
         cmd.Parameters.AddWithValue("@seq", seq);
         using var reader = cmd.ExecuteReader();
         return reader.Read()
-            ? new QueuedRow(reader.GetInt64(0), reader.GetString(1), reader.GetInt64(2) != 0,
-                reader.IsDBNull(3) ? null : reader.GetString(3),
+            ? new QueuedRow(reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
+                reader.GetInt64(3) != 0,
                 reader.IsDBNull(4) ? null : reader.GetString(4),
                 reader.IsDBNull(5) ? null : reader.GetString(5),
                 reader.IsDBNull(6) ? null : reader.GetString(6),
                 reader.IsDBNull(7) ? null : reader.GetString(7),
-                reader.GetInt64(8))
+                reader.IsDBNull(8) ? null : reader.GetString(8),
+                reader.GetInt64(9))
             : null;
     }
 
@@ -273,7 +344,7 @@ public sealed partial class SnapshotService
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
     private readonly record struct QueuedRow(
-        long Seq, string Json, bool Restricts, string? Tenant, string? Actor, string? Suffix,
+        long Seq, string IdentityHash, string Json, bool Restricts, string? Tenant, string? Actor, string? Suffix,
         string? CallerTenant, string? CallerSubject, long AdmittedAt);
 
     /// <summary>

@@ -117,7 +117,8 @@ public sealed partial class SnapshotService
             var repositoryId = snapshots.GetRepositoryId(request.RepositoryRemoteUrl)
                 ?? snapshots.EnsureRepository(request.RepositoryRemoteUrl, now);
 
-            var (admitted, created) = AdmitRefreshIntent(conn, repositoryId, request.BranchName!, candidateId, now);
+            var (admitted, created, coalescedKinds) =
+                AdmitRefreshIntent(conn, repositoryId, request.BranchName!, candidateId, now);
             PruneSettledRefreshState(conn);
             var detail = principal.Detail(
                 $"admission_id={admitted.AdmissionId};commit={request.CommitSha};" +
@@ -125,9 +126,11 @@ public sealed partial class SnapshotService
             new AuditLogStore(conn).Append(
                 AuditAction.Ensure, created ? AuditOutcome.Accepted : AuditOutcome.Coalesced,
                 actor: principal.Actor, repositoryScope: request.RepositoryRemoteUrl, detail: detail);
-            return (admitted, created);
+            return (admitted, created, coalescedKinds);
         }, CancellationToken.None).ConfigureAwait(false);
 
+        foreach (var kind in marker.coalescedKinds)
+            _metrics.RecordBranchIntentCoalesced(kind);
         if (ReadCatalog(conn => new BranchIntentStore(conn).GetByAdmissionId(marker.admitted.AdmissionId)) is { } admittedIntent)
             WakeBranchIntent(admittedIntent.RepositoryId, admittedIntent.Branch);
         AfterRefreshAdmissionCommit?.Invoke();
@@ -559,18 +562,16 @@ public sealed partial class SnapshotService
         }
     }
 
-    // Issue #273: admits a refresh request on a branch. Directly behind a pending, unclaimed refresh it is absorbed into
-    // that one (no new intent or marker; the caller gets that refresh's admission). Otherwise it joins the end of the
-    // branch queue with its own marker. Caller owns the transaction.
-    private (PendingRefresh Marker, bool Created) AdmitRefreshIntent(
+    // Admits a refresh with its own public admission id, replacing eligible pending work at the branch tail. Caller owns
+    // the transaction.
+    private (PendingRefresh Marker, bool Created, IReadOnlyList<string> CoalescedKinds) AdmitRefreshIntent(
         SqliteConnection conn, long repositoryId, string branch, string candidateId, long now)
     {
         var intent = new BranchIntentStore(conn).Admit(repositoryId, branch, "refresh", null, candidateId, null, now);
+        var replaced = CoalesceReplaceableTail(conn, intent, candidateId, now);
         var refreshes = new PendingRefreshStore(conn);
-        if (!string.Equals(intent.AdmissionId, candidateId, StringComparison.Ordinal))
-            return (refreshes.GetByAdmissionId(intent.AdmissionId!)
-                ?? throw new InvalidOperationException($"Refresh {intent.AdmissionId} has no marker."), false);
-        return refreshes.Admit(repositoryId, branch, candidateId, now);
+        var marker = refreshes.Admit(repositoryId, branch, candidateId, now).Marker;
+        return (marker, true, replaced.Select(replacedIntent => replacedIntent.Kind).ToArray());
     }
 
     // Rule 7: settles a claimed refresh past the maximum age as expired, without effect, and removes its marker.

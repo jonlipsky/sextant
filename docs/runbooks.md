@@ -171,9 +171,12 @@ during pushes make it larger. After startup, `sextant_jobs_queued` is only jobs 
 remote branch-moving ensures, refreshes, explicit and maintenance retirements, and upstream deletions by global
 autoincrement id (the rules are [`docs/branch-ordering-rules.md`](branch-ordering-rules.md)). Every intent is committed
 before acknowledgment. Only the lowest unsettled intent of a branch can execute; priority lanes select among
-branches, not among intents of one branch. Each branch is a strict FIFO queue: nothing supersedes or rotates; only a
-refresh admitted directly behind a pending, unclaimed refresh that is not waiting out a retry deadline is absorbed
-into it. A retrying head blocks only its own branch until it succeeds or expires at `QUEUED_ENSURE_MAX_AGE_HOURS`
+branches, not among intents of one branch. Each branch is a strict FIFO queue. A new ensure or refresh replaces only
+the contiguous tail of pending, unclaimed refreshes and non-pinned advance ensures; a claimed/retrying intent,
+`branch_update: none`, a pinned ensure, or a retire/delete stops the scan. Replacement settles the old admission as
+`coalesced` with `replaced_by_admission_id`, deletes the old ensure row or refresh marker transactionally, and prevents
+restart replay from restoring it. The queue retains at most the running intent plus the newest pending ensure and its
+following refresh. A retrying head blocks only its own branch until it succeeds or expires at `QUEUED_ENSURE_MAX_AGE_HOURS`
 (an ensure is dropped; a retirement or refresh ends `expired`, logged `branch_intent_expired` / `refresh_expired`).
 Retries run on their own due times; nothing sweeps on a timer. Migration 035 clears requests queued before the
 upgrade (pushes are redelivered and callers retry). On restart each queued row is resumed by one decide-and-commit
@@ -187,9 +190,9 @@ Terminal failures with no snapshot may attach without an intent. This covers wor
 failure/unsupported results, CAS/sequence mismatch, superseded/coalesced intermediates, transient requeues,
 exceptions, caller cancellation, shutdown before/during a turn, and partial results. Admission persistence
 fails closed, so a crash cannot record an outcome while losing its convergence trigger.
-Refreshes use `pending_refreshes`: each admission has its own marker and `admission_id`, with retry state but no
-commit hint or job id. Each refresh responds `202 queued` (or `coalesced` into the pending refresh ahead of it); a later admission never supersedes an earlier unclaimed
-marker. At the turn, the service resolves the verified remote head and only then creates or attaches a job. Unknown, busy,
+refreshes use `pending_refreshes`: each admission has its own marker and `admission_id`, with retry state but no
+commit hint or job id. A later admission may coalesce an eligible pending marker; polling the replaced id reports
+`coalesced` and its `replaced_by_admission_id`. At the turn, the service resolves the verified remote head and only then creates or attaches a job. Unknown, busy,
 timed-out, and failed turns preserve the marker and retry with exponential backoff from 30 seconds up to one
 hour. A push after claim creates a second marker. A pre-claim failure or failed claim retries after a bounded
 in-memory backoff with its own wake; inspect `pending_refresh_failed` or `pending_refresh_claim_failed` logs if
@@ -207,7 +210,7 @@ observation of absence returns audited `409 refresh_default_unconfirmed`; an una
 retryable `503 refresh_lookup_busy`. Neither is treated as a hint-based ensure. At its turn, the catalog default
 follows the final observation's remote default. For status, call `GET /control/refresh-status/{admission_id}` with the
 control token: `queued`, `claimed`, `retrying` (attempts, next attempt time, last error), `completed` (snapshot
-id and commit), `expired`, or `unknown`. Completed admissions remain queryable for seven days, then maintenance prunes
+id and commit), `coalesced` (with `replaced_by_admission_id`), `expired`, or `unknown`. Completed admissions remain queryable for seven days, then maintenance prunes
 them. A user caller must have visibility to the repository. Startup replays markers left claimed by a dead
 service in admission order. Explicit ensures retain their commit and guards, with convergence running afterward.
 `branch_update: none` creates no marker. Locate mode without a remote-head resolver retains legacy semantics.
@@ -222,7 +225,8 @@ Startup resumes queued ensures and pending retire/delete intents; their order on
 An identical branch-moving ensure shares an earlier ensure only while that ensure is its branch's newest intent
 (only its own following refresh, recorded by id as `following_refresh_id`, may follow it). The decision is made once,
 in the live admission transaction, and a shared request answers with the shared `admission_id`. A share admits no
-intent, so every replayed queued ensure takes its own turn and nothing re-derives the decision from neighbouring rows.
+intent. Replay follows the durable intent log; coalesced rows are deleted with their settlement and are never restored
+from `queued_ensures`.
 Settled intents are pruned after seven days, oldest first in bounded batches, even behind a head that keeps failing.
 A retry after a retire, delete, refresh or other ensure was admitted gets its own intent and runs after
 them, so a retired branch is recreated rather than silently left deleted. Intent-backed replayed ensures are never

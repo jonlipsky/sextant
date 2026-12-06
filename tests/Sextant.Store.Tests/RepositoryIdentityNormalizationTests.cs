@@ -161,6 +161,7 @@ public class RepositoryIdentityNormalizationTests
             seed.CommandText = """
                 DROP INDEX ix_repositories_key;
                 DROP INDEX ix_snapshot_jobs_snapshot_branch;
+                ALTER TABLE snapshot_jobs DROP COLUMN replaced_by_admission_id;
                 DROP TABLE branch_intents;
                 DROP TABLE completed_refresh_admissions;
                 DROP TABLE pending_refreshes;
