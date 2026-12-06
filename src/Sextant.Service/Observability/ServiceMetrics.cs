@@ -41,6 +41,12 @@ public sealed class ServiceMetrics
     private long _pageCacheHits;
     private long _pageCacheMisses;
     private long _queryErrors;
+    private readonly Lock _branchIntentCoalescedLock = new();
+    private readonly Dictionary<string, long> _branchIntentCoalesced = new(StringComparer.Ordinal)
+    {
+        ["ensure"] = 0,
+        ["refresh"] = 0
+    };
     private readonly Lock _queuedEnsureLock = new();
     private readonly Dictionary<long, QueuedEnsureAdmission> _queuedEnsures = [];
 
@@ -115,6 +121,23 @@ public sealed class ServiceMetrics
         Interlocked.Increment(ref _ensureTotal);
         if (attached)
             Interlocked.Increment(ref _ensureAttached);
+    }
+
+    public void RecordBranchIntentCoalesced(string kind)
+    {
+        if (kind is not ("ensure" or "refresh"))
+            throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported coalesced branch-intent kind.");
+        lock (_branchIntentCoalescedLock)
+            _branchIntentCoalesced[kind]++;
+    }
+
+    public IReadOnlyDictionary<string, long> BranchIntentsCoalesced
+    {
+        get
+        {
+            lock (_branchIntentCoalescedLock)
+                return new Dictionary<string, long>(_branchIntentCoalesced, StringComparer.Ordinal);
+        }
     }
 
     /// <summary>Records a snapshot-page federation cache hit or miss (cache-reuse signal).</summary>

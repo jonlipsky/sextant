@@ -305,6 +305,8 @@ public sealed record MetricsSnapshot
     public required StorageMetrics Storage { get; init; }
     public required CacheReuseMetrics CacheReuse { get; init; }
     public long QueryErrors { get; init; }
+    public IReadOnlyDictionary<string, long> BranchIntentsCoalesced { get; init; } =
+        new Dictionary<string, long>(StringComparer.Ordinal);
 
     /// <summary>The maintenance loop's idle-branch and scheduled-retention record (issue #299).</summary>
     public MaintenanceMetrics Maintenance { get; init; } = new();

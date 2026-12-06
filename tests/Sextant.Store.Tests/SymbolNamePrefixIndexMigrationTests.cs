@@ -38,6 +38,7 @@ public class SymbolNamePrefixIndexMigrationTests
             db.RunMigrations();
             var conn = db.GetConnection();
             Exec(conn, "DROP INDEX ix_repositories_key; DROP INDEX ix_snapshot_jobs_snapshot_branch; ALTER TABLE repositories DROP COLUMN repository_key; " +
+                "ALTER TABLE snapshot_jobs DROP COLUMN replaced_by_admission_id; " +
                 "DROP TABLE branch_intents; " +
                 "DROP TABLE pending_refreshes; DROP TABLE queued_ensures; DROP TABLE writer_run_state; DROP TABLE retired_branch_heads; DROP TABLE branch_advance_handovers; DROP TABLE snapshot_job_timings; " +
                 "DROP TABLE completed_refresh_admissions; " +
@@ -70,19 +71,19 @@ public class SymbolNamePrefixIndexMigrationTests
         Assert.Contains(28, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains(31, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains(35, IndexDatabase.IdentityNeutralMigrations);
+        Assert.Contains(42, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains("pending_refreshes", IndexDatabase.ServiceJobTables);
         Assert.Contains("completed_refresh_admissions", IndexDatabase.ServiceJobTables);
         Assert.Contains("branch_intents", IndexDatabase.ServiceJobTables);
+        Assert.Contains("snapshot_jobs", IndexDatabase.ServiceJobTables);
         // Adding 025 left every snapshot identity (and so every published snapshot's reuse) as it was at 24.
     }
 
     [TestMethod]
     public void IdentityNeutralMigrations_OnlyCreateOrDropIndexes_OrCreateServiceJobTables()
     {
-        // An identity-neutral migration must not change a table, a row or anything the indexer writes: otherwise a
-        // snapshot reused across it would differ from one built after it. Besides index DDL it may create a declared
-        // service job table (issues #267 and #273), which no snapshot reads. Migration 035 also clears the service-owned
-        // queued_ensures table: requests queued before the upgrade are not converted (#273 rules, "Not handled").
+        // An identity-neutral migration may only change indexes or metadata tables that the indexer never reads or writes.
+        // Migration 035 clears queued_ensures; migration 042 adds nullable coalescing status metadata to service tables.
         var telemetry = string.Join("|", IndexDatabase.ServiceJobTables.Select(Regex.Escape));
         var migrations = Migrations().ToDictionary(m => m.Version, m => m.Sql);
         foreach (var version in IndexDatabase.IdentityNeutralMigrations)
@@ -95,8 +96,11 @@ public class SymbolNamePrefixIndexMigrationTests
                 Assert.IsTrue(
                     Regex.IsMatch(statement, @"^(CREATE\s+(UNIQUE\s+)?INDEX|DROP\s+INDEX)\s", RegexOptions.IgnoreCase)
                     || Regex.IsMatch(statement, $@"^CREATE\s+TABLE\s+({telemetry})\s*\(", RegexOptions.IgnoreCase)
-                    || (version == 35 && Regex.IsMatch(statement, @"^DELETE\s+FROM\s+queued_ensures$", RegexOptions.IgnoreCase)),
-                    $"migration {version} only creates or drops indexes or creates a service job table, but has: {statement}");
+                    || (version == 35 && Regex.IsMatch(statement, @"^DELETE\s+FROM\s+queued_ensures$", RegexOptions.IgnoreCase))
+                    || (version == 42 && Regex.IsMatch(statement,
+                        @"^ALTER\s+TABLE\s+(branch_intents|snapshot_jobs)\s+ADD\s+COLUMN\s+replaced_by_admission_id\s+TEXT$",
+                        RegexOptions.IgnoreCase)),
+                    $"migration {version} changes data outside identity-neutral service metadata: {statement}");
         }
     }
 

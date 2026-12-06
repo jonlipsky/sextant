@@ -72,10 +72,16 @@ public class CliSubprocessTests : IDisposable
     [TestMethod]
     public async Task Query_GetIndexStatus_ReturnsJsonOutput()
     {
-        // Use the integration fixture's pre-indexed DB
-        var dbPath = Path.Combine(_repoRoot, ".sextant", "profiles", "default", "sextant.db");
-        if (!File.Exists(dbPath))
-            return; // Skip if no pre-indexed DB
+        var solutionPath = Path.Combine(_tempDir, "Fixture.slnx");
+        var projectPath = Path.Combine(_tempDir, "Fixture.csproj");
+        var dbPath = Path.Combine(_tempDir, "sextant.db");
+        File.WriteAllText(solutionPath, "<Solution><Project Path=\"Fixture.csproj\" /></Solution>");
+        File.WriteAllText(projectPath,
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+        File.WriteAllText(Path.Combine(_tempDir, "Fixture.cs"), "public sealed class FixtureType { }");
+
+        var indexed = await RunCliAsync($"index {solutionPath} --db {dbPath}");
+        Assert.AreEqual(0, indexed.ExitCode, $"Expected indexing to succeed. stderr: {indexed.StdErr}");
 
         var result = await RunCliAsync($"query get-index-status --db {dbPath}");
 

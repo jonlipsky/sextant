@@ -260,6 +260,7 @@ public sealed record EnsureSnapshotResult
     public required string Status { get; init; }
     public long? SnapshotId { get; init; }
     public string? AdmissionId { get; init; }
+    public string? ReplacedByAdmissionId { get; init; }
 
     /// <summary>True when this request ATTACHED to an already-existing job rather than creating one (criterion 1).</summary>
     public bool Attached { get; init; }

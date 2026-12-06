@@ -61,7 +61,7 @@ public sealed class DefaultBranchRefreshTests
         var earlier = _service.EnsureSnapshotAsync(Request("B", "main") with { ExpectedHeadCommit = "A" });
         await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var later = _service.EnsureSnapshotAsync(Request("A", "main") with { ExpectedHeadCommit = "A" });
-        await WaitUntil(() => QueuedEnsureCount() >= 2);
+        await WaitUntil(() => QueuedEnsureCount() >= 1);
         _releaseBlocked!.TrySetResult();
         await earlier.WaitAsync(TimeSpan.FromSeconds(10));
         var attached = await later.WaitAsync(TimeSpan.FromSeconds(10));
@@ -134,13 +134,14 @@ public sealed class DefaultBranchRefreshTests
     }
 
     [TestMethod]
-    public async Task FiveQueuedDefaultPushes_AreAbsorbedIntoOneRefreshAndIndexRemoteHead()
+    public async Task FiveQueuedDefaultPushes_CoalesceToOneRefreshAndIndexRemoteHead()
     {
         await SeedMainAt("A");
         var hold = HoldWriter();
         await _holdStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         _remote.Head = "E";
+        var baseline = MaxIntentId();
         var admissions = await Task.WhenAll(new[]
         {
             AdmitPush("B", "A"),
@@ -149,15 +150,11 @@ public sealed class DefaultBranchRefreshTests
             AdmitPush("E", "D"),
             AdmitPush("F", "E")
         });
-        Assert.AreEqual(1, admissions.Count(r => r.Status == SnapshotJobStatus.Queued));
-        Assert.AreEqual(4, admissions.Count(r => r.Status == SnapshotJobStatus.Coalesced));
+        Assert.IsTrue(admissions.All(r => r.Status == SnapshotJobStatus.Queued));
         Assert.IsTrue(admissions.All(r => r.JobId is null));
-        // Issue #273 (FIFO): each push lands directly behind the first, still pending refresh and is absorbed into it,
-        // so every caller holds that one admission.
-        Assert.AreEqual(1, admissions.Select(r => r.AdmissionId).Distinct().Count());
+        Assert.AreEqual(5, admissions.Select(r => r.AdmissionId).Distinct().Count());
         Assert.AreEqual(1, PendingRefreshCount());
         Assert.AreEqual(1, QueuedEnsureCount(), "only the unrelated writer hold is in queued_ensures");
-        Assert.AreEqual("queued", _service.GetRefreshAdmissionStatus(admissions[0].AdmissionId!)!.Status);
         _releaseHold.TrySetResult();
 
         await hold.WaitAsync(TimeSpan.FromSeconds(20));
@@ -165,18 +162,30 @@ public sealed class DefaultBranchRefreshTests
         CollectionAssert.AreEqual(new[] { "A", "hold", "E" }, _built.ToArray());
         Assert.AreEqual("E", HeadCommit("main"));
         var statuses = admissions.Select(r => _service.GetRefreshAdmissionStatus(r.AdmissionId!)!).ToArray();
-        Assert.IsTrue(statuses.All(s => s.Status == "completed"));
+        var orderedAdmissions = IntentsAfter(baseline, "main")
+            .Where(intent => intent.Kind == "refresh")
+            .Select(intent => intent.AdmissionId)
+            .ToArray();
+        Assert.AreEqual(admissions.Length, orderedAdmissions.Length);
+        for (var i = 0; i < orderedAdmissions.Length - 1; i++)
+        {
+            var status = _service.GetRefreshAdmissionStatus(orderedAdmissions[i]!)!;
+            Assert.AreEqual("coalesced", status.Status);
+            Assert.AreEqual(orderedAdmissions[i + 1], status.ReplacedByAdmissionId);
+        }
+        Assert.AreEqual("completed", _service.GetRefreshAdmissionStatus(orderedAdmissions[^1]!)!.Status);
         await WaitUntil(() => _service.WriteGateForTesting.CurrentCount == 1);
         Assert.AreEqual(1, _service.WriteGateForTesting.CurrentCount, "all admitted turns release once");
     }
 
     [TestMethod]
-    public async Task UncatalogedRemoteDefaultBootstrapsAndAbsorbsQueuedPushes()
+    public async Task UncatalogedRemoteDefaultBootstrapsAndCoalescesQueuedPushes()
     {
         _remote.DefaultBranch = "main";
         _remote.Head = "C";
         var hold = HoldWriter();
         await _holdStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var baseline = MaxIntentId();
 
         var admissions = await Task.WhenAll(new[]
         {
@@ -184,8 +193,8 @@ public sealed class DefaultBranchRefreshTests
             AdmitPush("hint-2", "before-2"),
             AdmitPush("hint-3", "before-3")
         });
-        Assert.AreEqual(1, admissions.Count(r => r.Status == SnapshotJobStatus.Queued));
-        Assert.AreEqual(1, admissions.Select(r => r.AdmissionId).Distinct().Count(), "adjacent pending pushes share one refresh");
+        Assert.IsTrue(admissions.All(r => r.Status == SnapshotJobStatus.Queued));
+        Assert.AreEqual(3, admissions.Select(r => r.AdmissionId).Distinct().Count());
         Assert.AreEqual(1, PendingRefreshCount());
         Assert.AreEqual(1, QueuedEnsureCount(), "only the unrelated writer hold is in queued_ensures");
         _releaseHold.TrySetResult();
@@ -194,8 +203,17 @@ public sealed class DefaultBranchRefreshTests
         await WaitUntil(() => PendingRefreshCount() == 0);
         Assert.AreEqual("C", HeadCommit("main"));
         CollectionAssert.AreEqual(new[] { "hold", "C" }, _built.ToArray());
-        var statuses = admissions.Select(r => _service.GetRefreshAdmissionStatus(r.AdmissionId!)!).ToArray();
-        Assert.IsTrue(statuses.All(s => s.Status == "completed"));
+        var orderedAdmissions = IntentsAfter(baseline, "main")
+            .Where(intent => intent.Kind == "refresh")
+            .Select(intent => intent.AdmissionId)
+            .ToArray();
+        for (var i = 0; i < orderedAdmissions.Length - 1; i++)
+        {
+            var status = _service.GetRefreshAdmissionStatus(orderedAdmissions[i]!)!;
+            Assert.AreEqual("coalesced", status.Status);
+            Assert.AreEqual(orderedAdmissions[i + 1], status.ReplacedByAdmissionId);
+        }
+        Assert.AreEqual("completed", _service.GetRefreshAdmissionStatus(orderedAdmissions[^1]!)!.Status);
         using var conn = _db.OpenReadConnection();
         var snapshots = new SnapshotStore(conn);
         var repositoryId = snapshots.GetRepositoryId(Repo)!.Value;
@@ -826,16 +844,20 @@ public sealed class DefaultBranchRefreshTests
         Assert.AreEqual("queued", queued.Status);
         var second = await client.PostAsJsonAsync("/control/ensure" + query,
             Request("hint-2", "main") with { Refresh = true }, ServiceJson.Options).WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.AreEqual(HttpStatusCode.Accepted, second.StatusCode, "an absorbed refresh has not run yet");
-        var absorbed = (await second.Content.ReadFromJsonAsync<EnsureSnapshotResult>(ServiceJson.Options))!;
-        Assert.AreEqual(SnapshotJobStatus.Coalesced, absorbed.Status);
-        Assert.AreEqual(queued.AdmissionId, absorbed.AdmissionId);
+        Assert.AreEqual(HttpStatusCode.Accepted, second.StatusCode, "the newer refresh has not run yet");
+        var newer = (await second.Content.ReadFromJsonAsync<EnsureSnapshotResult>(ServiceJson.Options))!;
+        Assert.AreEqual(SnapshotJobStatus.Queued, newer.Status);
+        Assert.AreNotEqual(queued.AdmissionId, newer.AdmissionId);
+        var replaced = _service.GetRefreshAdmissionStatus(queued.AdmissionId!)!;
+        Assert.AreEqual("coalesced", replaced.Status);
+        Assert.AreEqual(newer.AdmissionId, replaced.ReplacedByAdmissionId);
         Assert.AreEqual("A", HeadCommit("main"));
 
         _releaseHold.TrySetResult();
         await hold.WaitAsync(TimeSpan.FromSeconds(20));
         await WaitUntil(() => PendingRefreshCount() == 0);
         Assert.AreEqual("C", HeadCommit("main"));
+        Assert.AreEqual("completed", _service.GetRefreshAdmissionStatus(newer.AdmissionId!)!.Status);
     }
 
     // Rule 7: a refresh that cannot finish (the remote head stays unknown) retries on its own due times and, past the
@@ -1322,25 +1344,27 @@ public sealed class DefaultBranchRefreshTests
             RebuildGeneration = "refresh-test"
         });
         await WaitUntil(() => IsEnsureQueued("Y"));
-        // Issue #273 (FIFO): the newer push lands directly behind the rebuild's own pending refresh and is absorbed into it.
+        // The new refresh replaces only eligible tail work; the pinned rebuild itself remains ordered and runs.
         var newerPush = await AdmitPush("C", "B");
-        Assert.AreEqual(SnapshotJobStatus.Coalesced, newerPush.Status);
+        Assert.AreEqual(SnapshotJobStatus.Queued, newerPush.Status);
         _releaseHold.TrySetResult();
 
         await Task.WhenAll(hold, explicitEnsure, rebuild).WaitAsync(TimeSpan.FromSeconds(20));
         await WaitUntil(() => _service.GetRefreshAdmissionStatus(newerPush.AdmissionId!)?.Status == "completed");
-        // In admission order: the first push's refresh (C), the explicit ensure (X), the rebuild (Y), each with its CAS.
-        Assert.AreEqual("completed", _service.GetRefreshAdmissionStatus(push.AdmissionId!)!.Status);
-        Assert.AreEqual(SnapshotJobStatus.Complete, explicitEnsure.Result.Status);
+        Assert.AreEqual("coalesced", _service.GetRefreshAdmissionStatus(push.AdmissionId!)!.Status);
+        Assert.AreEqual(explicitEnsure.Result.AdmissionId,
+            _service.GetRefreshAdmissionStatus(push.AdmissionId!)!.ReplacedByAdmissionId);
+        Assert.AreEqual(SnapshotJobStatus.Coalesced, explicitEnsure.Result.Status);
+        Assert.AreEqual(rebuild.Result.AdmissionId, explicitEnsure.Result.ReplacedByAdmissionId);
         Assert.AreEqual(SnapshotJobStatus.Complete, rebuild.Result.Status);
-        CollectionAssert.AreEqual(new[] { "A", "hold", "C", "X", "Y" }, _built.ToArray());
+        CollectionAssert.AreEqual(new[] { "A", "hold", "Y", "C" }, _built.ToArray());
         Assert.AreEqual("C", HeadCommit("main"), "the rebuild's stale CAS cannot move the pointer");
         await WaitUntil(() => PendingRefreshCount() == 0 && _service.WriteGateForTesting.CurrentCount == 1);
         Assert.AreEqual(1, _service.WriteGateForTesting.CurrentCount);
     }
 
     [TestMethod]
-    public async Task ExplicitApplicationCasQueuedBehindRefresh_KeepsItsCommitAndOwnTurn()
+    public async Task ExplicitApplicationCasCoalescesEarlierRefreshAndConvergesAfterItsOwnTurn()
     {
         await SeedMainAt("A");
         var hold = HoldWriter();
@@ -1355,8 +1379,8 @@ public sealed class DefaultBranchRefreshTests
             RestrictsImplicitDefault = true
         });
         await WaitUntil(() => QueuedEnsureCount() >= 2);
-        Assert.AreEqual("queued", _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)!.Status,
-            "the later explicit ensure never supersedes the earlier refresh (issue #273, FIFO)");
+        var replaced = _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)!;
+        Assert.AreEqual("coalesced", replaced.Status);
         _releaseHold.TrySetResult();
 
         await Task.WhenAll(hold, explicitEnsure).WaitAsync(TimeSpan.FromSeconds(20));
@@ -1364,11 +1388,13 @@ public sealed class DefaultBranchRefreshTests
 
         Assert.AreEqual(SnapshotJobStatus.Complete, explicitEnsure.Result.Status);
         Assert.IsTrue(_built.Contains("X"));
+        Assert.AreEqual(explicitEnsure.Result.AdmissionId,
+            _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)!.ReplacedByAdmissionId);
         Assert.AreEqual("C", HeadCommit("main"), "the stale explicit CAS attaches without moving the refreshed pointer");
     }
 
     [TestMethod]
-    public async Task RefreshQueuedBeforeExplicitEnsureIsNotDeferredByThatLaterEnsure()
+    public async Task NewerRefreshCoalescesEarlierRefreshAndAdvanceEnsure()
     {
         await SeedMainAt("A");
         var hold = HoldWriter();
@@ -1377,21 +1403,24 @@ public sealed class DefaultBranchRefreshTests
         _remote.Head = "C";
         var first = await AdmitPush("ignored-1", "A");
         var explicitEnsure = _service.EnsureSnapshotAsync(Request("B", "main") with { ExpectedHeadCommit = "A" });
-        await WaitUntil(() => QueuedEnsureCount() >= 2 && PendingRefreshCount() == 2);
-        Assert.AreEqual("queued", _service.GetRefreshAdmissionStatus(first.AdmissionId!)!.Status);
+        await WaitUntil(() => QueuedEnsureCount() >= 2 && PendingRefreshCount() == 1);
+        var replacedFirst = _service.GetRefreshAdmissionStatus(first.AdmissionId!)!;
+        Assert.AreEqual("coalesced", replacedFirst.Status);
         var second = await AdmitPush("ignored-2", "B");
         Assert.AreNotEqual(first.AdmissionId, second.AdmissionId,
-            "the later explicit ensure has a separate marker so it cannot consume or postpone the first refresh");
+            "each refresh admission retains its own public id");
 
         _releaseHold.TrySetResult();
         await Task.WhenAll(hold, explicitEnsure).WaitAsync(TimeSpan.FromSeconds(20));
         await WaitUntil(() => PendingRefreshCount() == 0);
 
-        // In admission order the first refresh converges to C before the explicit ensure, whose CAS (A) then no longer
-        // matches; the later refresh keeps the branch at the remote head.
-        Assert.AreEqual(false, explicitEnsure.Result.BranchAdvanced);
+        Assert.AreEqual(SnapshotJobStatus.Coalesced, explicitEnsure.Result.Status);
+        Assert.AreEqual(second.AdmissionId, explicitEnsure.Result.ReplacedByAdmissionId);
+        Assert.AreEqual("coalesced", _service.GetRefreshAdmissionStatus(first.AdmissionId!)!.Status);
+        Assert.AreEqual(explicitEnsure.Result.AdmissionId,
+            _service.GetRefreshAdmissionStatus(first.AdmissionId!)!.ReplacedByAdmissionId);
         Assert.AreEqual("C", HeadCommit("main"));
-        CollectionAssert.AreEqual(new[] { "A", "hold", "C", "B" }, _built.ToArray());
+        CollectionAssert.AreEqual(new[] { "A", "hold", "C" }, _built.ToArray());
     }
 
     [TestMethod]
@@ -1407,7 +1436,8 @@ public sealed class DefaultBranchRefreshTests
         await Task.WhenAll(hold, explicitEnsure).WaitAsync(TimeSpan.FromSeconds(20));
         await WaitUntil(() => PendingRefreshCount() == 0);
         Assert.AreEqual("C", HeadCommit("main"));
-        CollectionAssert.AreEqual(new[] { "hold", "B", "C" }, _built.ToArray());
+        Assert.AreEqual(SnapshotJobStatus.Coalesced, explicitEnsure.Result.Status);
+        CollectionAssert.AreEqual(new[] { "hold", "C" }, _built.ToArray());
     }
 
     [TestMethod]
@@ -1753,7 +1783,7 @@ public sealed class DefaultBranchRefreshTests
     }
 
     [TestMethod]
-    public async Task FeatureBranchLinkedSuccessorsConvergeWithoutHandover()
+    public async Task FeatureBranchAdvanceEnsuresCoalesceToNewestWithoutHandover()
     {
         await SeedMainAt("A");
         var hold = HoldWriter();
@@ -1763,16 +1793,16 @@ public sealed class DefaultBranchRefreshTests
         var predecessor = _service.EnsureSnapshotAsync(Request("B", "feature") with { ExpectedHeadCommit = "" });
         await WaitUntil(() => QueuedEnsureCount() == 2);
         var successor = _service.EnsureSnapshotAsync(Request("C", "feature") with { ExpectedHeadCommit = "B" });
-        await WaitUntil(() => QueuedEnsureCount() == 3);
-        await WaitUntil(() => _service.WriteGateForTesting.NormalWaiters == 2);
+        await WaitUntil(() => IntentsAfter(0, "feature").Count(i => i.Kind == "ensure") >= 2);
         _releaseHold.TrySetResult();
 
         await Task.WhenAll(hold, predecessor, successor).WaitAsync(TimeSpan.FromSeconds(20));
         await WaitUntil(() => PendingRefreshCount() == 0);
-        Assert.AreEqual(SnapshotJobStatus.Complete, predecessor.Result.Status);
+        Assert.AreEqual(SnapshotJobStatus.Coalesced, predecessor.Result.Status);
+        Assert.AreEqual(successor.Result.AdmissionId, predecessor.Result.ReplacedByAdmissionId);
         Assert.AreEqual(SnapshotJobStatus.Complete, successor.Result.Status);
         Assert.AreEqual("C", HeadCommit("feature"));
-        CollectionAssert.AreEqual(new[] { "A", "hold", "B", "C" }, _built.ToArray());
+        CollectionAssert.AreEqual(new[] { "A", "hold", "C" }, _built.ToArray());
     }
 
     [TestMethod]
@@ -1908,6 +1938,192 @@ public sealed class DefaultBranchRefreshTests
         Assert.AreEqual("C", HeadCommit("main"));
         await WaitUntil(() => _service.WriteGateForTesting.CurrentCount == 1);
         Assert.AreEqual(1, _service.WriteGateForTesting.CurrentCount);
+    }
+
+    [TestMethod]
+    public async Task FiftyQueuedAdvanceEnsuresCoalesceToNewestHead()
+    {
+        await SeedMainAt("A");
+        var hold = HoldWriter();
+        await _holdStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var baseline = MaxIntentId();
+        var ensures = new List<Task<EnsureSnapshotResult>>();
+        for (var i = 0; i < 50; i++)
+        {
+            ensures.Add(_service.EnsureSnapshotAsync(
+                Request($"reconcile-{i:D2}", "main") with { ExpectedHeadCommit = "A" }));
+            var admitted = i + 1;
+            await WaitUntil(() => IntentsAfter(baseline, "main").Count(intent => intent.Kind == "ensure") == admitted);
+        }
+
+        using (var connection = _db.OpenReadConnection())
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT COUNT(*) FROM branch_intents
+                WHERE repository_id = (SELECT id FROM repositories WHERE remote_url = @repository)
+                  AND branch = 'main' AND kind = 'ensure' AND state = 'settled' AND outcome = 'coalesced';
+                """;
+            command.Parameters.AddWithValue("@repository", Repo);
+            Assert.AreEqual(49, Convert.ToInt32(command.ExecuteScalar()));
+
+            command.CommandText = """
+                SELECT COUNT(*) FROM branch_intents i
+                JOIN queued_ensures q ON q.seq = i.queued_ensure_id
+                WHERE i.repository_id = (SELECT id FROM repositories WHERE remote_url = @repository)
+                  AND i.branch = 'main' AND i.kind = 'ensure' AND i.outcome = 'coalesced';
+                """;
+            Assert.AreEqual(0, Convert.ToInt32(command.ExecuteScalar()), "replaced ensures must not replay");
+
+            command.CommandText = """
+                SELECT i.payload_json, i.admission_id, i.replaced_by_admission_id
+                FROM branch_intents i
+                WHERE i.repository_id = (SELECT id FROM repositories WHERE remote_url = @repository)
+                  AND i.branch = 'main' AND i.kind = 'ensure'
+                ORDER BY i.id;
+                """;
+            using var reader = command.ExecuteReader();
+            var rows = new List<(string Commit, string Admission, string? ReplacedBy)>();
+            while (reader.Read())
+            {
+                using var payload = System.Text.Json.JsonDocument.Parse(reader.GetString(0));
+                var commit = payload.RootElement.GetProperty("commit_sha").GetString()!;
+                if (commit.StartsWith("reconcile-", StringComparison.Ordinal))
+                    rows.Add((commit, reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2)));
+            }
+            Assert.AreEqual(50, rows.Count);
+            for (var i = 0; i < rows.Count - 1; i++)
+                Assert.AreEqual(rows[i + 1].Admission, rows[i].ReplacedBy);
+        }
+
+        _remote.Head = "reconcile-49";
+        _releaseHold.TrySetResult();
+        await Task.WhenAll(ensures.Append(hold)).WaitAsync(TimeSpan.FromSeconds(30));
+        await WaitUntil(() => PendingRefreshCount() == 0);
+
+        Assert.AreEqual(49, ensures.Count(task => task.Result.Status == SnapshotJobStatus.Coalesced));
+        Assert.AreEqual(SnapshotJobStatus.Complete, ensures[^1].Result.Status);
+        for (var i = 0; i < ensures.Count - 1; i++)
+        {
+            var result = ensures[i].Result;
+            Assert.AreEqual(ensures[i + 1].Result.AdmissionId, result.ReplacedByAdmissionId);
+            Assert.AreEqual(SnapshotJobStatus.Coalesced, _service.GetStatus(result.JobId)?.Job.Status);
+            Assert.AreEqual(result.ReplacedByAdmissionId, _service.GetStatus(result.JobId)?.Job.ReplacedByAdmissionId);
+        }
+        Assert.AreEqual("reconcile-49", HeadCommit("main"));
+        Assert.AreEqual(1, _built.Count(commit => commit.StartsWith("reconcile-", StringComparison.Ordinal)));
+        var coalescedMetrics = _service.CollectMetrics().BranchIntentsCoalesced;
+        Assert.AreEqual(49, coalescedMetrics["ensure"]);
+        Assert.AreEqual(49, coalescedMetrics["refresh"]);
+    }
+
+    [TestMethod]
+    public async Task AdvanceEnsureDoesNotCoalesceAcrossRetirement()
+    {
+        await SeedMainAt("A");
+        await CreateFeatureAt("B");
+        var hold = HoldWriter();
+        await _holdStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var baseline = MaxIntentId();
+        _remote.BranchHeads["feature"] = "D";
+
+        var beforeRetire = _service.EnsureSnapshotAsync(
+            Request("C", "feature") with { ExpectedHeadCommit = "B" });
+        await WaitUntil(() => IntentsAfter(baseline, "feature").Any(i => i.Kind == "ensure"));
+        var retire = _service.RetireBranchAsync(new RetireBranchRequest { Repository = Repo, Branch = "feature" });
+        await WaitUntil(() => IntentsAfter(baseline, "feature").Any(i => i.Kind == "retire"));
+        var afterRetire = _service.EnsureSnapshotAsync(
+            Request("D", "feature") with { ExpectedHeadCommit = "" });
+        await WaitUntil(() => IntentsAfter(baseline, "feature").Count(i => i.Kind == "ensure") == 2);
+
+        var intents = IntentsAfter(baseline, "feature");
+        var ensures = intents.Where(i => i.Kind == "ensure").ToArray();
+        var retirement = intents.Single(i => i.Kind == "retire");
+        Assert.IsTrue(ensures[0].Id < retirement.Id && retirement.Id < ensures[1].Id);
+        Assert.AreNotEqual("coalesced", ensures[0].Outcome);
+        Assert.AreEqual("pending", ensures[0].State);
+
+        _releaseHold.TrySetResult();
+        await Task.WhenAll(hold, beforeRetire, retire, afterRetire).WaitAsync(TimeSpan.FromSeconds(30));
+        await WaitUntil(() => HeadCommit("feature") == "D" && PendingRefreshCount() == 0);
+        Assert.IsTrue(retire.Result.Retired);
+        Assert.AreEqual(SnapshotJobStatus.Complete, beforeRetire.Result.Status);
+        Assert.AreEqual(SnapshotJobStatus.Complete, afterRetire.Result.Status);
+    }
+
+    [TestMethod]
+    public async Task PinnedAndSuppressedEnsuresAreNeverCoalesced()
+    {
+        await SeedMainAt("A");
+        var hold = HoldWriter();
+        await _holdStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var baseline = MaxIntentId();
+        _remote.Head = "C";
+
+        var suppressed = _service.EnsureSnapshotAsync(
+            Request("suppressed", "main") with { BranchUpdate = BranchUpdateMode.None });
+        var pinned = _service.EnsureSnapshotAsync(
+            Request("B", "main") with { TreeSha = "pinned-tree", ExpectedHeadCommit = "A" });
+        await WaitUntil(() => IntentsAfter(baseline, "main").Count(i => i.Kind == "ensure") == 1);
+        var newest = _service.EnsureSnapshotAsync(
+            Request("C", "main") with { ExpectedHeadCommit = "A" });
+        await WaitUntil(() => IntentsAfter(baseline, "main").Count(i => i.Kind == "ensure") == 2);
+
+        var ensureIntents = IntentsAfter(baseline, "main").Where(i => i.Kind == "ensure").ToArray();
+        Assert.AreEqual("pending", ensureIntents[0].State);
+        Assert.IsNull(ensureIntents[0].ReplacedByAdmissionId);
+        var hasSuppressedIntent = false;
+        foreach (var intent in IntentsAfter(baseline, "main"))
+        {
+            if (intent.PayloadJson is null)
+                continue;
+            using var payload = System.Text.Json.JsonDocument.Parse(intent.PayloadJson);
+            hasSuppressedIntent |= payload.RootElement.GetProperty("commit_sha").GetString() == "suppressed";
+        }
+        Assert.IsFalse(hasSuppressedIntent);
+
+        _releaseHold.TrySetResult();
+        await Task.WhenAll(hold, suppressed, pinned, newest).WaitAsync(TimeSpan.FromSeconds(30));
+        await WaitUntil(() => PendingRefreshCount() == 0);
+        Assert.AreEqual(SnapshotJobStatus.Complete, suppressed.Result.Status);
+        Assert.AreEqual(SnapshotJobStatus.Complete, pinned.Result.Status);
+        Assert.AreEqual(SnapshotJobStatus.Complete, newest.Result.Status);
+        Assert.IsTrue(_built.Contains("suppressed"));
+        Assert.IsTrue(_built.Contains("B"));
+        Assert.AreEqual("C", HeadCommit("main"));
+    }
+
+    [TestMethod]
+    public async Task RestartDoesNotReplayCoalescedEnsure()
+    {
+        await SeedMainAt("A");
+        var hold = HoldWriter();
+        await _holdStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var baseline = MaxIntentId();
+        _remote.Head = "C";
+
+        var older = _service.EnsureSnapshotAsync(
+            Request("B", "main") with { ExpectedHeadCommit = "A" });
+        await WaitUntil(() => IntentsAfter(baseline, "main").Count(i => i.Kind == "ensure") == 1);
+        var newest = _service.EnsureSnapshotAsync(
+            Request("C", "main") with { ExpectedHeadCommit = "A" });
+        await WaitUntil(() => IntentsAfter(baseline, "main").Count(i => i.Kind == "ensure") == 2);
+        var intents = IntentsAfter(baseline, "main").Where(i => i.Kind == "ensure").ToArray();
+        Assert.AreEqual("coalesced", intents[0].Outcome);
+        Assert.AreEqual(intents[1].AdmissionId, intents[0].ReplacedByAdmissionId);
+
+        _service.Dispose();
+        _service = StartService();
+        _releaseHold.TrySetResult();
+        await WaitUntil(() => PendingRefreshCount() == 0 && QueuedEnsureCount() == 0);
+        Assert.AreEqual(SnapshotJobStatus.Coalesced,
+            _service.GetStatusByIdentity(Request("B", "main").ToIdentity().Hash)!.Job.Status);
+        Assert.AreEqual(intents[1].AdmissionId,
+            _service.GetStatusByIdentity(Request("B", "main").ToIdentity().Hash)!.Job.ReplacedByAdmissionId);
+        Assert.IsFalse(_built.Contains("B"));
+        Assert.IsTrue(_built.Contains("C"));
+        Assert.AreEqual("C", HeadCommit("main"));
     }
 
     [TestMethod]
@@ -2336,11 +2552,10 @@ public sealed class DefaultBranchRefreshTests
         Assert.AreEqual(1, _built.Count(c => c == "Y"), "the retry attached E's snapshot");
     }
 
-    // Issue #273 (D2, FIFO since round 28): a push refresh admitted while E runs lands directly behind E's own pending
-    // following refresh and is absorbed into it, so nothing intervenes after E: an identical retry still shares E. (A
-    // retirement, or another ensure, admitted after E does intervene: Coalesce_IdenticalEnsureAfterAdmittedRetire_...)
+    // A newer refresh replaces E's pending following marker. A same-identity ensure admitted after that intervening
+    // request takes its own ordered turn rather than sharing E's admission.
     [TestMethod]
-    public async Task Coalesce_RefreshAbsorbedIntoEsOwnRefresh_DoesNotPreventSharing()
+    public async Task Coalesce_RefreshReplacesFollowingMarker_AndInterveningEnsureGetsOwnAdmission()
     {
         await SeedMainAt("A");
         await CreateFeatureAt("X");
@@ -2351,18 +2566,26 @@ public sealed class DefaultBranchRefreshTests
         var first = _service.EnsureSnapshotAsync(request);
         await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var refresh = await _service.BeginEnsureSnapshotAsync(Request("hint", "feature") with { Refresh = true });
-        Assert.AreEqual(SnapshotJobStatus.Coalesced, refresh.Status);
-        var ownRefresh = IntentsAfter(baseline, "feature").Single(i => i.Kind == "refresh");
-        Assert.AreEqual(ownRefresh.AdmissionId, refresh.AdmissionId, "the push shares E's own following refresh");
+        Assert.AreEqual(SnapshotJobStatus.Queued, refresh.Status);
+        var ownRefresh = IntentsAfter(baseline, "feature").First(i => i.Kind == "refresh");
+        Assert.AreNotEqual(ownRefresh.AdmissionId, refresh.AdmissionId);
+        Assert.AreEqual("coalesced", _service.GetRefreshAdmissionStatus(ownRefresh.AdmissionId!)!.Status);
+        Assert.AreEqual(refresh.AdmissionId,
+            _service.GetRefreshAdmissionStatus(ownRefresh.AdmissionId!)!.ReplacedByAdmissionId);
 
-        var shared = await _service.BeginEnsureSnapshotAsync(request).WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.IsTrue(shared.Attached);
+        var retry = _service.EnsureSnapshotAsync(request);
+        await WaitUntil(() => IntentsAfter(baseline, "feature").Count(i => i.Kind == "ensure") == 2);
         _releaseBlocked!.TrySetResult();
 
         var firstResult = await first.WaitAsync(TimeSpan.FromSeconds(10));
+        var retryResult = await retry.WaitAsync(TimeSpan.FromSeconds(10));
         await WaitUntil(() => PendingRefreshCount() == 0 && QueuedEnsureCount() == 0);
-        Assert.AreEqual(firstResult.AdmissionId, shared.AdmissionId);
-        Assert.AreEqual(1, IntentsAfter(baseline, "feature").Count(i => i.Kind == "ensure"));
+        Assert.AreNotEqual(firstResult.AdmissionId, retryResult.AdmissionId);
+        Assert.AreEqual(SnapshotJobStatus.Complete, retryResult.Status);
+        Assert.AreEqual(2, IntentsAfter(baseline, "feature").Count(i => i.Kind == "ensure"));
+        Assert.AreEqual("coalesced", _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)!.Status);
+        Assert.AreEqual(retryResult.AdmissionId,
+            _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)!.ReplacedByAdmissionId);
         Assert.AreEqual("Y", HeadCommit("feature"));
         Assert.AreEqual(1, _built.Count(c => c == "Y"));
     }
@@ -2628,13 +2851,13 @@ public sealed class DefaultBranchRefreshTests
                 await _service.BeginEnsureSnapshotAsync(Request("hint", "feature") with { Refresh = true });
         }
         int Settled() => IntentsAfter(baseline, "feature").Count(i => i.State == "settled");
-        int Refreshes() => IntentsAfter(baseline, "feature").Count(i => i.Kind == "refresh");
+        int Refreshes() => IntentsAfter(baseline, "feature")
+            .Count(i => i.Kind == "refresh" && i.State != "settled");
 
-        // Issue #273 (FIFO): every push lands directly behind the first, still pending refresh and is absorbed into it,
-        // so the queue stays one retirement plus one refresh however many pushes arrive.
+        // The queue retains settled replacement history but only one pending refresh behind the retirement.
         await Pushes(20);
         Assert.AreEqual(1, Refreshes());
-        Assert.AreEqual(0, Settled());
+        Assert.AreEqual(19, Settled());
 
         // Restart while the retirement's persisted retry deadline is still in the future, so it does not run before the
         // new instance's failure injection is in place.
@@ -2648,7 +2871,7 @@ public sealed class DefaultBranchRefreshTests
         await WaitUntil(() => IntentById(retireId).Attempts >= 2);
         await Pushes(5);
         Assert.AreEqual(1, Refreshes(), "the branch queue stays bounded behind the failing head");
-        Assert.AreEqual(0, Settled());
+        Assert.IsTrue(Settled() >= 19);
         Assert.AreNotEqual("settled", IntentById(retireId).State, "the failing head retried and is still unsettled");
         Assert.AreEqual("X", HeadCommit("feature"));
 

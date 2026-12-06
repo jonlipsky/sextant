@@ -18,13 +18,13 @@ public sealed record BranchIntent(
     int Attempts = 0,
     long? NextAttemptAt = null,
     string? LastError = null,
-    long? FollowingRefreshId = null);
+    long? FollowingRefreshId = null,
+    string? ReplacedByAdmissionId = null);
 
 /// <summary>
-/// Persists each branch's intent queue within the caller's transaction (issue #273, rule 3). The queue is a strict FIFO
-/// in admission (id) order: only its first unsettled intent runs, and no intent supersedes another. The only coalescing
-/// (rule 2) is a refresh admitted directly behind a pending, unclaimed refresh that is not waiting out a retry deadline:
-/// it is absorbed into that refresh.
+/// Persists each branch's intent queue within the caller's transaction (issue #273, rule 3). The queue is a FIFO in
+/// admission order: only its first unsettled intent runs. An admission may settle replaceable pending intents at the
+/// queue tail; claimed work and requests across a retirement/deletion boundary are never superseded.
 /// </summary>
 public sealed class BranchIntentStore(SqliteConnection connection)
 {
@@ -40,23 +40,6 @@ public sealed class BranchIntentStore(SqliteConnection connection)
         if (kind is not ("ensure" or "refresh" or "retire" or "delete"))
             throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported branch intent kind.");
         admissionId ??= NewAdmissionId();
-
-        // Rule 2: a refresh admitted directly behind a pending, unclaimed refresh that is waiting for its turn is absorbed
-        // into it: both callers share that one admission (and its id). A claimed refresh, or one waiting out a retry
-        // deadline, is never absorbed into; the new refresh queues behind it.
-        // The absorbed push is recorded as the refresh's latest admission (admitted_at): an upstream deletion yields to
-        // it (rule 5) and the refresh's maximum age counts from it (rule 7). Order is by id, so this moves nothing.
-        if (kind == "refresh"
-            && Tail(repositoryId, branch) is { Kind: "refresh", State: "pending", ClaimedByTurn: null } tail
-            && !(tail.NextAttemptAt > admittedAt))
-        {
-            using var touch = connection.CreateCommand();
-            touch.CommandText = "UPDATE branch_intents SET admitted_at = MAX(admitted_at, @at) WHERE id = @id;";
-            touch.Parameters.AddWithValue("@id", tail.Id);
-            touch.Parameters.AddWithValue("@at", admittedAt);
-            touch.ExecuteNonQuery();
-            return Get(tail.Id) ?? tail;
-        }
 
         long id;
         using (var insert = connection.CreateCommand())
@@ -154,9 +137,8 @@ public sealed class BranchIntentStore(SqliteConnection connection)
     /// ensure (<c>following_refresh_id</c>). Any other later intent means an identical ensure must be admitted on its own after it.
     /// <para>
     /// Only the transaction that would admit a live identical ensure evaluates this, and its decision is final: a share
-    /// admits no intent, and every admitted ensure intent takes its own turn. The queue is FIFO and nothing supersedes,
-    /// so while the ensure is unsettled every intent admitted after it is unsettled too (a refresh absorbed into an
-    /// earlier one leaves no row): no pruned row can hide one.
+    /// admits no intent. Settled replacement rows remain in the log, so a later admission still prevents sharing with
+    /// an older ensure even when eligible pending work after it was coalesced.
     /// </para>
     /// </summary>
     public bool IsNewestEnsureBefore(long intentId)
@@ -187,6 +169,59 @@ public sealed class BranchIntentStore(SqliteConnection connection)
         command.Parameters.AddWithValue("@repository", repositoryId);
         command.Parameters.AddWithValue("@branch", branch);
     });
+
+    /// <summary>
+    /// Settles the contiguous replaceable pending intents immediately before a newly admitted intent. The caller owns
+    /// the transaction and removes corresponding durable queue rows/markers before committing.
+    /// </summary>
+    public IReadOnlyList<BranchIntent> CoalesceTailBefore(
+        long repositoryId,
+        string branch,
+        long newIntentId,
+        string replacedByAdmissionId,
+        long settledAt,
+        Func<BranchIntent, bool> canReplace)
+    {
+        ArgumentNullException.ThrowIfNull(canReplace);
+        var replaced = new List<BranchIntent>();
+        while (true)
+        {
+            var tail = ReadOne(SelectColumns + "\n" + """
+                WHERE repository_id = @repository AND branch = @branch AND state <> 'settled' AND id < @before
+                ORDER BY id DESC LIMIT 1;
+                """, command =>
+            {
+                command.Parameters.AddWithValue("@repository", repositoryId);
+                command.Parameters.AddWithValue("@branch", branch);
+                command.Parameters.AddWithValue("@before", newIntentId);
+            });
+            if (tail is not { State: "pending", ClaimedByTurn: null, Attempts: 0, NextAttemptAt: null }
+                || tail.Kind is "retire" or "delete"
+                || !canReplace(tail))
+                break;
+
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE branch_intents
+                SET state = 'settled', outcome = 'coalesced', settled_at = @at,
+                    replaced_by_admission_id = @replacement
+                WHERE id = @id AND state = 'pending' AND claimed_by_turn IS NULL;
+                """;
+            command.Parameters.AddWithValue("@at", settledAt);
+            command.Parameters.AddWithValue("@replacement", replacedByAdmissionId);
+            command.Parameters.AddWithValue("@id", tail.Id);
+            if (command.ExecuteNonQuery() != 1)
+                break;
+            replaced.Add(tail with
+            {
+                State = "settled",
+                Outcome = "coalesced",
+                SettledAt = settledAt,
+                ReplacedByAdmissionId = replacedByAdmissionId
+            });
+        }
+        return replaced;
+    }
 
     /// <summary>
     /// Rule 5: whether any intent of the branch other than <paramref name="excludeId"/> was admitted at or after
@@ -322,7 +357,7 @@ public sealed class BranchIntentStore(SqliteConnection connection)
     internal const string ListHeadsSql = """
         SELECT id, repository_id, branch, kind, queued_ensure_id, admission_id, payload_json,
                state, outcome, admitted_at, settled_at,
-               claimed_by_turn, attempts, next_attempt_at, last_error, following_refresh_id
+               claimed_by_turn, attempts, next_attempt_at, last_error, following_refresh_id, replaced_by_admission_id
         FROM (SELECT *, ROW_NUMBER() OVER (
                   PARTITION BY repository_id, branch ORDER BY id) AS queue_rank
               FROM branch_intents
@@ -403,7 +438,7 @@ public sealed class BranchIntentStore(SqliteConnection connection)
     private const string SelectColumns = """
         SELECT id, repository_id, branch, kind, queued_ensure_id, admission_id, payload_json,
                state, outcome, admitted_at, settled_at,
-               claimed_by_turn, attempts, next_attempt_at, last_error, following_refresh_id
+               claimed_by_turn, attempts, next_attempt_at, last_error, following_refresh_id, replaced_by_admission_id
         FROM branch_intents
         """;
 
@@ -418,5 +453,6 @@ public sealed class BranchIntentStore(SqliteConnection connection)
         reader.IsDBNull(11) ? null : reader.GetString(11), reader.GetInt32(12),
         reader.IsDBNull(13) ? null : reader.GetInt64(13),
         reader.IsDBNull(14) ? null : reader.GetString(14),
-        reader.IsDBNull(15) ? null : reader.GetInt64(15));
+        reader.IsDBNull(15) ? null : reader.GetInt64(15),
+        reader.IsDBNull(16) ? null : reader.GetString(16));
 }

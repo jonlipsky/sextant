@@ -76,6 +76,7 @@ public sealed record SnapshotJobRow
     public long? StartedAt { get; init; }
     public long? CompletedAt { get; init; }
     public string? LastError { get; init; }
+    public string? ReplacedByAdmissionId { get; init; }
 }
 
 /// <summary>One structured, per-project diagnostic attached to a job.</summary>
@@ -241,6 +242,25 @@ public sealed class SnapshotJobStore(SqliteConnection connection)
         cmd.Parameters.AddWithValue("@err", (object?)lastError ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@id", jobId);
         cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>Settles a newly queued job that was coalesced before its writer turn.</summary>
+    public bool MarkCoalesced(long jobId, string replacedByAdmissionId)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            UPDATE snapshot_jobs
+               SET status = @status, snapshot_id = NULL, owner_token = NULL, completed_at = @now,
+                   updated_at = @now, last_error = @reason, replaced_by_admission_id = @replacement
+             WHERE id = @id AND status = @queued;
+            """;
+        cmd.Parameters.AddWithValue("@status", SnapshotJobStatus.Coalesced);
+        cmd.Parameters.AddWithValue("@queued", SnapshotJobStatus.Queued);
+        cmd.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        cmd.Parameters.AddWithValue("@reason", $"coalesced by admission {replacedByAdmissionId}");
+        cmd.Parameters.AddWithValue("@replacement", replacedByAdmissionId);
+        cmd.Parameters.AddWithValue("@id", jobId);
+        return cmd.ExecuteNonQuery() == 1;
     }
 
     /// <summary>
@@ -759,7 +779,8 @@ public sealed class SnapshotJobStore(SqliteConnection connection)
 
     private const string SelectJob = """
         SELECT id, identity_hash, repository_url, commit_sha, branch_name, status, snapshot_id,
-               owner_token, attempts, created_at, updated_at, started_at, completed_at, last_error
+               owner_token, attempts, created_at, updated_at, started_at, completed_at, last_error,
+               replaced_by_admission_id
         FROM snapshot_jobs
         """;
 
@@ -778,6 +799,7 @@ public sealed class SnapshotJobStore(SqliteConnection connection)
         UpdatedAt = reader.GetInt64(10),
         StartedAt = reader.IsDBNull(11) ? null : reader.GetInt64(11),
         CompletedAt = reader.IsDBNull(12) ? null : reader.GetInt64(12),
-        LastError = reader.IsDBNull(13) ? null : reader.GetString(13)
+        LastError = reader.IsDBNull(13) ? null : reader.GetString(13),
+        ReplacedByAdmissionId = reader.IsDBNull(14) ? null : reader.GetString(14)
     };
 }

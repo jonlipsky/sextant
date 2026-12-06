@@ -1752,12 +1752,15 @@ decision; an admitted write itself never gives up.
   `branch_intents` row before acknowledgment. Its global autoincrement `id` is the branch's admission order: each
   branch's intents form a **strict FIFO queue**, and only its first unsettled intent can run; priority lanes select
   among runnable branches, never reorder work within one branch, so a retire followed by a recreate stays in that
-  order. Nothing supersedes and nothing rotates. The only coalescing is between adjacent refreshes: a refresh request
-  admitted directly behind a pending, unclaimed refresh that is not waiting out a retry deadline is absorbed into it
-  (the request is answered with that refresh's `admission_id` and `coalesced`, and the refresh's `admitted_at`
-  advances to the absorbed push). Behind any other intent (a claimed or deferred refresh, an ensure, a retirement or
-  a deletion) it queues on its own, so a push is never absorbed across a retirement. Every branch-moving ensure's
-  own following refresh is admitted in its transaction, directly behind it.
+  order. An ensure or refresh admission can coalesce the contiguous tail of pending, unclaimed work: refreshes and
+  ensures with `branch_update: advance` (the default) that do not pin a custom identity via `tree_sha`, `config_hash`,
+  `rebuild_generation` or `branch_head_sequence`. `branch_update: none` ensures are not replaceable. A claimed or
+  retrying intent, a non-replaceable ensure, or a retirement/deletion stops the scan, so replacements never cross
+  those requests. The queue keeps at most the running request plus the newest pending ensure and its own following
+  refresh. Every replaced intent is settled as `coalesced` and records the replacing request's `admission_id`; its
+  `queued_ensures` row or pending-refresh marker is removed in the same transaction. The replaced ensure's job status
+  and refresh-admission status expose `replaced_by_admission_id`, so restart replay cannot restore replaced work.
+  Every branch-moving ensure's own following refresh is admitted in its transaction, directly behind it.
   **Retries and expiry (rule 7).** A failing intent keeps its place and retries on its own due time
   (`next_attempt_at`, 30 seconds doubling to one hour); there is no periodic sweep. Every intent kind expires after
   `QUEUED_ENSURE_MAX_AGE_HOURS` (default 168) with no effect: a queued ensure is dropped by its replay step, a
@@ -1771,11 +1774,11 @@ decision; an admitted write itself never gives up.
   An identical branch-moving ensure (same request and caller) shares a still-running earlier ensure E only when
   the admission transaction that would otherwise admit it finds E's intent still the branch's newest: the only
   intent allowed after E is E's own following refresh, whose id is recorded on E's intent
-  (`following_refresh_id`); a push refresh admitted behind E's own pending refresh is absorbed into it and does not
-  intervene. The decision is made once, in that admission transaction, and stored by its effect: a share admits no
-  intent, and an admitted ensure intent always takes its own turn. Replay never re-derives it, so retention may
-  prune settled intents on its plain seven-day schedule (in a FIFO nothing admitted after E can settle while E is
-  unsettled). Any later retire, delete or ensure means the request is admitted as its own ensure intent with its
+  (`following_refresh_id`). New requests behind E may coalesce it only if it and its following refresh are both
+  replaceable tail work. The decision is made once, in that admission transaction, and stored by its effect: a share admits no
+  intent, and an admitted ensure intent takes its own turn unless a newer admission coalesces it. Replay never
+  re-derives it, so retention may prune settled intents on its plain seven-day schedule. Any later retire, delete or
+  non-replacing ensure means the request is admitted as its own ensure intent with its
   own refresh and runs in order after them, attaching E's snapshot without another worker run. A shared request
   reuses E's result and `admission_id`, including on its queued `202` while E still waits for the writer; the
   decision waits for E's own admission transaction to finish. Only a `503` issued before that decision carries the
@@ -1814,9 +1817,11 @@ decision; an admitted write itself never gives up.
   forbidden by current repository policy, or no longer granted to the user; each row's replay step (see above)
   makes that decision in the same transaction that deletes it, so a grant restored before a retried drop admits the
   row instead, and a drop that has not committed is never resurrected. Startup resumes queued ensures and pending
-  retire/delete intents; their order on a branch is the intent queue's. A replayed queued ensure is durable, so it never shares: it takes its own turn at its
-  place, which is always correct for an identical request (its earlier twin's effect is already applied and nothing
-  after it has run), even when that twin has since settled or been pruned. Refresh markers replay independently. Every intent still waits
+  retire/delete intents; their order on a branch is the intent queue's. A replayed ensure retains its recorded place
+  unless a newer admission coalesces its eligible pending tail; replaced ensure rows are deleted with their settlement
+  and cannot be restored by replay. A non-replaced ensure takes its recorded turn, which is correct for an identical
+  request (its earlier twin's effect is already applied and nothing after it has run), even when that twin has since
+  settled or been pruned. Refresh markers replay independently. Every intent still waits
   for earlier intents of its branch. A 503 may precede admission, so it does not prove whether the operation
   committed; a retry after it shares the earlier ensure only if nothing was admitted on the branch in between.
   - A reserved `job_id` can answer `404` until replay registers the job; re-ensure the identity if needed.
@@ -1837,9 +1842,10 @@ branch can be a **refresh request**, not a chained set of push commits. The
 push caller identifies it explicitly in `POST /control/ensure` with `"refresh": true`; without that field,
 including for an ordinary `expected_head_commit` CAS, the request is an explicit ensure. Admission commits a
 durable `pending_refreshes` marker and a following `branch_intents` row before responding. Each request receives its own
-`202` response with `status: "queued"` (or `coalesced` when it was absorbed into the pending refresh directly ahead
-of it, whose `admission_id` it then carries), a string `admission_id`, and no `job_id` field. Refreshes run in their
-branch's FIFO order like every other intent (see Branch ordering): nothing supersedes them. Refresh requests create no job or reserve a job id until their turn. The
+`202` response with `status: "queued"` and its own string `admission_id`; it has no `job_id` field. A later request
+can settle this refresh as `coalesced`; `/control/refresh-status/{admission}` reports its `replaced_by_admission_id`.
+Refreshes run in their branch's FIFO order like every other intent (see Branch ordering), and create no job or reserve
+a job id until their turn. The
 request's commit, `before`/`expected_head_commit`, and `forced` values appear only in the admission audit record;
 they are not saved as marker data or used to select an indexed commit.
 Retry a 503: the service-owned admission may still commit after the response. A retry after that marker is claimed
@@ -1897,9 +1903,10 @@ Every branch intent (refresh, ensure, retire and delete) has a public string adm
 response carries `kind` (`refresh`, `ensure`, `retire` or `delete`) and its state. A non-refresh intent reports
 `queued`, `retrying` (with `attempts`, `next_attempt_at` and `last_error`), `claimed`, or its settled outcome: the
 ensure's job status, or a retirement or deletion outcome (`retired`, `absent`, `deleted`, `already_gone` or a guard
-reason). For a refresh it returns `queued`, `claimed`,
+reason). Replaced ensure jobs also expose `replaced_by_admission_id` in `/control/status/{job_id}`. For a refresh it returns `queued`, `claimed`,
 `retrying` (with `attempts`, `next_attempt_at`, and `last_error`), `completed` (with `snapshot_id` and
-`commit_sha`), `expired` (past the max age, without effect), or `unknown`. Completed refresh outcomes are retained
+`commit_sha`), `coalesced` (with `replaced_by_admission_id`), `expired` (past the max age, without effect), or
+`unknown`. Completed refresh outcomes are retained
 for seven days and pruned at startup, on refresh admission and by maintenance; retirement/deletion outcomes are read
 from the durable intent log, whose settled rows are pruned after seven days by a bounded, indexed oldest-first scan. A user caller
 can read an admission only when its repository is visible to that caller.
@@ -1924,7 +1931,8 @@ best-effort semantics.
 This covers worker failure or unsupported results, CAS/sequence mismatch, superseded or coalesced intermediates,
 transient requeues, exceptions, caller cancellation, shutdown before or during a turn, and partial results.
 The admission fails closed if persistence fails; a crash cannot record an outcome without its marker.
-Explicit ensures retain their commit, guards and own turns, and their marker resolves the latest head. In the
+Explicit ensures retain their commit and guards; their pending intent may be coalesced only when it is an eligible
+advance request at the contiguous unclaimed tail, and their following marker resolves the latest head. In the
 absence of a concurrent retirement, A -> B -> C converges to C (or newer) even if B fails, without another push or a handover.
 `branch_update: none` remains historical work and creates no marker. Locate mode without a remote-head resolver
 retains its legacy linked-successor semantics.
@@ -1937,9 +1945,9 @@ expires; deleting a branch confirmed deleted upstream from a refresh is out of s
   outcomes.
 - `queued` is a marker-admission status, not a job outcome. Poll the admission-status endpoint
   for refresh progress; ordinary explicit ensures continue to use the job status API.
-- HTTP refresh always returns its committed admission (`queued`, or `coalesced` when absorbed) with HTTP 202
-  immediately, whether `wait` is omitted, true, or false. Poll the admission-status endpoint for completion;
-  refresh responses omit `job_id`.
+- HTTP refresh always returns its committed admission (`queued`) with HTTP 202 immediately, whether `wait` is omitted,
+  true, or false. A newer admission can later settle it as `coalesced`; poll the admission-status endpoint for its
+  outcome and replacing admission id. Refresh responses omit `job_id`.
 
 **Forward-only branch-head advance (Phase 14, issue #84).** An ensure request may carry an optional
 monotonic `branch_head_sequence`. Because the service ensures *every* delivered commit (including
@@ -2977,6 +2985,8 @@ rows.
   The recent job metric reflects recorded outcomes completed in that window, not a fresh audit of
   historical coverage rows. The cumulative no-sample rate value of 1.0 remains for wire compatibility;
   it is not used as evidence of recent health.
+- `sextant_branch_intents_coalesced_total{kind}` counts replaced pending `ensure` and `refresh` intents since
+  process start. Coalescing is committed durably before the counter is incremented.
 - `jobs.queued_ensures` reports depth and oldest age in seconds for the total, expedited and normal lanes,
   including waiting admissions in memory and durable `queued_ensures` rows. Prometheus exposes
   `sextant_queued_ensures_depth` and `sextant_queued_ensures_oldest_age_seconds` by lane.

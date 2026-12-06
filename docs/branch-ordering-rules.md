@@ -13,11 +13,17 @@ let default-branch and user requests go first.
    provided GitHub and a worker are reachable.
 2. **Coalesce.** While the writer is busy, several pushes to one branch produce at most two indexes: the one running
    and the newest. A replaced request reports `coalesced` and the id of the request that replaced it. A running index
-   is never cancelled.
+   is never cancelled. At admission, only the contiguous tail of pending, unclaimed work can be replaced: refreshes and
+   ensures with `branch_update: advance` (omitted means `advance`) that do not pin a custom snapshot with
+   `tree_sha`, `config_hash`, `rebuild_generation`, or `branch_head_sequence`. A `branch_update: none` ensure is not
+   replaceable. A pending retirement or deletion, a claimed/retrying intent, or any non-replaceable ensure stops the
+   scan; no earlier work is coalesced across it. Each replaced admission is settled independently and records the
+   replacing admission id.
 3. **Priority.** Default-branch and user-initiated requests run before feature-branch push and reconcile requests.
    Within one branch, order is admission order, so a retire followed by a recreate stays in that order (#158).
 4. **Conditional updates.** A request with an expected head never moves a pointer that isn't at that head. Every
-   request ends with a stated outcome, never silently: `complete`, `coalesced`, `refused` with a reason, or `expired`.
+   request ends with a stated outcome, never silently: `complete`, `coalesced` with the replacing admission id,
+   `refused` with a reason, or `expired`.
 5. **Retirements.** A retirement never removes a branch that has a push admitted after it.
 6. **Durability.** A request answered with 202 survives a restart and finishes with one of the outcomes in rule 4.
 7. **Retries.** A failing request retries with bounded backoff, on its own due time rather than a periodic sweep,

@@ -26,8 +26,8 @@ public sealed record CompletedRefreshAdmission(
 
 /// <summary>
 /// The status of any branch intent by its public admission id (issue #273, B3). <see cref="Kind"/> is
-/// <c>refresh</c>, <c>ensure</c>, <c>retire</c> or <c>delete</c>. A refresh request absorbed into an earlier pending
-/// refresh is answered with that refresh's admission id, so its status is that refresh's.
+/// <c>refresh</c>, <c>ensure</c>, <c>retire</c> or <c>delete</c>. A replaced request reports <c>coalesced</c> and the
+/// admission id that replaced it.
 /// </summary>
 public sealed record RefreshAdmissionStatus(
     string AdmissionId,
@@ -39,7 +39,8 @@ public sealed record RefreshAdmissionStatus(
     string? LastError,
     long? SnapshotId,
     string? CommitSha,
-    string Kind = "refresh");
+    string Kind = "refresh",
+    string? ReplacedByAdmissionId = null);
 
 /// <summary>Persists service-owned watched-branch refresh markers and their completed outcomes.</summary>
 public sealed class PendingRefreshStore(SqliteConnection connection)
@@ -102,7 +103,7 @@ public sealed class PendingRefreshStore(SqliteConnection connection)
     public RefreshAdmissionStatus? GetStatus(string admissionId)
     {
         var intent = new BranchIntentStore(connection).GetByAdmissionId(admissionId);
-        if (intent is not null && intent.Kind != "refresh")
+        if (intent is not null && (intent.Kind != "refresh" || intent.Outcome == "coalesced"))
             return new RefreshAdmissionStatus(
                 admissionId, GetRepositoryUrl(intent.RepositoryId), intent.Branch,
                 intent.State switch
@@ -112,7 +113,7 @@ public sealed class PendingRefreshStore(SqliteConnection connection)
                     _ => intent.Outcome ?? "settled"
                 },
                 intent.Attempts, intent.State == "pending" ? intent.NextAttemptAt : null, intent.LastError,
-                null, null, intent.Kind);
+                null, null, intent.Kind, intent.ReplacedByAdmissionId);
         var pending = GetByAdmissionId(admissionId);
         if (pending is not null)
             return new RefreshAdmissionStatus(
@@ -195,6 +196,17 @@ public sealed class PendingRefreshStore(SqliteConnection connection)
             """;
         command.Parameters.AddWithValue("@admission", admissionId);
         command.Parameters.AddWithValue("@turn", turnId);
+        return command.ExecuteNonQuery() == 1;
+    }
+
+    public bool DeleteUnclaimed(string admissionId)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            DELETE FROM pending_refreshes
+            WHERE admission_id = @admission AND claimed_by_turn IS NULL;
+            """;
+        command.Parameters.AddWithValue("@admission", admissionId);
         return command.ExecuteNonQuery() == 1;
     }
 

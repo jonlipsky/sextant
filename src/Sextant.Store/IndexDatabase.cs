@@ -289,22 +289,21 @@ public sealed class IndexDatabase : IDisposable
     public static int LatestSchemaVersion => LoadMigrations().Max(m => m.version);
 
     /// <summary>
-    /// Migrations that change nothing a snapshot contains: they only create or drop indexes (issues #196, #256 and #303), or
-    /// create a <see cref="ServiceJobTables">service job table</see> and its indexes (issues #267, #273 and #299). They change no
-    /// table or row the indexer writes, so snapshots remain identical and do not advance
+    /// Migrations that change nothing a snapshot contains: they create/drop indexes, create service job tables, or add
+    /// nullable metadata columns to service-owned job tables. They change no table or row the indexer writes, so snapshots remain identical and do not advance
     /// <see cref="SnapshotSchemaVersion"/>. Before 025 every migration advanced the snapshot schema (023 is an
     /// index-only migration that did), and those identities are left as they are.
     /// </summary>
     public static IReadOnlySet<int> IdentityNeutralMigrations { get; } =
-        new HashSet<int> { 25, 27, 28, 29, 30, 31, 32, 33, 35 };
+        new HashSet<int> { 25, 27, 28, 29, 30, 31, 32, 33, 35, 42 };
 
     /// <summary>
     /// Tables the service keeps about its jobs only: job telemetry (issue #267), branch-advance handovers (issue
-    /// #273), idle-retired branch heads (issue #299), completed refresh admission statuses, and identity retry deadlines. Never read or
+    /// #273), idle-retired branch heads (issue #299), snapshot jobs and their status metadata, completed refresh admission statuses, and identity retry deadlines. Never read or
     /// written by the indexer, and never part of a snapshot. Creating one is identity-neutral.
     /// </summary>
     public static IReadOnlySet<string> ServiceJobTables { get; } =
-        new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "snapshot_job_timings", "branch_advance_handovers", "retired_branch_heads", "writer_run_state", "queued_ensures", "pending_refreshes", "completed_refresh_admissions", "branch_intents" };
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "snapshot_jobs", "snapshot_job_timings", "branch_advance_handovers", "retired_branch_heads", "writer_run_state", "queued_ensures", "pending_refreshes", "completed_refresh_admissions", "branch_intents" };
 
     /// <summary>
     /// The schema version folded into a snapshot's identity (<c>SnapshotIdentity.SchemaVersion</c>) and compared by

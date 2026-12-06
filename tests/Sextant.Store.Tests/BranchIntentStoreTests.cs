@@ -6,10 +6,9 @@ namespace Sextant.Store.Tests;
 [TestClass]
 public sealed class BranchIntentStoreTests
 {
-    // Issue #273 (FIFO): nothing supersedes. A refresh admitted directly behind a pending, unclaimed refresh is absorbed
-    // into it; behind any other kind, or behind a claimed refresh, it queues on its own; every intent runs in order.
+    // Issue #433: replacement is explicit and limited to the contiguous pending, unclaimed tail.
     [TestMethod]
-    public void Admit_IsFifo_AndOnlyAbsorbsAdjacentPendingRefreshes()
+    public void Admit_IsFifo_AndCoalescesOnlyTheReplaceableTail()
     {
         var db = CreateDatabase(out var path);
         try
@@ -18,27 +17,39 @@ public sealed class BranchIntentStoreTests
             var repositoryId = AddRepository(connection);
             var store = new BranchIntentStore(connection);
 
-            var refresh = store.Admit(repositoryId, "feature/a", "refresh", null, "refresh-1", null, 10);
-            var absorbed = store.Admit(repositoryId, "feature/a", "refresh", null, "refresh-2", null, 11);
-            Assert.AreEqual(refresh.Id, absorbed.Id, "an adjacent pending refresh absorbs the new one");
-            Assert.AreEqual("refresh-1", absorbed.AdmissionId);
-            Assert.IsNull(store.GetByAdmissionId("refresh-2"));
+            var firstRefresh = store.Admit(repositoryId, "feature/a", "refresh", null, "refresh-1", null, 10);
+            var secondRefresh = store.Admit(repositoryId, "feature/a", "refresh", null, "refresh-2", null, 11);
+            var ensure = store.Admit(repositoryId, "feature/a", "ensure", 1, "ensure-1", "{}", 12);
+            var replaced = store.CoalesceTailBefore(
+                repositoryId, "feature/a", ensure.Id, ensure.AdmissionId!, 13, _ => true);
+            Assert.AreEqual(2, replaced.Count);
+            Assert.AreEqual("coalesced", store.Get(firstRefresh.Id)!.Outcome);
+            Assert.AreEqual(ensure.AdmissionId, store.Get(firstRefresh.Id)!.ReplacedByAdmissionId);
+            Assert.AreEqual("coalesced", store.Get(secondRefresh.Id)!.Outcome);
+            Assert.AreEqual(ensure.Id, store.Head(repositoryId, "feature/a")?.Id);
 
-            var retirement = store.Admit(repositoryId, "feature/a", "retire", null, null, "{}", 12);
-            Assert.AreEqual("pending", store.Get(refresh.Id)!.State, "a later retirement never supersedes a refresh");
-            var later = store.Admit(repositoryId, "feature/a", "refresh", null, "refresh-3", null, 13);
-            Assert.AreNotEqual(refresh.Id, later.Id, "behind a retirement a refresh queues on its own");
-            Assert.AreEqual(refresh.Id, store.Head(repositoryId, "feature/a")?.Id);
+            var retirement = store.Admit(repositoryId, "feature/a", "retire", null, null, "{}", 14);
+            var later = store.Admit(repositoryId, "feature/a", "refresh", null, "refresh-3", null, 15);
+            var newest = store.Admit(repositoryId, "feature/a", "refresh", null, "refresh-4", null, 16);
+            var behindRetire = store.CoalesceTailBefore(
+                repositoryId, "feature/a", newest.Id, newest.AdmissionId!, 17, _ => true);
+            Assert.AreEqual(1, behindRetire.Count);
+            Assert.AreEqual("coalesced", store.Get(later.Id)!.Outcome);
+            Assert.IsNull(store.Get(retirement.Id)!.Outcome, "replacement stops at a retirement");
+            Assert.IsNull(store.Get(ensure.Id)!.Outcome, "no earlier work is coalesced across a retirement");
 
-            Assert.IsTrue(store.Claim(refresh.Id));
-            Assert.IsTrue(store.Settle(refresh.Id, "complete", 14));
+            Assert.AreEqual(ensure.Id, store.Head(repositoryId, "feature/a")?.Id);
+            Assert.IsTrue(store.Claim(ensure.Id));
+            Assert.IsTrue(store.Settle(ensure.Id, "complete", 18));
             Assert.AreEqual(retirement.Id, store.Head(repositoryId, "feature/a")?.Id);
-            Assert.IsTrue(store.Settle(retirement.Id, "retired", 15));
-            Assert.AreEqual(later.Id, store.Head(repositoryId, "feature/a")?.Id);
+            Assert.IsTrue(store.Settle(retirement.Id, "retired", 19));
+            Assert.AreEqual(newest.Id, store.Head(repositoryId, "feature/a")?.Id);
 
-            Assert.IsTrue(store.Claim(later.Id));
-            var behindClaimed = store.Admit(repositoryId, "feature/a", "refresh", null, "refresh-4", null, 16);
-            Assert.AreNotEqual(later.Id, behindClaimed.Id, "a claimed refresh is never absorbed into");
+            Assert.IsTrue(store.Claim(newest.Id));
+            var behindClaimed = store.Admit(repositoryId, "feature/a", "refresh", null, "refresh-5", null, 20);
+            var none = store.CoalesceTailBefore(
+                repositoryId, "feature/a", behindClaimed.Id, behindClaimed.AdmissionId!, 21, _ => true);
+            Assert.AreEqual(0, none.Count, "a claimed refresh is never replaced");
         }
         finally
         {
