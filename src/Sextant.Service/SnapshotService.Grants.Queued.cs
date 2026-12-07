@@ -14,6 +14,8 @@ namespace Sextant.Service;
 // as for a live admission. Branch-moving remote ensures require durable convergence admission before running.
 public sealed partial class SnapshotService
 {
+    private sealed record CoalescedIntentBatch(BranchIntent Intent, IReadOnlyList<BranchIntent> Replaced);
+
     private long _ensureSeq;
     // Per branch, the latest live ensure admission: an identical request may share it. A branch-moving remote ensure
     // shares only when its admission transaction finds that ensure's intent still the branch's newest (issue #273, D2).
@@ -176,6 +178,15 @@ public sealed partial class SnapshotService
     {
         var replaced = new BranchIntentStore(conn).CoalesceTailBefore(
             newIntent.RepositoryId, newIntent.Branch, newIntent.Id, replacingAdmissionId, now, CanReplaceIntent);
+        SettleCoalescedIntents(conn, replaced, replacingAdmissionId);
+        return replaced;
+    }
+
+    private void SettleCoalescedIntents(
+        Microsoft.Data.Sqlite.SqliteConnection conn,
+        IReadOnlyList<BranchIntent> replaced,
+        string replacingAdmissionId)
+    {
         var refreshes = new PendingRefreshStore(conn);
         foreach (var intent in replaced)
         {
@@ -207,7 +218,42 @@ public sealed partial class SnapshotService
             delete.Parameters.AddWithValue("@seq", seq);
             delete.ExecuteNonQuery();
         }
-        return replaced;
+    }
+
+    private BranchIntent? CoalesceSupersededEnsureAtTurn(long seq)
+    {
+        var outcome = GrantWrite(conn =>
+        {
+            var intents = new BranchIntentStore(conn);
+            if (intents.GetByQueuedEnsureId(seq) is not
+                { Kind: "ensure", State: "pending", ClaimedByTurn: null, Attempts: 0, NextAttemptAt: null } current
+                || !CanReplaceIntent(current)
+                || intents.Head(current.RepositoryId, current.Branch)?.Id != current.Id)
+                return null;
+
+            var successor = intents.ReplaceableEnsureSuccessor(
+                current.RepositoryId, current.Branch, current.Id, CanReplaceIntent);
+            if (successor?.AdmissionId is not { } replacement)
+                return null;
+
+            var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+            var replaced = intents.CoalesceTailBefore(
+                current.RepositoryId, current.Branch, successor.Id, replacement, now, CanReplaceIntent);
+            var replacedCurrent = replaced.FirstOrDefault(intent => intent.Id == current.Id);
+            if (replacedCurrent is null)
+                return null;
+
+            SettleCoalescedIntents(conn, replaced, replacement);
+            return new CoalescedIntentBatch(replacedCurrent, replaced);
+        }, synchronizeQueuedMetrics: true);
+
+        if (outcome is null)
+            return null;
+        foreach (var intent in outcome.Replaced)
+            _metrics.RecordBranchIntentCoalesced(intent.Kind);
+        WakeBranchIntent(outcome.Intent.RepositoryId, outcome.Intent.Branch);
+        SchedulePendingRefreshes();
+        return outcome.Intent;
     }
 
     private static bool CanReplaceIntent(BranchIntent intent)

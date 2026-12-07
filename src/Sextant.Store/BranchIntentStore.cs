@@ -195,9 +195,7 @@ public sealed class BranchIntentStore(SqliteConnection connection)
                 command.Parameters.AddWithValue("@branch", branch);
                 command.Parameters.AddWithValue("@before", newIntentId);
             });
-            if (tail is not { State: "pending", ClaimedByTurn: null, Attempts: 0, NextAttemptAt: null }
-                || tail.Kind is "retire" or "delete"
-                || !canReplace(tail))
+            if (tail is null || !IsReplaceable(tail, canReplace))
                 break;
 
             using var command = connection.CreateCommand();
@@ -222,6 +220,47 @@ public sealed class BranchIntentStore(SqliteConnection connection)
         }
         return replaced;
     }
+
+    /// <summary>
+    /// Finds the newest replaceable pending ensure after <paramref name="intentId"/> before the first non-replaceable
+    /// intent. Unlike <see cref="CoalesceTailBefore"/>, this inspects settled rows too: any intervening intent that
+    /// already ran or was claimed/retried remains a barrier.
+    /// </summary>
+    public BranchIntent? ReplaceableEnsureSuccessor(
+        long repositoryId,
+        string branch,
+        long intentId,
+        Func<BranchIntent, bool> canReplace)
+    {
+        ArgumentNullException.ThrowIfNull(canReplace);
+        using var command = connection.CreateCommand();
+        command.CommandText = SelectColumns + "\n" + """
+            WHERE repository_id = @repository AND branch = @branch AND id > @id
+            ORDER BY id;
+            """;
+        command.Parameters.AddWithValue("@repository", repositoryId);
+        command.Parameters.AddWithValue("@branch", branch);
+        command.Parameters.AddWithValue("@id", intentId);
+        using var reader = command.ExecuteReader();
+        BranchIntent? successor = null;
+        while (reader.Read())
+        {
+            var intent = Read(reader);
+            if (!IsReplaceable(intent, canReplace))
+                break;
+            if (intent.Kind == "ensure" && intent.AdmissionId is not null)
+                successor = intent;
+        }
+        return successor;
+    }
+
+    private static bool IsReplaceable(BranchIntent intent, Func<BranchIntent, bool> canReplace) =>
+        intent.State == "pending"
+        && intent.ClaimedByTurn is null
+        && intent.Attempts == 0
+        && intent.NextAttemptAt is null
+        && intent.Kind is not ("retire" or "delete")
+        && canReplace(intent);
 
     /// <summary>
     /// Rule 5: whether any intent of the branch other than <paramref name="excludeId"/> was admitted at or after
