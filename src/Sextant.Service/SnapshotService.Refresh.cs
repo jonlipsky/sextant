@@ -406,7 +406,10 @@ public sealed partial class SnapshotService
                         var ownsDefault = string.Equals(observation.DefaultBranch, marker.Branch, StringComparison.Ordinal);
                         if (!string.Equals(observation.Head, head, StringComparison.OrdinalIgnoreCase))
                         {
-                            RetryRefresh(marker, claimTurn, "remote_head_changed", immediate: true);
+                            if (result.SnapshotId is long driftTarget
+                                && await CanPublishBuiltRefreshHeadAsync(marker, head, observation.Head).ConfigureAwait(false))
+                                RepairRefreshPointer(marker, head, driftTarget, ownsDefault);
+                            RetryRefresh(marker, claimTurn, "remote_head_changed");
                             claimed = false;
                             continue;
                         }
@@ -595,6 +598,40 @@ public sealed partial class SnapshotService
         WakeBranchIntent(marker.RepositoryId, marker.Branch);
         SchedulePendingRefreshes();
         return new EnsureSnapshotResult { Status = "expired", AdmissionId = marker.AdmissionId, Reason = "refresh_expired" };
+    }
+
+    private async Task<bool> CanPublishBuiltRefreshHeadAsync(
+        PendingRefresh marker, string builtHead, string? observedHead)
+    {
+        if (string.IsNullOrWhiteSpace(observedHead))
+            return false;
+
+        var remoteMove = await IsRepairAncestorAsync(
+            marker.RepositoryUrl, builtHead, observedHead, _lifetime.Token).ConfigureAwait(false);
+        if (remoteMove.IsAncestor != true)
+            return false;
+
+        var publishedCommit = ReadCatalog(conn =>
+        {
+            var snapshots = new SnapshotStore(conn);
+            var branchId = snapshots.GetBranchId(marker.RepositoryId, marker.Branch);
+            if (branchId is not long id || snapshots.GetBranchSnapshotId(id) is not long snapshotId)
+                return (HasPublishedSnapshot: false, CommitSha: (string?)null);
+
+            var snapshot = snapshots.GetById(snapshotId);
+            if (snapshot is not { Status: SnapshotStatus.Complete, PublishedAt: not null })
+                return (HasPublishedSnapshot: false, CommitSha: (string?)null);
+
+            return (HasPublishedSnapshot: true, CommitSha: snapshots.GetCommitSha(snapshot.CommitId));
+        });
+        if (!publishedCommit.HasPublishedSnapshot)
+            return true;
+        if (publishedCommit.CommitSha is not string previousHead)
+            return false;
+
+        var pointerMove = await IsRepairAncestorAsync(
+            marker.RepositoryUrl, previousHead, builtHead, _lifetime.Token).ConfigureAwait(false);
+        return pointerMove.IsAncestor == true;
     }
 
     private bool RepairRefreshPointer(PendingRefresh marker, string verifiedHead, long target, bool ownsDefault)
