@@ -666,8 +666,11 @@ public sealed class DefaultBranchRefreshTests
         _remote.Head = "C";
         BlockCommit("C");
         releaseB.TrySetResult();
+        await WaitUntil(() => PendingRefreshAttempts() == 1);
+        Assert.AreEqual("B", HeadCommit("main"));
+        _clock.Advance(TimeSpan.FromMinutes(1));
         await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.AreEqual("A", HeadCommit("main"));
+        Assert.AreEqual("B", HeadCommit("main"));
         _releaseBlocked!.TrySetResult();
         await WaitUntil(() => PendingRefreshCount() == 0);
         Assert.AreEqual("C", HeadCommit("main"));
@@ -705,8 +708,11 @@ public sealed class DefaultBranchRefreshTests
             Assert.AreEqual("A", HeadCommit("main"));
             Assert.AreEqual(1, PendingRefreshCount());
             release.TrySetResult();
+            await WaitUntil(() => PendingRefreshAttempts() == 1);
+            Assert.AreEqual("B", HeadCommit("main"));
+            _clock.Advance(TimeSpan.FromMinutes(1));
             await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.AreEqual("A", HeadCommit("main"), "B must not be selected after C was observed");
+            Assert.AreEqual("B", HeadCommit("main"), "B is the latest built ancestor of the newly observed C");
             Assert.AreEqual(1, PendingRefreshCount());
             _releaseBlocked!.TrySetResult();
             await WaitUntil(() => PendingRefreshCount() == 0);
@@ -749,8 +755,11 @@ public sealed class DefaultBranchRefreshTests
         _remote.Head = "C";
         BlockCommit("C");
         release.TrySetResult();
+        await WaitUntil(() => PendingRefreshAttempts() == 1);
+        Assert.AreEqual("B", HeadCommit("main"));
+        _clock.Advance(TimeSpan.FromMinutes(1));
         await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.AreEqual("A", HeadCommit("main"));
+        Assert.AreEqual("B", HeadCommit("main"));
         Assert.AreEqual(1, PendingRefreshCount());
         _releaseBlocked!.TrySetResult();
         await WaitUntil(() => PendingRefreshCount() == 0);
@@ -909,6 +918,8 @@ public sealed class DefaultBranchRefreshTests
         Assert.AreEqual(1, PendingRefreshCount(claimedOnly: true));
         _releaseBlocked!.TrySetResult();
 
+        await WaitUntil(() => PendingRefreshAttempts() == 1);
+        _clock.Advance(TimeSpan.FromMinutes(1));
         await WaitUntil(() => PendingRefreshCount() == 0);
         CollectionAssert.AreEqual(new[] { "A", "B", "C" }, _built.ToArray());
         Assert.AreEqual("C", HeadCommit("main"));
@@ -2453,11 +2464,142 @@ public sealed class DefaultBranchRefreshTests
         await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
         _remote.Head = "C";
         _releaseBlocked!.TrySetResult();
+        await WaitUntil(() => PendingRefreshAttempts() == 1);
+        Assert.AreEqual("B", HeadCommit("main"));
+        _clock.Advance(TimeSpan.FromMinutes(1));
         var result = await refresh.WaitAsync(TimeSpan.FromSeconds(20));
         Assert.AreEqual(SnapshotJobStatus.Complete, result.Status);
         Assert.AreEqual("C", HeadCommit("main"));
         Assert.AreEqual(0, PendingRefreshCount());
         CollectionAssert.AreEqual(new[] { "A", "B", "C" }, _built.ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ForwardRemoteMovePublishesBuiltHeadWithoutAnExistingPointerThenCatchesUp(bool partial)
+    {
+        _remote.Head = "B";
+        _remote.AllAncestors = true;
+        if (partial)
+            _partialCommits["B"] = true;
+        BlockCommit("B");
+        var admission = await AdmitPush("ignored", "");
+        await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        _remote.Head = "C";
+        _releaseBlocked!.TrySetResult();
+
+        await WaitUntil(() => PendingRefreshAttempts() == 1);
+        Assert.AreEqual("B", HeadCommit("main"), "the completed index is useful progress despite a newer remote head");
+        Assert.AreEqual("retrying", _service.GetRefreshAdmissionStatus(admission.AdmissionId!)!.Status);
+        AssertProgressRetryUsesBaseDelay();
+        CollectionAssert.AreEqual(new[] { "B" }, _built.ToArray());
+
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        await WaitUntil(() => PendingRefreshCount() == 0);
+        Assert.AreEqual("C", HeadCommit("main"));
+        CollectionAssert.AreEqual(new[] { "B", "C" }, _built.ToArray());
+    }
+
+    [TestMethod]
+    public async Task ForwardRemoteMoveAdvancesPublishedAncestorAndLeavesRefreshPending()
+    {
+        await SeedMainAt("A");
+        _remote.Head = "B";
+        _remote.AllAncestors = true;
+        BlockCommit("B");
+        var admission = await AdmitPush("ignored", "A");
+        await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        _remote.Head = "C";
+        _releaseBlocked!.TrySetResult();
+
+        await WaitUntil(() => PendingRefreshAttempts() == 1);
+        Assert.AreEqual("B", HeadCommit("main"));
+        Assert.AreEqual("retrying", _service.GetRefreshAdmissionStatus(admission.AdmissionId!)!.Status);
+        AssertProgressRetryUsesBaseDelay();
+    }
+
+    [TestMethod]
+    public async Task ForwardRemoteMoveAfterEarlierFailuresStillRetriesAfterTheBaseDelay()
+    {
+        await SeedMainAt("A");
+        _remote.Head = "B";
+        _remote.AllAncestors = true;
+        BlockCommit("B");
+        // Simulate a refresh that already failed many times (production had attempts = 8) before this claim.
+        _service.BeforeRefreshClaim = () => SetPendingRefreshAttempts(8);
+        var admission = await AdmitPush("ignored", "A");
+        await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        _service.BeforeRefreshClaim = null;
+
+        _remote.Head = "C";
+        _releaseBlocked!.TrySetResult();
+
+        await WaitUntil(() => PendingRefreshAttempts() == 9);
+        Assert.AreEqual("B", HeadCommit("main"));
+        var delay = PendingRefreshNextAttemptAt() - _clock.GetUtcNow().ToUnixTimeMilliseconds();
+        Assert.IsTrue(delay <= 30_000, $"progress retry waited {delay} ms; expected the base delay, not the attempt-8 backoff");
+        Assert.AreEqual("retrying", _service.GetRefreshAdmissionStatus(admission.AdmissionId!)!.Status);
+    }
+
+    [TestMethod]
+    public async Task ForcePushedRemoteHeadDoesNotPublishBuiltHead()
+    {
+        await SeedMainAt("A");
+        _remote.Head = "B";
+        _remote.AllAncestors = true;
+        BlockCommit("B");
+        await AdmitPush("ignored", "A");
+        await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        _remote.Head = "Z";
+        _remote.NonAncestorPairs.Add(("B", "Z"));
+        _releaseBlocked!.TrySetResult();
+
+        await WaitUntil(() => PendingRefreshAttempts() == 1);
+        Assert.AreEqual("A", HeadCommit("main"));
+        CollectionAssert.AreEqual(new[] { "A", "B" }, _built.ToArray());
+    }
+
+    [TestMethod]
+    public async Task UnknownRemoteAncestryDoesNotPublishBuiltHead()
+    {
+        _remote.Head = "B";
+        _remote.AncestryUnavailable = true;
+        BlockCommit("B");
+        await AdmitPush("ignored", "");
+        await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        _remote.Head = "C";
+        _releaseBlocked!.TrySetResult();
+
+        await WaitUntil(() => PendingRefreshAttempts() == 1);
+        Assert.IsNull(HeadCommit("main"));
+        CollectionAssert.AreEqual(new[] { "B" }, _built.ToArray());
+    }
+
+    [TestMethod]
+    public async Task RemoteHeadChangedRefreshYieldsToAnotherRepositoriesQueuedEnsure()
+    {
+        _remote.Head = "B";
+        _remote.AllAncestors = true;
+        _remote.BranchHeads["other"] = "O";
+        BlockCommit("B");
+        await AdmitPush("ignored", "");
+        await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var other = _service.EnsureSnapshotAsync(Request("O", "other") with { ExpectedHeadCommit = "" });
+        await WaitUntil(() => QueuedEnsureCount() == 1);
+
+        _remote.Head = "C";
+        _releaseBlocked!.TrySetResult();
+
+        var otherResult = await other.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.AreEqual(SnapshotJobStatus.Complete, otherResult.Status);
+        await WaitUntil(() => PendingRefreshAttempts() == 1);
+        Assert.AreEqual("B", HeadCommit("main"));
+        CollectionAssert.AreEqual(new[] { "B", "O" }, _built.ToArray());
     }
 
     [TestMethod]
@@ -3364,6 +3506,28 @@ public sealed class DefaultBranchRefreshTests
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
+    private long PendingRefreshNextAttemptAt()
+    {
+        using var conn = _db.OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT next_attempt_at FROM pending_refreshes ORDER BY admitted_at LIMIT 1;";
+        return Convert.ToInt64(cmd.ExecuteScalar());
+    }
+
+    private void SetPendingRefreshAttempts(int attempts)
+    {
+        using var cmd = _db.GetConnection().CreateCommand();
+        cmd.CommandText = "UPDATE pending_refreshes SET attempts = @a;";
+        cmd.Parameters.AddWithValue("@a", attempts);
+        cmd.ExecuteNonQuery();
+    }
+
+    private void AssertProgressRetryUsesBaseDelay()
+    {
+        var delay = PendingRefreshNextAttemptAt() - _clock.GetUtcNow().ToUnixTimeMilliseconds();
+        Assert.IsTrue(delay > 0 && delay <= 30_000, $"progress retry waited {delay} ms; expected the base delay");
+    }
+
     private int PendingRefreshAttempts()
     {
         using var conn = _db.OpenReadConnection();
@@ -3548,6 +3712,7 @@ public sealed class DefaultBranchRefreshTests
         public bool NonAncestor { get; set; }
         public bool AllAncestors { get; set; }
         public bool AncestryUnavailable { get; set; }
+        public HashSet<(string Ancestor, string Descendant)> NonAncestorPairs { get; } = [];
         public Action? OnHeadRead { get; set; }
         public Action? AfterStateRead { get; set; }
         public int TimeoutHeadReads
@@ -3662,10 +3827,12 @@ public sealed class DefaultBranchRefreshTests
 
         public bool? IsAncestor(
             string repositoryRemoteUrl, string ancestor, string descendant, CancellationToken cancellationToken = default) =>
-            AncestryUnavailable ? null : AllAncestors || string.Equals(ancestor, descendant, StringComparison.OrdinalIgnoreCase)
+            AncestryUnavailable ? null
+            : NonAncestorPairs.Contains((ancestor, descendant)) ? false
+            : AllAncestors || string.Equals(ancestor, descendant, StringComparison.OrdinalIgnoreCase)
             || (!NonAncestor &&
-               ((string.Equals(ancestor, "A", StringComparison.OrdinalIgnoreCase)
-                && descendant is "B" or "C" or "E")
+              ((string.Equals(ancestor, "A", StringComparison.OrdinalIgnoreCase)
+               && descendant is "B" or "C" or "E")
             || (string.Equals(ancestor, "B", StringComparison.OrdinalIgnoreCase) && descendant == "C")
             || (string.Equals(ancestor, "X", StringComparison.OrdinalIgnoreCase) && descendant == "C")));
 
