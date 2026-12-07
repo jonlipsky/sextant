@@ -92,9 +92,10 @@ public class ProjectExclusionCoverageTests
         Assert.AreEqual(0, result.Coverage.ProjectsSkipped);
         Assert.IsTrue(result.Coverage.Exclusions!.All(e => e.Reason == ProjectExclusionReason.PlatformUnavailable));
         CollectionAssert.AreEqual(
-            new[] { "android; no_application_host", "ios; platform_pack_binding", "macos; workload_missing", "windows; windows_tooling" },
-            result.Coverage.Exclusions!.Select(e => e.Detail).OrderBy(d => d, StringComparer.Ordinal).ToArray());
-        StringAssert.Contains(result.Coverage.Notes!.Single(), "4 project version(s) were excluded");
+            new[] { "android; no_application_host", "macos; workload_missing", "windows; windows_tooling" },
+            result.Coverage.Exclusions!.Select(e => e.Detail).OrderBy(d => d, StringComparer.Ordinal).ToArray(),
+            "the iOS version bound against its reference pack is indexed, so it is not an exclusion (#438)");
+        StringAssert.Contains(result.Coverage.Notes!.Single(), "3 project version(s) were excluded");
         Assert.AreEqual(3, result.Diagnostics.Count(d => d.Code == "project_excluded"));
         Assert.IsFalse(result.Diagnostics.Any(d => d.Code == "project_evaluation_degraded"));
         Assert.AreEqual(JobDiagnosticSeverity.Info, result.Diagnostics.Single(d => d.Code == "platform_reference_pack").Severity);
