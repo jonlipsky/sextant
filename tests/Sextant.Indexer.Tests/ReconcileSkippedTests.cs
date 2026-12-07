@@ -46,6 +46,13 @@ public sealed class ReconcileSkippedTests
         ], [], null);
 
         StringAssert.Contains(result.DegradedProjects.Single().Reason, tooling);
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                Failure("Version conflict detected for Some.Package (NU1605)."),
+                Failure(tooling)
+            },
+            result.DegradedProjects.Single().FailureMessages.ToArray());
 
         var noEvidence = SolutionLoader.ReconcileLoads([a], solution,
             [new SolutionLoader.LoadFailure(null, a, Failure("Version conflict detected for Some.Package (NU1605)."))], [], null);
@@ -545,6 +552,7 @@ public sealed class ReconcileSkippedTests
 
         Assert.AreEqual(0, result.DegradedProjects.Count);
         Assert.AreEqual(1, result.UnattributedFailureCount);
+        CollectionAssert.AreEqual(new[] { failures[0].Message }, result.UnattributedFailureMessages.ToArray());
     }
 
     [TestMethod]

@@ -405,10 +405,13 @@ public static class SolutionLoader
         IReadOnlyList<DegradedProject> DegradedProjects,
         int UnattributedFailureCount)
     {
+        internal IReadOnlyList<string> UnattributedFailureMessages { get; init; } = [];
+
         internal SolutionLoadResult ToResult(Solution solution) => new(solution, SkippedProjects)
         {
             DegradedProjects = DegradedProjects,
-            UnattributedFailureCount = UnattributedFailureCount
+            UnattributedFailureCount = UnattributedFailureCount,
+            UnattributedFailureMessages = UnattributedFailureMessages
         };
     }
 
@@ -470,23 +473,25 @@ public static class SolutionLoader
                 var candidates = variant.Documents.Any()
                     ? projectFailures.Where(f => !replayed.Contains(f)).ToList()
                     : projectFailures;
-                var failure = candidates.FirstOrDefault(f => f.ProjectId == variant.Id)
-                    ?? candidates.FirstOrDefault(f => f.ProjectId == null);
+                var relevantFailures = candidates.Where(f => f.ProjectId == variant.Id || f.ProjectId == null).ToList();
+                var failure = relevantFailures.FirstOrDefault(f => f.ProjectId == variant.Id)
+                    ?? relevantFailures.FirstOrDefault();
                 var reason = failure?.Message ?? thrown?.Reason;
                 // The first failure is not always the one that explains the variant: keep the workload failure when the
                 // variant has several, else any other failure an exclusion rule reads (a missing import, desktop
                 // MSBuild, Windows tooling), so the order the failures arrive in never decides the classification.
-                var ofVariant = candidates.Where(f => f.ProjectId == variant.Id).ToList();
-                if (ofVariant.Count == 0)
-                    ofVariant = candidates.Where(f => f.ProjectId == null).ToList();
-                if ((ofVariant.FirstOrDefault(f => PlatformReferencePacks.IsWorkloadFailure(f.Message))
-                        ?? ofVariant.FirstOrDefault(f => ProjectExclusionClassifier.IsExclusionEvidence(f.Message))) is { } evidenceFailure)
+                if ((relevantFailures.FirstOrDefault(f => PlatformReferencePacks.IsWorkloadFailure(f.Message))
+                        ?? relevantFailures.FirstOrDefault(f => ProjectExclusionClassifier.IsExclusionEvidence(f.Message))) is { } evidenceFailure)
                     reason = evidenceFailure.Message;
                 if (reason == null)
                     continue;
                 var tfm = VariantFramework(variant, expected);
                 if (variant.Documents.Any())
-                    degraded.Add(new DegradedProject(projectPath, tfm, reason) { ProjectId = variant.Id });
+                    degraded.Add(new DegradedProject(projectPath, tfm, reason)
+                    {
+                        ProjectId = variant.Id,
+                        FailureMessages = relevantFailures.Select(f => f.Message).Distinct(StringComparer.Ordinal).ToList()
+                    });
                 else
                     result.Add(new SkippedProject(projectPath, reason) { TargetFramework = tfm });
             }
@@ -511,7 +516,11 @@ public static class SolutionLoader
             onDiagnostic?.Invoke($"Skipped project '{skip.ProjectName}' ({skip.TargetFramework ?? "unknown TFM"}): {skip.Reason}");
         foreach (var project in degradedVersions)
             onDiagnostic?.Invoke($"Degraded project '{Path.GetFileName(project.ProjectPath)}' ({project.TargetFramework ?? "unknown TFM"}): {project.Reason}");
-        return new LoadReconciliation(skips, degradedVersions, resolvedFailures.Count(f => !attributed.Contains(f)));
+        var unattributedFailures = resolvedFailures.Where(f => !attributed.Contains(f)).ToList();
+        return new LoadReconciliation(skips, degradedVersions, unattributedFailures.Count)
+        {
+            UnattributedFailureMessages = unattributedFailures.Select(f => f.Message).Distinct(StringComparer.Ordinal).ToList()
+        };
     }
 
     // A loaded project the solution does not declare (reached through a project reference) replays its own

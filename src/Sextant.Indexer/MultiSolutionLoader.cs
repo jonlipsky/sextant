@@ -52,6 +52,8 @@ public sealed record MultiSolutionLoadResult(
 
     public int UnattributedFailureCount { get; init; }
 
+    public IReadOnlyList<string> UnattributedFailureMessages { get; init; } = [];
+
     /// <summary>
     /// Degraded Apple-platform projects compiled against their platform reference pack because the workload is missing
     /// (issue #295). They remain in <see cref="DegradedProjects"/>: the index is still partial.
@@ -216,7 +218,8 @@ public static class MultiSolutionLoader
             DeferredProjects = loaded.DeferredProjects,
             DegradedProjects = loaded.DegradedProjects,
             PlatformPackBindings = packBindings,
-            UnattributedFailureCount = loaded.UnattributedFailureCount
+            UnattributedFailureCount = loaded.UnattributedFailureCount,
+            UnattributedFailureMessages = loaded.UnattributedFailureMessages
         };
     }
 
