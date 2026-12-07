@@ -32,9 +32,7 @@ A repository without a Windows target evaluates and restores exactly as before. 
 checkout's files, never on the host. The service worker image pre-installs `Microsoft.WindowsDesktop.App.Ref` into
 `dotnet/packs`, so a Windows repository's jobs do not download it each time.
 The installed pack supplies WPF and Windows Forms references for semantic indexing on Linux; the worker does not run
-Windows code or produce final application binaries. A missing `PresentationCore` reference is therefore an evaluation
-gap, not Windows-only tooling evidence. Genuine Windows-only tools such as `mt.exe` and XAML compilation remain
-exclusion evidence.
+Windows code or produce final application binaries.
 
 Degraded and unattributed evaluation diagnostics include the first MSBuild/NuGet error codes and a bounded sample of
 sanitized messages. URLs and local paths are removed before the details are stored in the job diagnostic ledger.

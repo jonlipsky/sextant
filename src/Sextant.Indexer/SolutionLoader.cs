@@ -473,13 +473,16 @@ public static class SolutionLoader
                 var candidates = variant.Documents.Any()
                     ? projectFailures.Where(f => !replayed.Contains(f)).ToList()
                     : projectFailures;
-                var relevantFailures = candidates.Where(f => f.ProjectId == variant.Id || f.ProjectId == null).ToList();
-                var failure = relevantFailures.FirstOrDefault(f => f.ProjectId == variant.Id)
-                    ?? relevantFailures.FirstOrDefault();
+                var failure = candidates.FirstOrDefault(f => f.ProjectId == variant.Id)
+                    ?? candidates.FirstOrDefault(f => f.ProjectId == null);
                 var reason = failure?.Message ?? thrown?.Reason;
                 // The first failure is not always the one that explains the variant: keep the workload failure when the
                 // variant has several, else any other failure an exclusion rule reads (a missing import, desktop
                 // MSBuild, Windows tooling), so the order the failures arrive in never decides the classification.
+                // A variant's own failures take precedence: a whole-load failure is read only when it has none.
+                var relevantFailures = candidates.Where(f => f.ProjectId == variant.Id).ToList();
+                if (relevantFailures.Count == 0)
+                    relevantFailures = candidates.Where(f => f.ProjectId == null).ToList();
                 if ((relevantFailures.FirstOrDefault(f => PlatformReferencePacks.IsWorkloadFailure(f.Message))
                         ?? relevantFailures.FirstOrDefault(f => ProjectExclusionClassifier.IsExclusionEvidence(f.Message))) is { } evidenceFailure)
                     reason = evidenceFailure.Message;

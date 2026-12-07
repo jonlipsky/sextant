@@ -112,7 +112,9 @@ public static partial class ProjectExclusionClassifier
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex NoApplicationHostPattern();
 
-    [GeneratedRegex(@"WindowsAppSDKSelfContained requires a supported Windows architecture|XamlCompiler output file|XamlCompiler\.exe|(?<![\w.-])mt\.exe\b",
+    // The WPF targets' own check ("Project file must include the .NET Framework assembly 'PresentationCore, ...' in the
+    // reference list"): the WPF reference assemblies ship with the Windows desktop targeting pack only.
+    [GeneratedRegex(@"WindowsAppSDKSelfContained requires a supported Windows architecture|XamlCompiler output file|XamlCompiler\.exe|(?<![\w.-])mt\.exe\b|Project file must include the \.NET Framework assembly 'Presentation",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex WindowsToolingPattern();
 

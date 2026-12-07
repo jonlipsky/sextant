@@ -116,20 +116,6 @@ public class ProjectExclusionCoverageTests
     }
 
     [TestMethod]
-    public void MissingWindowsDesktopReferenceIsNotTreatedAsWindowsOnlyTooling()
-    {
-        var win = Sdk("src/Win/Win.csproj");
-        const string missingDesktopReference =
-            "Project file must include the .NET Framework assembly 'PresentationCore, PresentationFramework' in the reference list.";
-
-        var exclusion = ProjectExclusionClassifier.Classify(
-            "src/Win/Win.csproj", "net10.0-windows", win, missingDesktopReference,
-            worker: new WorkerPlatform(IsWindows: false, IsMacOS: false));
-
-        Assert.IsNull(exclusion, "the Windows desktop reference pack can be restored and bound on Linux");
-    }
-
-    [TestMethod]
     public void EvaluationDiagnosticsIncludeSanitizedErrorCodesAndMessages()
     {
         var project = Sdk("src/Win/Win.csproj");
