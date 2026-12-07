@@ -33,6 +33,59 @@ public sealed class EvaluationGlobalPropertiesTests
     }
 
     [TestMethod]
+    public void AppleRestoreProps_AreLimitedToMissingWorkloadsAndVersionlessAppleTfms()
+    {
+        var dotnetRoot = Path.Combine(_dir, "dotnet");
+        AddManifest(dotnetRoot, "ios", "Microsoft.iOS.Ref.net10.0_18.0", "18.0.100");
+        AddManifest(dotnetRoot, "maccatalyst", "Microsoft.MacCatalyst.Ref.net10.0_18.0", "18.0.100");
+        AddManifest(dotnetRoot, "tvos", "Microsoft.tvOS.Ref.net10.0_18.0", "18.0.100");
+        var installedIos = Path.Combine(dotnetRoot, "metadata", "workloads", "10.0.100", "InstalledWorkloads", "ios");
+        Directory.CreateDirectory(Path.GetDirectoryName(installedIos)!);
+        File.WriteAllText(installedIos, string.Empty);
+        var project = Project("Apple",
+            "<TargetFrameworks>net10.0;net10.0-ios;net10.0-maccatalyst;net10.0-tvos;net10.0-ios18.0;net10.0-macos;net10.0-windows</TargetFrameworks>");
+
+        var properties = EvaluationGlobalProperties.For([project], dotnetRoot);
+
+        var customProps = properties.Single(p => p.Key == "BeforeTargetFrameworkInferenceTargets").Value;
+        var contents = File.ReadAllText(customProps);
+        Assert.IsFalse(contents.Contains("net10.0-ios'", StringComparison.Ordinal), "the installed iOS workload is not overridden");
+        StringAssert.Contains(contents, "'$(TargetFramework)' == 'net10.0-maccatalyst'");
+        StringAssert.Contains(contents, "'$(TargetFramework)' == 'net10.0-tvos'");
+        StringAssert.Contains(contents, "<TargetPlatformVersion Condition=\"'$(TargetPlatformVersion)' == ''\">18.0</TargetPlatformVersion>");
+        Assert.AreEqual(2, Count(contents, "<UseAppHost>false</UseAppHost>"));
+        Assert.IsFalse(contents.Contains("net10.0-ios18.0", StringComparison.Ordinal), "an explicitly versioned TFM is untouched");
+        Assert.IsFalse(contents.Contains("net10.0-macos", StringComparison.Ordinal));
+        Assert.IsFalse(contents.Contains("net10.0-windows", StringComparison.Ordinal));
+        Assert.IsFalse(contents.Contains("'$(TargetFramework)' == 'net10.0'", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void AppleRestoreProps_CanBeDisabledForLoadsWithoutTheReferencePackOptIn()
+    {
+        var dotnetRoot = Path.Combine(_dir, "dotnet");
+        AddManifest(dotnetRoot, "ios", "Microsoft.iOS.Ref.net10.0_18.0", "18.0.100");
+        var project = Project("Apple", "<TargetFramework>net10.0-ios</TargetFramework>");
+
+        var properties = EvaluationGlobalProperties.For([project], dotnetRoot, enableAppleRestoreTargeting: false);
+
+        Assert.AreEqual(0, properties.Count);
+    }
+
+    [TestMethod]
+    public void AppleRestoreProps_AreDetectedFromUseMauiAndTheNearestDirectoryBuildProps()
+    {
+        var dotnetRoot = Path.Combine(_dir, "dotnet");
+        AddManifest(dotnetRoot, "ios", "Microsoft.iOS.Ref.net10.0_18.0", "18.0.100");
+        File.WriteAllText(Path.Combine(_dir, "Directory.Build.props"),
+            "<Project><PropertyGroup><UseMaui>true</UseMaui></PropertyGroup></Project>");
+        var project = Project("Maui", "<TargetFramework>$(MauiTfm)</TargetFramework>");
+
+        Assert.IsTrue(EvaluationGlobalProperties.For([project], dotnetRoot)
+            .Any(p => p.Key == "BeforeTargetFrameworkInferenceTargets"));
+    }
+
+    [TestMethod]
     [DataRow("<TargetFramework>net10.0-windows</TargetFramework>")]
     [DataRow("<TargetFramework>NET8.0-Windows10.0.19041.0</TargetFramework>")]
     [DataRow("<TargetFrameworks>net10.0;net10.0-windows10.0.19041.0</TargetFrameworks>")]
@@ -120,5 +173,29 @@ public sealed class EvaluationGlobalPropertiesTests
         var path = Path.Combine(dir, name + ".csproj");
         File.WriteAllText(path, $"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>{properties}</PropertyGroup></Project>");
         return path;
+    }
+
+    private void AddManifest(string dotnetRoot, string platform, string packId, string packageVersion)
+    {
+        var manifest = Path.Combine(dotnetRoot, "sdk-manifests", "10.0.100",
+            $"microsoft.net.sdk.{platform}", "10.0.100", "WorkloadManifest.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(manifest)!);
+        var json = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            packs = new Dictionary<string, object> { [packId] = new { version = packageVersion } }
+        });
+        File.WriteAllText(manifest, json);
+    }
+
+    private static int Count(string text, string value)
+    {
+        var count = 0;
+        var index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+        return count;
     }
 }

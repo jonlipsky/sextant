@@ -187,15 +187,15 @@ public static partial class ProjectExclusionClassifier
 
     /// <summary>
     /// The kind of evidence in <paramref name="reason"/> that a version of <paramref name="platform"/> failed because
-    /// of its platform, or null. <paramref name="platformPackBound"/> (the version was bound against a platform
-    /// reference pack) is itself evidence that the workload is missing. The message need not name the version's own
+    /// of its platform, or null. A version bound against a platform reference pack is not excluded: the project is in
+    /// the index. The message need not name the version's own
     /// target framework: a macOS version is blocked by a sibling's platform failure. A message that merely mentions
     /// a platform is not evidence, and an SDK-pin failure never is.
     /// </summary>
     public static string? EvidenceFor(string platform, string? reason, bool platformPackBound = false)
     {
         if (platformPackBound)
-            return PlatformEvidence.PlatformPackBinding;
+            return null;
         if (string.IsNullOrEmpty(reason))
             return null;
         if (IsWorkloadFailure(reason))

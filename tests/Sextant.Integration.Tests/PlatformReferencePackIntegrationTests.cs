@@ -65,7 +65,7 @@ public sealed class PlatformReferencePackIntegrationTests : IDisposable
     }
 
     [TestMethod]
-    public async Task Worker_RecordsAnExcludedIosProjectBoundToTheReferencePackAsProvenance()
+    public async Task Worker_RestoresAndBindsPackagesForAnIosProjectWithoutExcludingIt()
     {
         if (OperatingSystem.IsMacOS() || OperatingSystem.IsWindows())
             Assert.Inconclusive("the iOS workload may be installable on this host; the missing-workload path is Linux-specific.");
@@ -89,32 +89,38 @@ public sealed class PlatformReferencePackIntegrationTests : IDisposable
 
         Assert.IsNotNull(result.SnapshotId, "the snapshot is published: " + result.Error);
         var diagnostics = string.Join("; ", result.Projects.Select(p => $"{p.Code} {p.ProjectPath}: {p.Message}"));
-        if (!result.Projects.Any(p => p.Code == "platform_reference_pack") && diagnostics.Contains("could not be downloaded", StringComparison.Ordinal))
-            Assert.Inconclusive("nuget.org is unreachable: " + diagnostics);
-        Assert.IsTrue(result.Projects.Any(p => p.Code == "platform_reference_pack"), diagnostics);
         var coverage = new SnapshotCoverageStore(db.GetConnection()).Get(result.SnapshotId.Value)!;
-        Assert.AreEqual(JobDiagnosticSeverity.Info, result.Projects.First(p => p.Code == "platform_reference_pack").Severity);
-        Assert.IsTrue(result.Projects.Any(p => p.Code == "project_excluded"), diagnostics);
-        Assert.IsTrue(coverage.Exclusions!.Any(e => e.Detail.EndsWith("platform_pack_binding", StringComparison.Ordinal)),
-            string.Join("; ", coverage.Exclusions!.Select(e => e.Detail)));
+        if (result.Projects.FirstOrDefault(p => p.Code == "platform_reference_pack") is { } packDiagnostic)
+            Assert.AreEqual(JobDiagnosticSeverity.Info, packDiagnostic.Severity);
+        Assert.IsFalse(result.Projects.Any(p => p.Code == "project_excluded"), diagnostics);
+        Assert.IsFalse(coverage.Exclusions?.Any(e => e.Detail?.EndsWith("platform_pack_binding", StringComparison.Ordinal) == true) == true);
         Assert.IsFalse(coverage.Reasons.Any(r => r.Contains("reference pack without the workload", StringComparison.Ordinal)),
             string.Join(" ", coverage.Reasons));
         Assert.AreEqual(SnapshotCoverageVerdict.Complete, coverage.Verdict, string.Join(" | ", coverage.Reasons));
         Assert.IsTrue(coverage.Binding is null || coverage.Binding.Projects.All(p => p.UnboundNames == 0),
             "the platform types bind: " + string.Join("; ", coverage.Binding?.Projects.Select(p => $"{p.Project}: {p.UnboundNames}") ?? []));
+        var assets = File.ReadAllText(Path.Combine(_checkout, "src", "Ios", "obj", "project.assets.json"));
+        StringAssert.Contains(assets, "Newtonsoft.Json/13.0.3");
+        var loaded = await MultiSolutionLoader.LoadAsync([Path.Combine(_checkout, "App.slnx")]);
+        var compilation = await loaded.Solution.Projects.Single().GetCompilationAsync();
+        Assert.IsNotNull(compilation?.GetTypeByMetadataName("Newtonsoft.Json.JsonConvert"));
     }
 
-    private void WriteFixture()
+    private void WriteFixture(bool includePackageReference = false)
     {
         Write("App.slnx", "<Solution>\n  <Project Path=\"src/Ios/Ios.csproj\" />\n</Solution>\n");
+        var packageReference = includePackageReference
+            ? """<ItemGroup><PackageReference Include="Newtonsoft.Json" Version="13.0.3" /></ItemGroup>"""
+            : string.Empty;
         Write("src/Ios/Ios.csproj", $"""
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFramework>{Net}-ios</TargetFramework>
               </PropertyGroup>
+              {packageReference}
             </Project>
             """);
-        Write("src/Ios/Cell.cs", """
+        var source = """
             namespace Ios
             {
                 public class Cell : UIKit.UIView
@@ -128,12 +134,17 @@ public sealed class PlatformReferencePackIntegrationTests : IDisposable
                     }
                 }
             }
-            """);
+            """;
+        if (includePackageReference)
+            source = source.Replace("public void Press()",
+                "public string ToJson() => Newtonsoft.Json.JsonConvert.SerializeObject(Title);" + Environment.NewLine + "                    public void Press()",
+                StringComparison.Ordinal);
+        Write("src/Ios/Cell.cs", source);
     }
 
     private string CreateRepo()
     {
-        WriteFixture();
+        WriteFixture(includePackageReference: true);
         Write(".gitignore", "bin/\nobj/\n");
         try
         {

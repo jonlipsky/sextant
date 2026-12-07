@@ -130,7 +130,8 @@ public static class MultiSolutionLoader
         CancellationToken cancellationToken = default,
         string? scratchDirectory = null,
         PlatformPackOptions? platformPacks = null,
-        string? generatorCacheDirectory = null)
+        string? generatorCacheDirectory = null,
+        bool enableAppleRestoreTargeting = false)
     {
         if (solutionPaths.Count == 0)
             throw new ArgumentException("At least one solution path is required.", nameof(solutionPaths));
@@ -150,7 +151,7 @@ public static class MultiSolutionLoader
             // determinism/parity test coverage — is unchanged. A multi-solution no-config checkout selects the
             // union (#124) and takes the per-project branch below.
             loaded = await SolutionLoader.LoadSolutionResilientlyAsync(
-                solutionPaths[0], onDiagnostic, cancellationToken).ConfigureAwait(false);
+                solutionPaths[0], onDiagnostic, cancellationToken, enableAppleRestoreTargeting).ConfigureAwait(false);
         }
         else if (UnionSolutionWriter.Partition(solutionPaths, union) is var partition && partition.CanLoadInOnePass)
         {
@@ -165,7 +166,8 @@ public static class MultiSolutionLoader
             try
             {
                 loaded = await SolutionLoader.LoadUnionInOnePassAsync(
-                    union, partition, generatedDirectory, onDiagnostic, deadline, onProgress, cancellationToken)
+                    union, partition, generatedDirectory, onDiagnostic, deadline, onProgress, cancellationToken,
+                    enableAppleRestoreTargeting)
                     .ConfigureAwait(false);
             }
             finally
@@ -177,16 +179,17 @@ public static class MultiSolutionLoader
         {
             onDiagnostic?.Invoke($"Loading the solution union project by project: {partition.Reason}.");
             loaded = await SolutionLoader.LoadProjectsResilientlyAsync(
-                union, onDiagnostic, deadline, onProgress, cancellationToken).ConfigureAwait(false);
+                union, onDiagnostic, deadline, onProgress, cancellationToken, enableAppleRestoreTargeting).ConfigureAwait(false);
         }
 
         IReadOnlyList<PlatformPackBinding> packBindings = [];
         if (platformPacks is not null)
-            onDiagnostic?.Invoke($"Platform reference pack: {loaded.DegradedProjects.Count} degraded project version(s) considered.");
-        if (platformPacks is not null && loaded.DegradedProjects.Count > 0)
         {
+            var candidates = PlatformReferencePacks.FindCandidates(
+                loaded.Solution, loaded.DegradedProjects, platformPacks.DotnetRoot);
+            onDiagnostic?.Invoke($"Platform reference pack: {candidates.Count} candidate project version(s) considered.");
             var (withPacks, bindings) = await PlatformReferencePacks.ApplyAsync(
-                loaded.Solution, loaded.DegradedProjects, platformPacks, onDiagnostic, cancellationToken).ConfigureAwait(false);
+                loaded.Solution, candidates, platformPacks, onDiagnostic, cancellationToken).ConfigureAwait(false);
             loaded = loaded with { Solution = withPacks };
             packBindings = bindings;
         }

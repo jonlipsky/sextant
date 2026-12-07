@@ -22,6 +22,9 @@ public sealed record DegradedProject(string ProjectPath, string? TargetFramework
 {
     /// <summary>The workspace project of the degraded version, when known (the platform reference pack is added to it, issue #295).</summary>
     public ProjectId? ProjectId { get; init; }
+
+    /// <summary>True when the project's Apple workload is absent, even if injected restore properties allowed evaluation.</summary>
+    public bool MissingWorkload { get; init; }
 }
 
 /// <summary>

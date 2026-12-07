@@ -23,6 +23,8 @@ public sealed record PlatformTarget(int DotnetMajor, ApplePlatform Platform, Ver
 /// <summary>A reference pack named by a workload manifest.</summary>
 public sealed record PlatformPackId(string Id, string Version);
 
+internal sealed record PlatformPackDefaultTarget(int DotnetMajor, ApplePlatform Platform, string PlatformVersion);
+
 /// <summary>How a project was bound against a platform reference pack (issue #295).</summary>
 public sealed record PlatformPackBinding(
     string ProjectPath, string? TargetFramework, string PackId, string PackVersion, string Source, int ReferenceCount);
@@ -75,11 +77,10 @@ public interface IPlatformPackDownloader
 
 /// <summary>
 /// Binds iOS, Mac Catalyst and tvOS projects against their platform reference pack when the workload is missing
-/// (issue #295). The .NET SDK refuses those workloads on Linux, so such a project fails evaluation and is indexed from its
-/// surviving documents with every platform type unbound. The reference pack (<c>Microsoft.iOS.Ref.net10.0_27.0</c>) is an
-/// ordinary NuGet package that holds the C# API surface, so its assemblies are added to the project's compilation as
-/// metadata references. Only a degraded project whose target platform is one of the three and whose evaluation failed
-/// because of the missing workload is touched.
+/// (issue #295). The .NET SDK refuses those workloads on Linux, so such a project may fail evaluation or load without the
+/// platform API references. The reference pack (<c>Microsoft.iOS.Ref.net10.0_27.0</c>) is an ordinary NuGet package that
+/// holds the C# API surface, so its assemblies are added to the project's compilation as metadata references. Only Apple
+/// projects whose target platform is one of the three and whose workload is missing are touched.
 /// </summary>
 public static partial class PlatformReferencePacks
 {
@@ -151,6 +152,82 @@ public static partial class PlatformReferencePacks
                 return pack;
         }
         return null;
+    }
+
+    internal static IReadOnlyList<PlatformPackDefaultTarget> ResolveDefaultTargets(string dotnetRoot)
+    {
+        var defaults = new List<PlatformPackDefaultTarget>();
+        foreach (var platform in ApplePlatform.All)
+        {
+            var majors = EnumerateManifests(Path.Combine(dotnetRoot, "sdk-manifests"), platform)
+                .SelectMany(manifest => ReadDotnetMajors(manifest, platform))
+                .Distinct()
+                .Order();
+            foreach (var major in majors)
+            {
+                if (ResolvePack(dotnetRoot, new PlatformTarget(major, platform, null)) is not { } pack)
+                    continue;
+                var match = PackNamePattern().Match(pack.Id);
+                if (match.Success)
+                    defaults.Add(new PlatformPackDefaultTarget(major, platform, match.Groups["version"].Value));
+            }
+        }
+        return defaults;
+    }
+
+    internal static bool IsWorkloadInstalled(string dotnetRoot, ApplePlatform platform)
+    {
+        var metadata = Path.Combine(dotnetRoot, "metadata", "workloads");
+        if (!Directory.Exists(metadata))
+            return false;
+        return Directory.EnumerateDirectories(metadata)
+            .Any(band => File.Exists(Path.Combine(band, "InstalledWorkloads", platform.Tfm)));
+    }
+
+    internal static IReadOnlyList<DegradedProject> FindCandidates(
+        Solution solution, IEnumerable<DegradedProject> degraded, string? dotnetRoot = null)
+    {
+        var candidates = degraded.ToList();
+        dotnetRoot ??= DefaultDotnetRoot();
+        if (dotnetRoot is null)
+            return candidates;
+
+        foreach (var project in solution.Projects)
+        {
+            if (project.FilePath is not { Length: > 0 } path)
+                continue;
+            var tfm = ProjectIdentityFactory.ResolveEvaluatedTargetFramework(project);
+            var target = ParseTarget(tfm);
+            if (target is null || IsWorkloadInstalled(dotnetRoot, target.Platform)
+                || candidates.Any(candidate => candidate.ProjectId == project.Id))
+                continue;
+            candidates.Add(new DegradedProject(path, tfm, "The Apple workload is not installed.")
+            {
+                ProjectId = project.Id,
+                MissingWorkload = true
+            });
+        }
+        return candidates;
+    }
+
+    private static IEnumerable<int> ReadDotnetMajors(string manifest, ApplePlatform platform)
+    {
+        using var document = JsonDocument.Parse(File.ReadAllText(manifest), new JsonDocumentOptions
+        {
+            AllowTrailingCommas = true,
+            CommentHandling = JsonCommentHandling.Skip
+        });
+        if (!document.RootElement.TryGetProperty("packs", out var packs) || packs.ValueKind != JsonValueKind.Object)
+            yield break;
+
+        foreach (var pack in packs.EnumerateObject())
+        {
+            var match = PackNamePattern().Match(pack.Name);
+            if (match.Success
+                && string.Equals(match.Groups["prefix"].Value, platform.PackPrefix, StringComparison.Ordinal)
+                && int.TryParse(match.Groups["major"].Value, System.Globalization.CultureInfo.InvariantCulture, out var major))
+                yield return major;
+        }
     }
 
     private static IEnumerable<string> EnumerateManifests(string manifestsRoot, ApplePlatform platform)
@@ -326,9 +403,10 @@ public static partial class PlatformReferencePacks
         {
             cancellationToken.ThrowIfCancellationRequested();
             var target = ParseTarget(project.TargetFramework);
-            var roslynProject = project.ProjectId is null ? null : solution.GetProject(project.ProjectId);
-            var workloadFailure = IsWorkloadFailure(project.Reason);
-            if (target is null || !workloadFailure || roslynProject is null)
+            var projectId = project.ProjectId;
+            var roslynProject = projectId is null ? null : solution.GetProject(projectId);
+            var workloadFailure = project.MissingWorkload || IsWorkloadFailure(project.Reason);
+            if (target is null || !workloadFailure || projectId is null || roslynProject is null)
             {
                 onDiagnostic?.Invoke(
                     $"Platform reference pack: '{Path.GetFileName(project.ProjectPath)}' ({project.TargetFramework ?? "no TFM"}) not bound: " +
@@ -368,7 +446,7 @@ public static partial class PlatformReferencePacks
             }
 
             solution = solution.AddMetadataReferences(
-                project.ProjectId, additions.Select(a => (MetadataReference)MetadataReference.CreateFromFile(a)));
+                projectId, additions.Select(a => (MetadataReference)MetadataReference.CreateFromFile(a)));
             bindings.Add(new PlatformPackBinding(
                 project.ProjectPath, project.TargetFramework, pack.Id, pack.Version, resolved.Source, additions.Count));
             onDiagnostic?.Invoke(

@@ -108,8 +108,14 @@ public static class IndexConfigurationHash
     /// parent snapshot under a submodule-relative path; they now land in their provider snapshots, so the stored parent
     /// and provider rows change for those repositories.
     /// </para>
+    /// <para>
+    /// <c>"12"</c> to <c>"13"</c> (issue #438): the service restore and workspace load supply manifest-derived platform
+    /// versions for iOS, Mac Catalyst and tvOS targets when their workload is missing. Their package references now
+    /// restore and bind, and reference-pack-bound projects are no longer misreported as excluded. Snapshots from before
+    /// this change may lack those package symbols and must be rebuilt.
+    /// </para>
     /// </remarks>
-    public const string AnalyzerVersion = "12";
+    public const string AnalyzerVersion = "13";
 
     /// <summary>
     /// Computes the configuration hash for a resolved profile. The canonical pre-image is a fixed,

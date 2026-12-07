@@ -32,6 +32,10 @@ public static class EvaluationGlobalProperties
         @"(?:\bnet\d+(?:\.\d+)?|\))-windows|<\s*(?:UseWPF|UseWinUI|UseWindowsForms)\b[^>]*>\s*true\s*<",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
 
+    private static readonly Regex AppleMarker = new(
+        @"(?:\bnet\d+(?:\.\d+)?-(?:ios|maccatalyst|tvos)(?:\d+(?:\.\d+){0,2})?\b|<\s*UseMaui\b[^>]*>\s*true\s*<)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
+
     private static readonly Regex XmlComment = new(
         "<!--.*?-->", RegexOptions.Singleline | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
 
@@ -39,16 +43,32 @@ public static class EvaluationGlobalProperties
 
     /// <summary>
     /// The properties for evaluating <paramref name="projectPaths"/> (absolute project files): empty, or
-    /// <c>EnableWindowsTargeting=true</c> when <see cref="TargetsWindows"/> finds a Windows target among them.
+    /// <c>EnableWindowsTargeting=true</c> when <see cref="TargetsWindows"/> finds a Windows target among them, plus
+    /// a conditional props import when a selected Apple target lacks its workload and
+    /// <paramref name="enableAppleRestoreTargeting"/> is true.
     /// </summary>
     public static IReadOnlyList<KeyValuePair<string, string>> For(IEnumerable<string> projectPaths)
-        => TargetsWindows(projectPaths) ? WindowsTargeting : [];
+        => For(projectPaths, PlatformReferencePacks.DefaultDotnetRoot(), enableAppleRestoreTargeting: true);
+
+    internal static IReadOnlyList<KeyValuePair<string, string>> For(
+        IEnumerable<string> projectPaths, string? dotnetRoot, bool enableAppleRestoreTargeting = true)
+    {
+        ArgumentNullException.ThrowIfNull(projectPaths);
+        var paths = projectPaths.ToList();
+        var properties = new List<KeyValuePair<string, string>>();
+        if (TargetsWindows(paths))
+            properties.AddRange(WindowsTargeting);
+        if (enableAppleRestoreTargeting && TargetsApplePlatforms(paths))
+            properties.AddRange(ApplePlatformRestoreTargeting.PropertiesFor(dotnetRoot));
+        return properties;
+    }
 
     /// <summary>The properties for a solution's declared projects, or for one project file.</summary>
-    public static IReadOnlyList<KeyValuePair<string, string>> ForSolutionOrProject(string path)
+    public static IReadOnlyList<KeyValuePair<string, string>> ForSolutionOrProject(
+        string path, bool enableAppleRestoreTargeting = true)
         => For(Path.GetExtension(path).ToLowerInvariant() is ".sln" or ".slnx"
             ? SolutionProjectEnumerator.Enumerate(path)
-            : [Path.GetFullPath(path)]);
+            : [Path.GetFullPath(path)], PlatformReferencePacks.DefaultDotnetRoot(), enableAppleRestoreTargeting);
 
     /// <summary>
     /// A cheap static scan (no evaluation: restore runs before the load): true when a project file, or the first
@@ -64,17 +84,27 @@ public static class EvaluationGlobalProperties
     /// </para>
     /// </summary>
     public static bool TargetsWindows(IEnumerable<string> projectPaths)
+        => TargetsMarker(projectPaths, WindowsMarker);
+
+    /// <summary>
+    /// A cheap static scan for iOS, Mac Catalyst or tvOS TFMs (or <c>UseMaui</c>) in project files and their nearest
+    /// <c>Directory.Build.props</c>/<c>Directory.Build.targets</c>.
+    /// </summary>
+    internal static bool TargetsApplePlatforms(IEnumerable<string> projectPaths)
+        => TargetsMarker(projectPaths, AppleMarker);
+
+    private static bool TargetsMarker(IEnumerable<string> projectPaths, Regex marker)
     {
         ArgumentNullException.ThrowIfNull(projectPaths);
         var scanned = new HashSet<string>(StringComparer.Ordinal);
         foreach (var project in projectPaths)
         {
-            if (HasMarker(project, scanned))
+            if (HasMarker(project, scanned, marker))
                 return true;
             var directory = Path.GetDirectoryName(Path.GetFullPath(project));
             foreach (var name in DirectoryBuildFiles)
             {
-                if (FindUpward(directory, name) is { } file && HasMarker(file, scanned))
+                if (FindUpward(directory, name) is { } file && HasMarker(file, scanned, marker))
                     return true;
             }
         }
@@ -92,7 +122,7 @@ public static class EvaluationGlobalProperties
         return null;
     }
 
-    private static bool HasMarker(string file, HashSet<string> scanned)
+    private static bool HasMarker(string file, HashSet<string> scanned, Regex marker)
     {
         var full = Path.GetFullPath(file);
         if (!scanned.Add(full))
@@ -103,7 +133,7 @@ public static class EvaluationGlobalProperties
             if (!info.Exists || info.Length > MaxScannedFileBytes)
                 return false;
             var text = XmlComment.Replace(File.ReadAllText(full), string.Empty);
-            return WindowsMarker.IsMatch(text);
+            return marker.IsMatch(text);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or RegexMatchTimeoutException)
         {

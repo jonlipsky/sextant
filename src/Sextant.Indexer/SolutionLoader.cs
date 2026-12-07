@@ -35,11 +35,12 @@ public static class SolutionLoader
     public static async Task<SolutionLoadResult> LoadSolutionResilientlyAsync(
         string solutionPath,
         Action<string>? onDiagnostic = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool enableAppleRestoreTargeting = false)
     {
         var failures = new ConcurrentQueue<LoadFailure>();
         var declared = SolutionProjectEnumerator.Enumerate(solutionPath);
-        var workspace = CreateWorkspace(declared);
+        var workspace = CreateWorkspace(declared, enableAppleRestoreTargeting);
         RegisterFailureSink(workspace, failures, onDiagnostic);
 
         Solution solution;
@@ -61,7 +62,7 @@ public static class SolutionLoader
                 $"Solution load aborted ({ex.GetType().Name}: {ex.Message}); retrying project-by-project " +
                 "to isolate the failing project(s).");
             workspace.Dispose();
-            return await LoadPerProjectAsync(solutionPath, ex, onDiagnostic, cancellationToken);
+            return await LoadPerProjectAsync(solutionPath, ex, onDiagnostic, cancellationToken, enableAppleRestoreTargeting);
         }
 
         var reconciled = ReconcileLoads(declared, solution, failures, [], onDiagnostic);
@@ -102,7 +103,8 @@ public static class SolutionLoader
         Action<string>? onDiagnostic = null,
         IndexDeadline? deadline = null,
         Action<string>? onProgress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool enableAppleRestoreTargeting = false)
     {
         string? fallback = null;
         string? generated = null;
@@ -126,7 +128,7 @@ public static class SolutionLoader
             using var open = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, onePassBudget.Token);
             onProgress?.Invoke($"Loading {partition.OnePass.Count} project(s) in one pass" +
                 (partition.Individually.Count > 0 ? $", then {partition.Individually.Count} individually" : string.Empty));
-            workspace = CreateWorkspace(projectPaths);
+            workspace = CreateWorkspace(projectPaths, enableAppleRestoreTargeting);
             RegisterFailureSink(workspace, failures, onDiagnostic);
             try
             {
@@ -154,7 +156,8 @@ public static class SolutionLoader
         {
             workspace?.Dispose();
             onDiagnostic?.Invoke($"Loading the solution union project by project: {fallback}.");
-            return await LoadProjectsResilientlyAsync(projectPaths, onDiagnostic, deadline, onProgress, cancellationToken);
+            return await LoadProjectsResilientlyAsync(
+                projectPaths, onDiagnostic, deadline, onProgress, cancellationToken, enableAppleRestoreTargeting);
         }
 
         Solution solution;
@@ -214,8 +217,10 @@ public static class SolutionLoader
     private static TimeSpan Max(TimeSpan a, TimeSpan b) => a > b ? a : b;
 
     // Every load evaluates its project set with the same global properties as the service's restore (issue #293).
-    internal static MSBuildWorkspace CreateWorkspace(IEnumerable<string> projectPaths) =>
-        MSBuildWorkspace.Create(EvaluationGlobalProperties.For(projectPaths)
+    internal static MSBuildWorkspace CreateWorkspace(
+        IEnumerable<string> projectPaths, bool enableAppleRestoreTargeting = false) =>
+        MSBuildWorkspace.Create(EvaluationGlobalProperties.For(
+                projectPaths, PlatformReferencePacks.DefaultDotnetRoot(), enableAppleRestoreTargeting)
             .ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase));
 
     /// <summary>
@@ -233,10 +238,11 @@ public static class SolutionLoader
         Action<string>? onDiagnostic = null,
         IndexDeadline? deadline = null,
         Action<string>? onProgress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool enableAppleRestoreTargeting = false)
     {
         var failures = new ConcurrentQueue<LoadFailure>();
-        var workspace = CreateWorkspace(projectPaths);
+        var workspace = CreateWorkspace(projectPaths, enableAppleRestoreTargeting);
         RegisterFailureSink(workspace, failures, onDiagnostic);
 
         Solution solution;
@@ -342,7 +348,7 @@ public static class SolutionLoader
 
     private static async Task<SolutionLoadResult> LoadPerProjectAsync(
         string solutionPath, Exception originalException, Action<string>? onDiagnostic,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool enableAppleRestoreTargeting)
     {
         var projectPaths = SolutionProjectEnumerator.Enumerate(solutionPath);
         if (projectPaths.Count == 0)
@@ -356,7 +362,7 @@ public static class SolutionLoader
         }
 
         var failures = new ConcurrentQueue<LoadFailure>();
-        var workspace = CreateWorkspace(projectPaths);
+        var workspace = CreateWorkspace(projectPaths, enableAppleRestoreTargeting);
         RegisterFailureSink(workspace, failures, onDiagnostic);
 
         Solution loadedSolution;

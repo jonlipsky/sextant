@@ -65,6 +65,19 @@ public sealed class LocalPlatformPacksTests
     }
 
     [TestMethod]
+    public async Task WhenOn_BindsLoadedProjectWithMissingWorkload()
+    {
+        var (result, downloader, options) = Arrange(appleTarget: true);
+        var loaded = result with { DegradedProjects = [] };
+
+        var applied = await LocalPlatformPacks.ApplyIfEnabledAsync(loaded, true, null, CancellationToken.None, options);
+
+        Assert.AreEqual(1, applied.PlatformPackBindings.Count);
+        Assert.AreEqual(1, downloader.Calls);
+        Assert.IsTrue(applied.Solution.Projects.Single().MetadataReferences.Count > 0);
+    }
+
+    [TestMethod]
     public async Task WithoutSuppliedScratch_ACreatedTempScratchIsRemoved()
     {
         var (result, downloader, options) = Arrange();
@@ -254,10 +267,15 @@ public sealed class LocalPlatformPacksTests
         }
     }
 
-    private (SolutionLoadResult Result, FakeDownloader Downloader, PlatformPackOptions Options) Arrange()
+    private (SolutionLoadResult Result, FakeDownloader Downloader, PlatformPackOptions Options) Arrange(bool appleTarget = false)
     {
         var workspace = new AdhocWorkspace();
-        var project = workspace.AddProject("P", LanguageNames.CSharp);
+        var projectPath = Path.Combine(_dir, "a.csproj");
+        File.WriteAllText(projectPath, appleTarget
+            ? "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0-ios</TargetFramework></PropertyGroup></Project>"
+            : "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        var project = workspace.AddProject(ProjectInfo.Create(
+            ProjectId.CreateNewId(), VersionStamp.Default, "P", "P", LanguageNames.CSharp, filePath: projectPath));
         var manifestDir = Path.Combine(_dir, "sdk-manifests", "10.0.100", "microsoft.net.sdk.ios", "27.0.10722");
         Directory.CreateDirectory(manifestDir);
         File.WriteAllText(Path.Combine(manifestDir, "WorkloadManifest.json"),
