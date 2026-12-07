@@ -1565,6 +1565,8 @@ public sealed class DefaultBranchRefreshTests
         var accepted = await AdmitPush("B", "A");
         Assert.AreEqual(SnapshotJobStatus.Queued, accepted.Status);
         await WaitUntil(() => PendingRefreshAttempts() == 1);
+        Assert.AreEqual(PendingRefreshNextAttemptAt(), _service.ArmedIntentWakeForTesting,
+            "the retry arms a shared due-time wake as well as the refresh runner's wait");
         Assert.AreEqual("A", HeadCommit("main"));
         await WaitUntil(() => _service.WriteGateForTesting.CurrentCount == 1);
         Assert.AreEqual(1, _service.WriteGateForTesting.CurrentCount, "the failed turn released the writer");
@@ -1850,6 +1852,181 @@ public sealed class DefaultBranchRefreshTests
         CollectionAssert.AreEqual(new[] { "A", "C" }, _built.ToArray());
         await WaitUntil(() => _service.WriteGateForTesting.CurrentCount == 1);
         Assert.AreEqual(1, _service.WriteGateForTesting.CurrentCount);
+    }
+
+    [TestMethod]
+    public async Task RestartClaimsBackoffRefreshAtDueTimeWithoutAnotherAdmission()
+    {
+        await SeedMainAt("A");
+        _service.Dispose();
+        _remote.Head = "C";
+        var now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
+        var due = now + 30_000;
+        var connection = _db.GetConnection();
+        var repositoryId = new SnapshotStore(connection).GetRepositoryId(Repo)!.Value;
+        const string admissionId = "restart-backoff";
+        var intent = new BranchIntentStore(connection).Admit(
+            repositoryId, "main", "refresh", null, admissionId, null, now);
+        new PendingRefreshStore(connection).Admit(repositoryId, "main", admissionId, now);
+        new BranchIntentStore(connection).Defer(intent.Id, due, "remote_head_changed");
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = """
+                UPDATE pending_refreshes
+                SET attempts = 1, next_attempt_at = @due, last_error = 'remote_head_changed'
+                WHERE admission_id = @admission;
+                """;
+            command.Parameters.AddWithValue("@due", due);
+            command.Parameters.AddWithValue("@admission", admissionId);
+            command.ExecuteNonQuery();
+        }
+
+        var claims = 0;
+        _service = StartService();
+        _service.BeforeRefreshClaim = () => Interlocked.Increment(ref claims);
+        Assert.AreEqual("retrying", _service.GetRefreshAdmissionStatus(admissionId)!.Status);
+        Assert.AreEqual(0, PendingRefreshCount(claimedOnly: true));
+        Assert.AreEqual(due, _service.ArmedIntentWakeForTesting,
+            "startup arms the durable retry deadline in the shared intent scheduler");
+
+        _clock.Advance(TimeSpan.FromSeconds(30));
+        await WaitUntil(() => PendingRefreshCount() == 0, QueueDiagnostics);
+
+        Assert.AreEqual(1, Volatile.Read(ref claims), "the durable retry is claimed exactly once");
+        Assert.AreEqual("C", HeadCommit("main"));
+    }
+
+    [TestMethod]
+    public async Task DueDefaultRefreshUsesExpeditedLaneAheadOfFeatureEnsuresWithinStreakLimit()
+    {
+        await SeedMainAt("A");
+        var gate = _service.WriteGateForTesting;
+        var holder = gate.WaitAsync();
+        var expedited = Enumerable.Range(0, gate.ExpeditedStreakLimit * 2)
+            .Select(_ => gate.WaitAsync(expedited: true))
+            .ToArray();
+        BlockCommit("feature-first");
+        var firstFeature = _service.EnsureSnapshotAsync(
+            Request("feature-first", "feature-first") with { BranchUpdate = BranchUpdateMode.None });
+        var secondFeature = _service.EnsureSnapshotAsync(
+            Request("feature-second", "feature-second") with { BranchUpdate = BranchUpdateMode.None });
+        await WaitUntil(() => gate.NormalWaiters == 2);
+
+        var manualTurnHeld = true;
+        var remainingExpedited = expedited.Skip(gate.ExpeditedStreakLimit).GetEnumerator();
+        Task? pendingManualTurn = null;
+        var featureRanBeforeRefreshClaim = false;
+        try
+        {
+            gate.Release();
+            manualTurnHeld = false;
+            foreach (var turn in expedited.Take(gate.ExpeditedStreakLimit))
+            {
+                await turn.WaitAsync(TimeSpan.FromSeconds(10));
+                manualTurnHeld = true;
+                gate.Release();
+                manualTurnHeld = false;
+            }
+
+            await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            _remote.Head = "C";
+            var now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
+            using var read = _db.OpenReadConnection();
+            var repositoryId = new SnapshotStore(read).GetRepositoryId(Repo)!.Value;
+            using var mutation = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={_dbPath}");
+            mutation.Open();
+            const string admissionId = "expedited-refresh";
+            new BranchIntentStore(mutation).Admit(repositoryId, "main", "refresh", null, admissionId, null, now);
+            new PendingRefreshStore(mutation).Admit(repositoryId, "main", admissionId, now);
+            var claimed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var claims = 0;
+            _service.BeforeRefreshClaim = () =>
+            {
+                Interlocked.Increment(ref claims);
+                claimed.TrySetResult();
+            };
+            _service.RescanBranchIntentsForTesting();
+            await WaitUntil(() => gate.ExpeditedWaiters == gate.ExpeditedStreakLimit + 1);
+
+            _releaseBlocked!.TrySetResult();
+            await firstFeature.WaitAsync(TimeSpan.FromSeconds(10));
+            while (!claimed.Task.IsCompleted && remainingExpedited.MoveNext())
+            {
+                var turn = remainingExpedited.Current;
+                var completed = await Task.WhenAny(claimed.Task, turn)
+                    .WaitAsync(TimeSpan.FromSeconds(10));
+                if (completed == claimed.Task)
+                {
+                    if (turn.IsCompletedSuccessfully)
+                    {
+                        await turn;
+                        manualTurnHeld = true;
+                        gate.Release();
+                        manualTurnHeld = false;
+                    }
+                    else
+                        pendingManualTurn = turn;
+                    break;
+                }
+                await turn;
+                manualTurnHeld = true;
+                gate.Release();
+                manualTurnHeld = false;
+            }
+            await claimed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(1, Volatile.Read(ref claims));
+            featureRanBeforeRefreshClaim = _built.Contains("feature-second");
+
+            await WaitUntil(() => PendingRefreshCount() == 0, QueueDiagnostics);
+            if (pendingManualTurn is not null)
+            {
+                await pendingManualTurn.WaitAsync(TimeSpan.FromSeconds(10));
+                manualTurnHeld = true;
+                gate.Release();
+                manualTurnHeld = false;
+            }
+            while (remainingExpedited.MoveNext())
+            {
+                await remainingExpedited.Current.WaitAsync(TimeSpan.FromSeconds(10));
+                manualTurnHeld = true;
+                gate.Release();
+                manualTurnHeld = false;
+            }
+            await secondFeature.WaitAsync(TimeSpan.FromSeconds(20));
+            await WaitUntil(() => PendingRefreshCount() == 0 && gate.CurrentCount == 1, QueueDiagnostics);
+            CollectionAssert.AreEqual(
+                new[] { "A", "feature-first", "C", "feature-second" }, _built.ToArray());
+            Assert.IsTrue(holder.IsCompletedSuccessfully);
+            Assert.IsFalse(featureRanBeforeRefreshClaim,
+                "the due refresh runs before later feature ensures, without exceeding the expedited streak");
+        }
+        finally
+        {
+            if (manualTurnHeld)
+                gate.Release();
+        }
+    }
+
+    [TestMethod]
+    public async Task RestartReplaysOrphanedQueuedEnsureAndRemovesItsQueueMetricRow()
+    {
+        await SeedMainAt("A");
+        _service.Dispose();
+        using (var mutation = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={_dbPath}"))
+        {
+            mutation.Open();
+            var seq = NextQueuedEnsureSequence(mutation);
+            InsertQueuedEnsureRow(mutation, seq,
+                Request("orphan-queued", "feature") with { BranchUpdate = BranchUpdateMode.None },
+                _clock.GetUtcNow().ToUnixTimeMilliseconds());
+        }
+
+        _service = StartService();
+        await WaitUntil(() => QueuedEnsureCount() == 0, QueueDiagnostics);
+
+        Assert.IsTrue(_built.Contains("orphan-queued"),
+            "a queued ensure without an intent is re-admitted and run during startup replay");
+        Assert.AreEqual(0, QueuedEnsureCount(), "settling the row clears it from queue-depth metrics");
     }
 
     [TestMethod]
