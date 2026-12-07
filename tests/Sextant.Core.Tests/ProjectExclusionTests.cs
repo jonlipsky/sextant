@@ -118,8 +118,8 @@ public class ProjectExclusionTests
             "A compatible .NET SDK was not found. Requested SDK version: 10.0.300 global.json file: /r/global.json"));
 
     [TestMethod]
-    public void APlatformPackBinding_IsEvidence() =>
-        Assert.AreEqual("ios; platform_pack_binding", ClassifyVersion("net10.0-ios", null, packBound: true)!.Detail);
+    public void APlatformPackBinding_DoesNotExcludeAnIndexedVersion() =>
+        Assert.IsNull(ClassifyVersion("net10.0-ios", null, packBound: true));
 
     [TestMethod]
     public void Classify_MissingFile_IsExcluded_UnlessInsideAnUnpopulatedSubmodule_OrOutsideTheCheckout()

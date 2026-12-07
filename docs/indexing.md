@@ -32,18 +32,33 @@ A repository without a Windows target evaluates and restores exactly as before. 
 checkout's files, never on the host. The service worker image pre-installs `Microsoft.WindowsDesktop.App.Ref` into
 `dotnet/packs`, so a Windows repository's jobs do not download it each time.
 
+**Missing Apple workloads during restore and load (issue #438, `AnalyzerVersion` `"13"`).** When selected projects
+target iOS, Mac Catalyst or tvOS and the matching workload is not installed, the service restore and workspace load
+import generated MSBuild properties from the active SDK workload manifests. The local CLI/daemon uses the same fallback
+only when its existing platform-reference-pack opt-in is enabled. The import is conditioned on the exact, versionless
+`TargetFramework` (for example `net10.0-ios`), supplies the platform version named by the matching reference pack, and
+sets `UseAppHost=false`; it does not change explicitly-versioned Apple TFMs or plain, macOS or Windows TFMs.
+`TargetPlatformIdentifier` is not available until target framework inference, so the conditions use `TargetFramework`
+in the `BeforeTargetFrameworkInferenceTargets` import. Multi-target projects receive the properties only in the
+matching Apple inner build. With the worker's `DesignTimeBuild=true` restore, this lets NuGet restore the project's
+package references without installing the Apple workload. The platform-reference-pack binding then supplies the API
+surface even when the injected properties let the project load without a workload diagnostic. A bound project is
+indexed, not excluded; its `platform_reference_pack` diagnostic is informational after a clean restore, and the snapshot
+remains partial only when restore or another indexing step is incomplete. The import does not alter the sandbox, feeds,
+or per-job NuGet cache.
+
 The service's restore additionally passes `TreatWarningsAsErrors=false` and an empty `WarningsAsErrors` (issue #296). These
 are restore-only and are not part of `EvaluationGlobalProperties`: the workspace load keeps the repository's own warning
 settings. See [Package restore before the load](service.md#package-restore-before-the-load).
 
-Apple targets are not fixed by a property: they need their workload. The service worker image installs the `macos`
-workload, so `net*-macos` projects evaluate, restore and bind on the Linux worker. The iOS and Mac Catalyst workloads
-cannot be installed on Linux, so `net*-ios`/`net*-maccatalyst` projects still load degraded there (issue #89). A local
-CLI or daemon user on Linux gets the same macOS result by running `dotnet workload install macos`. Both changes ship
-under one `AnalyzerVersion` bump (`"9"`), so existing snapshots are rebuilt once.
+The service worker image installs the `macos` workload, so `net*-macos` projects evaluate, restore and bind on Linux.
+The iOS, Mac Catalyst and tvOS workloads cannot be installed on Linux; the service instead uses the conditional restore
+properties and binds their reference packs. A local CLI or daemon user on Linux can still install `macos` for
+`net*-macos`; the Apple reference-pack fallback remains opt-in.
 
 **iOS, Mac Catalyst and tvOS reference packs (issue #295, `AnalyzerVersion` `"11"`).** The service worker binds a
-`net*-ios`/`-maccatalyst`/`-tvos` project that loaded degraded because its workload is missing (`NETSDK1147`/`1139`/`1178`,
+`net*-ios`/`-maccatalyst`/`-tvos` project whose workload is missing, whether it loaded degraded or the conditional
+restore properties let it load without the platform API references (`NETSDK1147`/`1139`/`1178`,
 "isn't supported on this platform", or "Platform version is not present"; not `NETSDK1004`, a missing assets file) against the platform reference pack
 (`PlatformReferencePacks`). The pack id and version come from the active SDK band's workload manifests
 (`sdk-manifests/*/microsoft.net.sdk.<platform>/*/WorkloadManifest.json`, preferring the platform version in the TFM, else the
@@ -52,18 +67,19 @@ through a generated throwaway project with a `nuget.config` that clears every so
 `https://api.nuget.org/v3/index.json` (never the repository's feeds or credentials). Only `Microsoft.iOS.Ref.*`,
 `Microsoft.MacCatalyst.Ref.*` and `Microsoft.tvOS.Ref.*` are ever resolved. Its assemblies are added to the project as metadata
 references (and `Microsoft.NETCore.App.Ref` when no framework reference is present); a pack that cannot be obtained leaves
-the project as before. Each bound project gets a `platform_reference_pack` diagnostic and a partial-coverage reason,
-because package references may still be missing. Other projects are untouched.
+the project as before. Each bound project gets a `platform_reference_pack` diagnostic. A clean package restore means that
+binding alone is not a coverage gap; missing packages or another incomplete step still make the snapshot partial. Other
+projects are untouched.
 
 The local CLI and daemon apply the same mechanism only when opted in (issue #309: `platform_reference_packs` /
-`SEXTANT_PLATFORM_REFERENCE_PACKS=true|1`; any other env value is off). The workload failure is only reported by a load
-that follows a restore (the service restores first; a project with no `obj/project.assets.json` loads without any
-failure and so is never classified), so with the opt-in on, `LocalPlatformPacks` first runs `dotnet restore` (the
-service's flags) on each declared project that statically targets an Apple platform (or, when its target frameworks are conditional or use `$(...)`, whose file text mentions an `-ios`/`-maccatalyst`/`-tvos` TFM or sets `UseMaui`) and has no assets file, then loads
-and binds with the same `PlatformReferencePacks.ApplyAsync`. The CLI prints the coverage line for bound projects (and no
-longer lists them as merely degraded); the daemon logs it. The pack is looked up in `<dotnet root>/packs`, then the NuGet
-global packages folder (`NUGET_PACKAGES`, else `~/.nuget/packages`; a `globalPackagesFolder` in `NuGet.config` is not
-read), and a pack is only trusted there when NuGet's `.nupkg.metadata` completion marker is present.
+`SEXTANT_PLATFORM_REFERENCE_PACKS=true|1`; any other env value is off). With the opt-in on, `LocalPlatformPacks` first
+runs `dotnet restore` (the service's flags) on each declared project that statically targets an Apple platform (or, when
+its target frameworks are conditional or use `$(...)`, whose file text mentions an `-ios`/`-maccatalyst`/`-tvos` TFM or
+sets `UseMaui`) and has no assets file, then loads and binds both degraded projects and successfully loaded Apple
+projects whose workload is still missing with `PlatformReferencePacks.ApplyAsync`. The CLI prints the coverage line for
+bound projects; the daemon logs it. The pack is looked up in `<dotnet root>/packs`, then the NuGet global packages
+folder (`NUGET_PACKAGES`, else `~/.nuget/packages`; a `globalPackagesFolder` in `NuGet.config` is not read), and a pack
+is only trusted there when NuGet's `.nupkg.metadata` completion marker is present.
 
 That restore writes `obj/` outputs (`project.assets.json`, `nuget.g.props`/`nuget.g.targets`, dgspec) for those projects and
 the projects they reference, and it uses the user's own NuGet feeds, config and environment; only the pack download is the

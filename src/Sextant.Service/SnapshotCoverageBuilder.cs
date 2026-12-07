@@ -89,7 +89,7 @@ public static class SnapshotCoverageBuilder
     public static Result Build(
         string checkoutDir, CheckoutResolution resolution, MultiSolutionLoadResult load, Inventory inventory,
         IReadOnlyList<SdkPinOverride>? sdkPinOverrides = null, IReadOnlyList<PlatformRepair>? platformRepairs = null,
-        IReadOnlyList<PackageRestoreProjectIssue>? restoreIssues = null)
+        IReadOnlyList<PackageRestoreProjectIssue>? restoreIssues = null, bool packageRestoreClean = false)
     {
         var comparer = CheckoutInventory.PathComparer;
         var reasons = new List<string>();
@@ -129,10 +129,13 @@ public static class SnapshotCoverageBuilder
             {
                 var path = file(version);
                 var bound = packBound.Contains((Path.GetFullPath(path), NormalizeTfm(tfm(version))));
+                if (bound)
+                    continue;
                 var key = ReasonPath(checkoutDir, path);
                 if (ProjectExclusionClassifier.Classify(
-                        key, tfm(version), path, reason(version), bound,
-                        unpopulatedDirs, checkoutDir, restoreRepaired: RepairedLeftOut(key, tfm(version))) is { } exclusion)
+                        key, tfm(version), path, reason(version),
+                        unpopulatedSubmodules: unpopulatedDirs, checkoutRoot: checkoutDir,
+                        restoreRepaired: RepairedLeftOut(key, tfm(version))) is { } exclusion)
                     excluded.Add(exclusion);
                 else
                     kept.Add(version);
@@ -141,7 +144,7 @@ public static class SnapshotCoverageBuilder
         }
         var skippedProjects = Exclude(load.SkippedProjects, p => p.ProjectPath, p => p.TargetFramework, p => p.Reason);
         var degradedProjects = Exclude(load.DegradedProjects, p => p.ProjectPath, p => p.TargetFramework, p => p.Reason);
-        var packBindings = Exclude(load.PlatformPackBindings, p => p.ProjectPath, p => p.TargetFramework, _ => null);
+        var packBindings = load.PlatformPackBindings;
         var versionIndex = new ProjectVersionIndex(checkoutDir, load);
         // Issue #352: a project that failed to restore, that the load never saw (an unselected project another one
         // references), and whose file is provably not on disk. Only a project file that fails to load (MSB4025) or is
@@ -247,22 +250,21 @@ public static class SnapshotCoverageBuilder
             }, "project_evaluation_degraded", "project versions failed evaluation");
         }
 
-        if (packBindings.Count > 0)
+        if (packBindings.Count > 0 && !packageRestoreClean)
             reasons.Add(
                 $"{packBindings.Count} Apple-platform project version(s) were compiled against the platform " +
                 $"reference pack without the workload ({NameSample(packBindings.Select(b => VersionName(ReasonPath(checkoutDir, b.ProjectPath), b.TargetFramework)).ToList())}); " +
                 "their package references may still be missing; see the `platform_reference_pack` diagnostics.");
-        // Provenance for every pack-bound version; an excluded one is informational.
-        var keptBindings = packBindings.ToHashSet();
-        foreach (var (group, severity) in new[] { (packBindings, JobDiagnosticSeverity.Warning), (load.PlatformPackBindings.Where(b => !keptBindings.Contains(b)).ToList(), JobDiagnosticSeverity.Info) })
-            AddCapped(diagnostics, group, b => new ProjectOutcome
-            {
-                Severity = severity,
-                Code = "platform_reference_pack",
-                ProjectPath = ReasonPath(checkoutDir, b.ProjectPath),
-                Message = $"{VersionName(ReasonPath(checkoutDir, b.ProjectPath), b.TargetFramework)} was compiled against the " +
-                    $"{b.PackId} {b.PackVersion} reference pack without the platform workload; package references may still be missing."
-            }, "platform_reference_pack", "project versions compiled against a platform reference pack", severity);
+        // A pack-bound project is indexed, not excluded. A clean restore makes the diagnostic informational.
+        AddCapped(diagnostics, packBindings, b => new ProjectOutcome
+        {
+            Severity = packageRestoreClean ? JobDiagnosticSeverity.Info : JobDiagnosticSeverity.Warning,
+            Code = "platform_reference_pack",
+            ProjectPath = ReasonPath(checkoutDir, b.ProjectPath),
+            Message = $"{VersionName(ReasonPath(checkoutDir, b.ProjectPath), b.TargetFramework)} was compiled against the " +
+                $"{b.PackId} {b.PackVersion} reference pack without the platform workload; package references may still be missing."
+        }, "platform_reference_pack", "project versions compiled against a platform reference pack",
+            packageRestoreClean ? JobDiagnosticSeverity.Info : JobDiagnosticSeverity.Warning);
 
         if (load.UnattributedFailureCount > 0)
         {
@@ -535,7 +537,7 @@ public static class SnapshotCoverageBuilder
     public static IReadOnlyDictionary<string, SnapshotCoverage> BuildProviders(
         string checkoutDir, CheckoutResolution resolution, MultiSolutionLoadResult load, Inventory inventory,
         IReadOnlyList<SdkPinOverride>? sdkPinOverrides = null, TimeSpan? timeBudget = null,
-        IReadOnlyList<PlatformRepair>? platformRepairs = null)
+        IReadOnlyList<PlatformRepair>? platformRepairs = null, bool packageRestoreClean = false)
     {
         var comparer = CheckoutInventory.PathComparer;
         var root = Path.GetFullPath(checkoutDir);
@@ -593,9 +595,10 @@ public static class SnapshotCoverageBuilder
                 foreach (var version in versions)
                 {
                     var path = Path.GetFullPath(file(version));
+                    if (bound.Contains((path, NormalizeTfm(tfm(version)))))
+                        continue;
                     if (ProjectExclusionClassifier.Classify(
-                            Rel(path), tfm(version), path, reason(version),
-                            bound.Contains((path, NormalizeTfm(tfm(version)))), unpopulatedDirs, subtree,
+                            Rel(path), tfm(version), path, reason(version), false, unpopulatedDirs, subtree,
                             restoreRepaired: RepairedLeftOut(ReasonPath(checkoutDir, path), tfm(version))) is { } exclusion)
                         excluded.Add(exclusion);
                     else
@@ -605,7 +608,6 @@ public static class SnapshotCoverageBuilder
             }
             var skippedGaps = Exclude(skipped, p => p.ProjectPath, p => p.TargetFramework, p => p.Reason);
             var degradedGaps = Exclude(degraded, p => p.ProjectPath, p => p.TargetFramework, p => p.Reason);
-            packBound = Exclude(packBound, p => p.ProjectPath, p => p.TargetFramework, _ => null);
             foreach (var repair in platformRepairs ?? [])
             {
                 var projectFull = Path.GetFullPath(Path.Combine(root, repair.Project.Replace('/', Path.DirectorySeparatorChar)));
@@ -626,7 +628,7 @@ public static class SnapshotCoverageBuilder
                 reasons.Add(
                     $"{degradedGaps.Count} project version(s) failed evaluation but exposed documents " +
                     $"({NameSample(degradedGaps.Select(p => VersionName(Rel(Path.GetFullPath(p.ProjectPath)), p.TargetFramework)).ToList())}); their references may be incomplete.");
-            if (packBound.Count > 0)
+            if (packBound.Count > 0 && !packageRestoreClean)
                 reasons.Add(
                     $"{packBound.Count} Apple-platform project version(s) were compiled against the platform reference pack " +
                     $"without the workload ({NameSample(packBound.Select(b => VersionName(Rel(Path.GetFullPath(b.ProjectPath)), b.TargetFramework)).ToList())}); their package references may still be missing.");

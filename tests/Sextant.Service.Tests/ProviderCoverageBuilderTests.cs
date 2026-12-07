@@ -269,7 +269,7 @@ public class ProviderCoverageBuilderTests
     // ---- helpers --------------------------------------------------------------------------------
 
     [TestMethod]
-    public void PlatformPackBinding_OnAWorkerThatCannotBuildThePlatform_IsAnExclusion_ForRootAndProviderSubtree()
+    public void PlatformPackBinding_IsIndexedNotExcluded_ForRootAndProviderSubtree()
     {
         var resolution = Resolution([At("App.slnx"), At("libs/mix/Mix.slnx")]);
         var projects = new[] { At("src/App/App.csproj"), At("libs/mix/src/Mix/Mix.csproj") };
@@ -284,18 +284,17 @@ public class ProviderCoverageBuilderTests
         };
         var inventory = Inventory(projects, [Mix], solutions: [At("libs/mix/Mix.slnx")]);
 
-        var root = SnapshotCoverageBuilder.Build(CheckoutDir, resolution, load, inventory);
-        var provider = SnapshotCoverageBuilder.BuildProviders(CheckoutDir, resolution, load, inventory)["libs/mix"];
+        var root = SnapshotCoverageBuilder.Build(CheckoutDir, resolution, load, inventory, packageRestoreClean: true);
+        var provider = SnapshotCoverageBuilder.BuildProviders(CheckoutDir, resolution, load, inventory, packageRestoreClean: true)["libs/mix"];
 
-        // Apple platforms cannot be built on a Linux worker: the bindings are exclusions, not a partial reason (#351).
+        // A project present in the index through its reference pack is not an exclusion.
         Assert.IsFalse(root.Coverage.Reasons.Any(r => r.Contains("platform reference pack", StringComparison.Ordinal)));
-        Assert.AreEqual(2, root.Coverage.ProjectVersionsExcluded);
+        Assert.AreEqual(0, root.Coverage.ProjectVersionsExcluded);
+        Assert.IsFalse(root.Diagnostics.Any(d => d.Code == "project_excluded"));
         Assert.IsTrue(root.Diagnostics.Where(d => d.Code == "platform_reference_pack").All(d => d.Severity == Sextant.Store.JobDiagnosticSeverity.Info));
 
         Assert.AreEqual(SnapshotCoverageVerdict.Complete, provider.Verdict, string.Join(" | ", provider.Reasons));
-        var exclusion = provider.Exclusions!.Single();
-        Assert.AreEqual("src/Mix/Mix.csproj", exclusion.Project, "provider-relative");
-        Assert.AreEqual("tvos; platform_pack_binding", exclusion.Detail);
+        Assert.IsFalse(provider.Exclusions?.Any(e => e.Detail?.EndsWith("platform_pack_binding", StringComparison.Ordinal) == true) == true);
     }
 
     private static CheckoutResolution Resolution(

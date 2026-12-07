@@ -82,11 +82,12 @@ public class ProjectExclusionCoverageTests
             ],
             packs: [new PlatformPackBinding(ios, "net10.0-ios", "Microsoft.iOS.Ref", "17.0", "packs", 10)]);
 
-        var result = Build(load, ios, droid, win, mac);
+        var result = SnapshotCoverageBuilder.Build(_root, Resolution(), load,
+            new SnapshotCoverageBuilder.Inventory([ios, droid, win, mac], []), packageRestoreClean: true);
 
         Assert.AreEqual(SnapshotCoverageVerdict.Complete, result.Coverage.Verdict, string.Join(" | ", result.Coverage.Reasons));
         Assert.AreEqual(0, result.Coverage.Reasons.Count);
-        Assert.AreEqual(4, result.Coverage.ProjectVersionsExcluded);
+        Assert.AreEqual(3, result.Coverage.ProjectVersionsExcluded);
         Assert.AreEqual(0, result.Coverage.ProjectsDegraded, "a complete snapshot reports no degraded project");
         Assert.AreEqual(0, result.Coverage.ProjectsSkipped);
         Assert.IsTrue(result.Coverage.Exclusions!.All(e => e.Reason == ProjectExclusionReason.PlatformUnavailable));
@@ -94,7 +95,7 @@ public class ProjectExclusionCoverageTests
             new[] { "android; no_application_host", "ios; platform_pack_binding", "macos; workload_missing", "windows; windows_tooling" },
             result.Coverage.Exclusions!.Select(e => e.Detail).OrderBy(d => d, StringComparer.Ordinal).ToArray());
         StringAssert.Contains(result.Coverage.Notes!.Single(), "4 project version(s) were excluded");
-        Assert.AreEqual(4, result.Diagnostics.Count(d => d.Code == "project_excluded"));
+        Assert.AreEqual(3, result.Diagnostics.Count(d => d.Code == "project_excluded"));
         Assert.IsFalse(result.Diagnostics.Any(d => d.Code == "project_evaluation_degraded"));
         Assert.AreEqual(JobDiagnosticSeverity.Info, result.Diagnostics.Single(d => d.Code == "platform_reference_pack").Severity);
     }
@@ -289,11 +290,14 @@ public class ProjectExclusionCoverageTests
     }
 
     [TestMethod]
-    public void NETSDK1084_ExplainsAPlatformExcludedProject()
+    public void NETSDK1084_OnAReferencePackBoundProject_StaysARestoreGap()
     {
-        var coverage = WithRestore(Restore(false, 1, 1, ("src/Ios/Ios.csproj", ["NETSDK1084"])));
+        var coverage = SnapshotCoverageBuilder.WithRestoreOutcome(
+            new SnapshotCoverage { Verdict = SnapshotCoverageVerdict.Complete },
+            Restore(false, 1, 1, ("src/Ios/Ios.csproj", ["NETSDK1084"])),
+            [], Versions(("src/Ios/Ios.csproj", "net10.0-ios")));
 
-        Assert.AreEqual(SnapshotCoverageVerdict.Complete, coverage.Verdict);
+        Assert.AreEqual(SnapshotCoverageVerdict.Partial, coverage.Verdict);
     }
 
     [TestMethod]

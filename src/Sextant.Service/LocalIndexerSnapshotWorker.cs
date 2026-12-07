@@ -332,7 +332,8 @@ public sealed class LocalIndexerSnapshotWorker(
                         deadline: loadDeadline, onProgress: log, cancellationToken: token,
                         scratchDirectory: scratchDir,
                         platformPacks: PlatformPackOptions.ForJob(packagesDir, scratchDir, plan?.RestoreLimit, loadDeadline),
-                        generatorCacheDirectory: packageCache?.GeneratorProjectsDirectory)
+                        generatorCacheDirectory: packageCache?.GeneratorProjectsDirectory,
+                        enableAppleRestoreTargeting: true)
                         .ConfigureAwait(false);
                     timings.RecordLoad(load, buildHosts.Stop());
                 }
@@ -383,10 +384,13 @@ public sealed class LocalIndexerSnapshotWorker(
             {
                 var inventory = SnapshotCoverageBuilder.Inventory.Scan(checkoutDir);
                 pinOverrides = pins.Where(p => p.OverrideApplied).Select(p => p.ToCoverageOverride()).ToList();
-                coverage = SnapshotCoverageBuilder.Build(checkoutDir, resolution, load, inventory, pinOverrides, restore.PlatformRepairs, restore.Projects);
+                coverage = SnapshotCoverageBuilder.Build(
+                    checkoutDir, resolution, load, inventory, pinOverrides, restore.PlatformRepairs, restore.Projects,
+                    restore.Enabled && restore.Clean);
                 coverage = coverage with { Coverage = SnapshotCoverageBuilder.WithRestoreOutcome(coverage.Coverage, restore, coverage.Exclusions, coverage.Versions) };
                 providerCoverage = SnapshotCoverageBuilder.BuildProviders(
-                        checkoutDir, resolution, load, inventory, pinOverrides, plan?.Budget, restore.PlatformRepairs)
+                        checkoutDir, resolution, load, inventory, pinOverrides, plan?.Budget, restore.PlatformRepairs,
+                        restore.Enabled && restore.Clean)
                     .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
             }
             AddProviderRestoreGaps(providerCoverage, restore, coverage.Exclusions ?? [], coverage.Versions);

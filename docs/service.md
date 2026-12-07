@@ -466,10 +466,18 @@ loaded degraded. A selection without one restores exactly as before (the propert
 `Microsoft.WindowsDesktop.App.Ref`, which a private-only feed does not serve). The worker image pre-installs
 `Microsoft.WindowsDesktop.App.Ref` into `dotnet/packs`, so Windows repositories do not download it per job. It also
 installs the `macos` workload, so `net*-macos` projects restore and bind too; iOS and Mac Catalyst workloads are not
-installable on Linux, so a degraded iOS/Mac Catalyst/tvOS project is bound against its platform reference pack instead
-(issue #295, `AnalyzerVersion` 11: pack from the SDK workload manifests, found in `dotnet/packs`, the package folder or a
-nuget.org-only download, recorded as a `platform_reference_pack` diagnostic and a partial reason; see
-[docs/indexing.md](indexing.md#workspace-loading)). Local CLI/daemon users on Linux can run `dotnet workload install macos` for the same effect. Version 9 covered #293 and version 11 covers #295; iOS/Mac Catalyst/tvOS binding applies in the service worker only. What it could not do is recorded: per-project `package_restore_incomplete` warnings (codes and
+installable on Linux. For versionless iOS/Mac Catalyst/tvOS TFMs whose workload is missing, the restore and workspace
+load now import TFM-conditional properties that supply the manifest-derived `TargetPlatformVersion` and disable app-host
+resolution (issue #438, `AnalyzerVersion` 13). The restore therefore resolves their `PackageReference`s using the same
+feeds, sandbox and per-job package cache as other projects. Projects are bound against their platform reference pack
+(issue #295: pack from the SDK workload manifests, found in `dotnet/packs`, the package folder or a nuget.org-only
+download), whether the properties allow them to load or they remain degraded. The `platform_reference_pack` diagnostic
+does not also report the project as excluded. A clean restore means the reference-pack binding alone is not partial;
+incomplete package restore remains a coverage gap.
+See [docs/indexing.md](indexing.md#workspace-loading). Local CLI/daemon users on Linux can run
+`dotnet workload install macos` for `net*-macos` projects; the Apple reference-pack fallback remains opt-in there.
+Version 9 covered #293 and version 11 covers #295. What restore could not do is recorded: per-project
+`package_restore_incomplete` warnings (codes and
 package ids only, never a raw message, which can name a source URL), `coverage.notes` lines such as "Package
 restore could not find 2 package(s) (Acme.Auth, Acme.Auth.UI) for 1 project(s); code that uses them may not
 bind.", and each affected project's `coverage.binding.projects[].load_issue`. Any incomplete restore now makes

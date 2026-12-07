@@ -27,7 +27,7 @@ public static class LocalPlatformPacks
 
     /// <summary>
     /// Loads <paramref name="solutionPath"/> with <see cref="SolutionLoader.LoadSolutionResilientlyAsync"/>. When
-    /// <paramref name="enabled"/>, the load's degraded projects are then bound against their platform reference pack
+    /// <paramref name="enabled"/>, missing-workload Apple projects are then bound against their platform reference pack
     /// (nuget.org download into a per-run scratch directory, removed afterwards); otherwise the result is exactly the plain load's.
     /// </summary>
     public static async Task<SolutionLoadResult> LoadAsync(
@@ -39,7 +39,8 @@ public static class LocalPlatformPacks
     {
         if (enabled)
             await RestoreAppleProjectsAsync(solutionPath, onDiagnostic, cancellationToken).ConfigureAwait(false);
-        var result = await SolutionLoader.LoadSolutionResilientlyAsync(solutionPath, onDiagnostic, cancellationToken)
+        var result = await SolutionLoader.LoadSolutionResilientlyAsync(
+                solutionPath, onDiagnostic, cancellationToken, enableAppleRestoreTargeting: enabled)
             .ConfigureAwait(false);
         return await ApplyIfEnabledAsync(result, enabled, onDiagnostic, cancellationToken, options).ConfigureAwait(false);
     }
@@ -189,12 +190,15 @@ public static class LocalPlatformPacks
         bool enabled,
         Action<string>? onDiagnostic = null,
         CancellationToken cancellationToken = default,
-        PlatformPackOptions? options = null) =>
-        !enabled || result.DegradedProjects.Count == 0
-            ? result
-            : await ApplyAsync(result, onDiagnostic, cancellationToken, options).ConfigureAwait(false);
+        PlatformPackOptions? options = null)
+    {
+        if (!enabled || PlatformReferencePacks.FindCandidates(
+                result.Solution, result.DegradedProjects, options?.DotnetRoot).Count == 0)
+            return result;
+        return await ApplyAsync(result, onDiagnostic, cancellationToken, options).ConfigureAwait(false);
+    }
 
-    /// <summary>Binds the degraded projects of <paramref name="result"/>; a scratch directory is created and removed unless <paramref name="options"/> supplies one.</summary>
+    /// <summary>Binds missing-workload Apple projects of <paramref name="result"/>; a scratch directory is created and removed unless <paramref name="options"/> supplies one.</summary>
     public static async Task<SolutionLoadResult> ApplyAsync(
         SolutionLoadResult result,
         Action<string>? onDiagnostic,
@@ -211,9 +215,11 @@ public static class LocalPlatformPacks
                 : scratch is null ? options : options with { ScratchDirectory = scratch };
             if (scratch is not null)
                 Directory.CreateDirectory(scratch);
-            onDiagnostic?.Invoke($"Platform reference pack: {result.DegradedProjects.Count} degraded project version(s) considered.");
+            var candidates = PlatformReferencePacks.FindCandidates(
+                result.Solution, result.DegradedProjects, effective.DotnetRoot);
+            onDiagnostic?.Invoke($"Platform reference pack: {candidates.Count} candidate project version(s) considered.");
             var (solution, bindings) = await PlatformReferencePacks.ApplyAsync(
-                result.Solution, result.DegradedProjects, effective, onDiagnostic, cancellationToken).ConfigureAwait(false);
+                result.Solution, candidates, effective, onDiagnostic, cancellationToken).ConfigureAwait(false);
             return result with { Solution = solution, PlatformPackBindings = bindings };
         }
         finally

@@ -78,10 +78,12 @@ public sealed class PackageRestoreRunner(
 
     // KEEP IN SYNC WITH THE RESTORE STATE CACHE (issue #272): RestoreStateStore replays one job's restore output into a
     // later job. The restore arguments and environment are hashed into its fingerprint, but a change to HOW the restore
-    // runs that the arguments do not show (this list, the union traversal in RunProjectUnionAsync/RunTraversalAsync, the
-    // retry/partial-skip logic, the static-graph fallback, which projects a partial replay leaves to the traversals)
-    // must bump RunnerPolicy so no older output is replayed. "2": a not-clean restore saves its clean projects (#349).
-    internal const string RunnerPolicy = "2";
+    // runs that the arguments do not show (this list, the conditional Apple props import, the union traversal in
+    // RunProjectUnionAsync/RunTraversalAsync, the retry/partial-skip logic, the static-graph fallback, which projects a
+    // partial replay leaves to the traversals) must bump RunnerPolicy so no older output is replayed. "2": a not-clean
+    // restore saves its clean projects (#349). "3": Apple restore target versions and app-host suppression are injected
+    // only for versionless Apple TFMs (#438).
+    internal const string RunnerPolicy = "3";
 
     /// <summary>
     /// Global properties only the restore passes (never the workspace load, whose <see cref="EvaluationGlobalProperties"/>
