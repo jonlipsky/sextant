@@ -1761,6 +1761,10 @@ decision; an admitted write itself never gives up.
   `queued_ensures` row or pending-refresh marker is removed in the same transaction. The replaced ensure's job status
   and refresh-admission status expose `replaced_by_admission_id`, so restart replay cannot restore replaced work.
   Every branch-moving ensure's own following refresh is admitted in its transaction, directly behind it.
+  Coalescing is checked both when an intent is admitted and again when a queued ensure reaches its turn, before its
+  snapshot job is created or started. The dequeue check uses the same replaceability rules and settlement transaction,
+  so pre-existing backlogs are also reduced without skipping the branch tip or crossing a pinned, claimed, retried,
+  retirement, or deletion intent.
   **Retries and expiry (rule 7).** A failing intent keeps its place and retries on its own due time
   (`next_attempt_at`, 30 seconds doubling to one hour); there is no periodic sweep. Every intent kind expires after
   `QUEUED_ENSURE_MAX_AGE_HOURS` (default 168) with no effect: a queued ensure is dropped by its replay step, a

@@ -2019,6 +2019,161 @@ public sealed class DefaultBranchRefreshTests
     }
 
     [TestMethod]
+    [DataRow("main")]
+    [DataRow("feature")]
+    public async Task PreexistingAdvanceEnsureBacklogCoalescesAtDequeuedTurn(string branch)
+    {
+        await SeedMainAt("A");
+        if (branch == "feature")
+            await CreateFeatureAt("A");
+        _service.Dispose();
+
+        var connection = _db.GetConnection();
+        var repositoryId = new SnapshotStore(connection).GetRepositoryId(Repo)!.Value;
+        var now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
+        var nextSeq = NextQueuedEnsureSequence(connection);
+        var queued = Enumerable.Range(0, 4)
+            .Select(i => InsertPreCoalescingEnsure(
+                connection, repositoryId, nextSeq + i, Request($"legacy-{i}", branch), now))
+            .ToArray();
+        if (branch == "main")
+            _remote.Head = "legacy-3";
+        else
+            _remote.BranchHeads[branch] = "legacy-3";
+
+        _service = StartService();
+        await WaitUntil(() => QueuedEnsureCount() == 0 && PendingRefreshCount() == 0, QueueDiagnostics);
+
+        for (var i = 0; i < queued.Length - 1; i++)
+        {
+            var intent = IntentById(queued[i].Ensure.Id);
+            Assert.AreEqual("coalesced", intent.Outcome);
+            Assert.AreEqual(queued[^1].Ensure.AdmissionId, intent.ReplacedByAdmissionId);
+            var job = _service.GetStatusByIdentity(queued[i].Request.ToIdentity().Hash)!.Job;
+            Assert.AreEqual(SnapshotJobStatus.Coalesced, job.Status);
+            Assert.AreEqual(queued[^1].Ensure.AdmissionId, job.ReplacedByAdmissionId);
+            var refresh = _service.GetRefreshAdmissionStatus(queued[i].RefreshAdmissionId)!;
+            Assert.AreEqual("coalesced", refresh.Status);
+            Assert.AreEqual(queued[^1].Ensure.AdmissionId, refresh.ReplacedByAdmissionId);
+        }
+
+        Assert.AreEqual("complete", IntentById(queued[^1].Ensure.Id).Outcome);
+        Assert.AreEqual("completed", _service.GetRefreshAdmissionStatus(queued[^1].RefreshAdmissionId)!.Status);
+        Assert.AreEqual(0, QueuedEnsureCount());
+        Assert.AreEqual(0, PendingRefreshCount());
+        Assert.AreEqual(1, _built.Count(commit => commit == "legacy-3"));
+        Assert.IsFalse(queued.Take(queued.Length - 1).Any(row => _built.Contains(row.Request.CommitSha)));
+        var coalesced = _service.CollectMetrics().BranchIntentsCoalesced;
+        Assert.AreEqual(3, coalesced["ensure"]);
+        Assert.AreEqual(3, coalesced["refresh"]);
+    }
+
+    [TestMethod]
+    public async Task DequeueCoalescingDoesNotCrossRetirement()
+    {
+        await SeedMainAt("A");
+        await CreateFeatureAt("base");
+        _service.Dispose();
+
+        var connection = _db.GetConnection();
+        var repositoryId = new SnapshotStore(connection).GetRepositoryId(Repo)!.Value;
+        var now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
+        var nextSeq = NextQueuedEnsureSequence(connection);
+        var before = InsertPreCoalescingEnsure(
+            connection, repositoryId, nextSeq, Request("before-retire", "feature"), now);
+        var retirementPayload = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            request = new RetireBranchRequest { Repository = Repo, Branch = "feature" },
+            principal = default(AuditCaller),
+            idle = (object?)null
+        }, ServiceJson.Options);
+        var retirement = new BranchIntentStore(connection).Admit(
+            repositoryId, "feature", "retire", null, null, retirementPayload, now);
+        var after = InsertPreCoalescingEnsure(
+            connection, repositoryId, nextSeq + 1, Request("after-retire", "feature"), now);
+        _remote.BranchHeads["feature"] = "after-retire";
+
+        _service = StartService();
+        await WaitUntil(() => QueuedEnsureCount() == 0 && PendingRefreshCount() == 0, QueueDiagnostics);
+
+        Assert.AreEqual("complete", IntentById(before.Ensure.Id).Outcome);
+        Assert.AreEqual("retired", IntentById(retirement.Id).Outcome);
+        Assert.AreEqual("complete", IntentById(after.Ensure.Id).Outcome);
+        Assert.IsTrue(_built.Contains("before-retire"));
+        Assert.IsTrue(_built.Contains("after-retire"));
+        Assert.AreEqual("after-retire", HeadCommit("feature"));
+    }
+
+    [TestMethod]
+    public async Task DequeueCoalescingNeverSkipsPinnedOrBranchUpdateNoneEnsures()
+    {
+        await SeedMainAt("A");
+        _service.Dispose();
+
+        var connection = _db.GetConnection();
+        var repositoryId = new SnapshotStore(connection).GetRepositoryId(Repo)!.Value;
+        var now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
+        var nextSeq = NextQueuedEnsureSequence(connection);
+        var before = InsertPreCoalescingEnsure(
+            connection, repositoryId, nextSeq, Request("before-pin", "main"), now);
+        var none = Request("no-branch-update", "main") with { BranchUpdate = BranchUpdateMode.None };
+        InsertQueuedEnsureRow(connection, nextSeq + 1, none, now);
+        var pinned = InsertPreCoalescingEnsure(
+            connection, repositoryId, nextSeq + 2,
+            Request("pinned", "main") with { TreeSha = "pinned-tree" }, now);
+        var tip = InsertPreCoalescingEnsure(
+            connection, repositoryId, nextSeq + 3, Request("pin-tip", "main"), now);
+        _remote.Head = "pin-tip";
+
+        _service = StartService();
+        await WaitUntil(() => QueuedEnsureCount() == 0 && PendingRefreshCount() == 0, QueueDiagnostics);
+
+        Assert.IsTrue(_built.Contains("before-pin"));
+        Assert.IsTrue(_built.Contains("no-branch-update"));
+        Assert.IsTrue(_built.Contains("pinned"));
+        Assert.IsTrue(_built.Contains("pin-tip"));
+        Assert.AreNotEqual("coalesced", IntentById(before.Ensure.Id).Outcome);
+        Assert.AreNotEqual("coalesced", IntentById(pinned.Ensure.Id).Outcome);
+        Assert.AreEqual("complete", IntentById(tip.Ensure.Id).Outcome);
+    }
+
+    [TestMethod]
+    public async Task DequeueCoalescingDoesNotSkipRetriedEnsure()
+    {
+        await SeedMainAt("A");
+        _service.Dispose();
+
+        var connection = _db.GetConnection();
+        var repositoryId = new SnapshotStore(connection).GetRepositoryId(Repo)!.Value;
+        var now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
+        var nextSeq = NextQueuedEnsureSequence(connection);
+        var retried = InsertPreCoalescingEnsure(
+            connection, repositoryId, nextSeq, Request("retried", "main"), now);
+        using (var update = connection.CreateCommand())
+        {
+            update.CommandText = """
+                UPDATE branch_intents
+                SET attempts = 1, next_attempt_at = @due
+                WHERE id = @id;
+                """;
+            update.Parameters.AddWithValue("@due", now - 1);
+            update.Parameters.AddWithValue("@id", retried.Ensure.Id);
+            update.ExecuteNonQuery();
+        }
+        var newer = InsertPreCoalescingEnsure(
+            connection, repositoryId, nextSeq + 1, Request("newer-than-retry", "main"), now);
+        _remote.Head = "newer-than-retry";
+
+        _service = StartService();
+        await WaitUntil(() => QueuedEnsureCount() == 0 && PendingRefreshCount() == 0, QueueDiagnostics);
+
+        Assert.IsTrue(_built.Contains("retried"));
+        Assert.IsTrue(_built.Contains("newer-than-retry"));
+        Assert.AreEqual("complete", IntentById(retried.Ensure.Id).Outcome);
+        Assert.AreEqual("complete", IntentById(newer.Ensure.Id).Outcome);
+    }
+
+    [TestMethod]
     public async Task AdvanceEnsureDoesNotCoalesceAcrossRetirement()
     {
         await SeedMainAt("A");
@@ -3020,13 +3175,15 @@ public sealed class DefaultBranchRefreshTests
         cmd.CommandText = """
             SELECT 'intent ' || id || ' ' || kind || ' ' || branch || ' ' || state || ' outcome=' || COALESCE(outcome, '-')
                    || ' attempts=' || attempts || ' next=' || COALESCE(next_attempt_at, '-')
-                   || ' queue_key=' || COALESCE(queue_key, '-') || ' claimed=' || COALESCE(claimed_by_turn, '-')
-                   || ' error=' || COALESCE(last_error, '-')
+                   || ' claimed=' || COALESCE(claimed_by_turn, '-') || ' error=' || COALESCE(last_error, '-')
             FROM branch_intents
             UNION ALL
             SELECT 'marker ' || admission_id || ' ' || branch || ' attempts=' || attempts || ' next=' || next_attempt_at
                    || ' claimed=' || COALESCE(claimed_by_turn, '-') || ' error=' || COALESCE(last_error, '-')
-            FROM pending_refreshes;
+            FROM pending_refreshes
+            UNION ALL
+            SELECT 'queued ensure ' || seq || ' ' || json_extract(request_json, '$.branch_name')
+            FROM queued_ensures;
             """;
         using var reader = cmd.ExecuteReader();
         var lines = new List<string> { "now=" + _clock.GetUtcNow().ToUnixTimeMilliseconds() };
@@ -3150,6 +3307,52 @@ public sealed class DefaultBranchRefreshTests
             Forced = forced,
             Refresh = true
         });
+
+    private static long NextQueuedEnsureSequence(Microsoft.Data.Sqlite.SqliteConnection connection)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COALESCE(MAX(seq), 0) + 1000 FROM queued_ensures;";
+        return Convert.ToInt64(command.ExecuteScalar());
+    }
+
+    private (BranchIntent Ensure, string RefreshAdmissionId, EnsureSnapshotRequest Request)
+        InsertPreCoalescingEnsure(
+            Microsoft.Data.Sqlite.SqliteConnection connection,
+            long repositoryId,
+            long seq,
+            EnsureSnapshotRequest request,
+            long admittedAt)
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(request, ServiceJson.Options);
+        var admissionId = BranchIntentStore.NewAdmissionId();
+        InsertQueuedEnsureRow(connection, seq, request, admittedAt);
+        var intents = new BranchIntentStore(connection);
+        var ensure = intents.Admit(
+            repositoryId, request.BranchName ?? "main", "ensure", seq, admissionId, json, admittedAt);
+        var refresh = intents.AdmitFollowingRefresh(ensure, BranchIntentStore.NewAdmissionId());
+        new PendingRefreshStore(connection).Admit(
+            repositoryId, ensure.Branch, refresh.AdmissionId!, admittedAt);
+        return (ensure, refresh.AdmissionId!, request);
+    }
+
+    private static void InsertQueuedEnsureRow(
+        Microsoft.Data.Sqlite.SqliteConnection connection,
+        long seq,
+        EnsureSnapshotRequest request,
+        long admittedAt)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            INSERT INTO queued_ensures (seq, identity_hash, request_json, admitted_at)
+            VALUES (@seq, @hash, @json, @at);
+            """;
+        command.Parameters.AddWithValue("@seq", seq);
+        command.Parameters.AddWithValue("@hash", request.ToIdentity().Hash);
+        command.Parameters.AddWithValue("@json",
+            System.Text.Json.JsonSerializer.Serialize(request, ServiceJson.Options));
+        command.Parameters.AddWithValue("@at", admittedAt);
+        command.ExecuteNonQuery();
+    }
 
     private int PendingRefreshCount(bool claimedOnly = false)
     {

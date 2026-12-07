@@ -1457,6 +1457,10 @@ public sealed partial class SnapshotService : IDisposable
             EnsureLeaseHeld();
 
             if (ensureIntent is not null
+                && CoalesceSupersededEnsureAtTurn(seq) is { } superseded)
+                return CoalescedEnsureResult(superseded, hash);
+
+            if (ensureIntent is not null
                 && ReadCatalog(conn => new BranchIntentStore(conn).Get(ensureIntent.Id))
                     is { State: "settled", Outcome: "coalesced" } replaced)
                 return CoalescedEnsureResult(replaced, hash);
