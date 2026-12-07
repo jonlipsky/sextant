@@ -1810,8 +1810,10 @@ decision; an admitted write itself never gives up.
   current URL policy or a revoked user grant: `refused`), deleting a dropped row and settling its intent in that
   transaction, and otherwise starts the row's ensure, which waits for its branch head. A step that fails is logged
   (`queued_row_retry`) and retried on its own backoff (1 s doubling to 60 s); an in-process guard per row keeps two
-  callers from starting it twice. A row admitted while convergence was off gets its intent (and following refresh)
-  at the end of its branch queue then. It never holds a writer turn; the started row takes its turn like any other.
+  callers from starting it twice. A queued row with no matching intent is re-admitted when convergence is enabled or
+  started directly otherwise; its normal settlement removes the row and its queue-metric contribution. A row admitted
+  while convergence was off gets its intent (and following refresh) at the end of its branch queue then. It never holds
+  a writer turn; the started row takes its turn like any other.
   Replay uses the service's current configuration:
   a remote-head resolver enables convergence intents, while locate mode keeps its legacy behavior. No mode
   discriminator is persisted.
@@ -1864,6 +1866,8 @@ Retry a 503: the service-owned admission may still commit after the response. A 
 can create another marker. Each marker retries on its own backoff. On its first attempt a refresh does not produce
 again an identity that failed within the last retry interval (the ensure it follows just ran it): it attaches that
 result and retries later.
+Startup and every durable refresh retry arm the shared due-time scan; logs record `refresh_turn_armed`,
+`refresh_turn_woken` and `refresh_turn_claimed` with the admission and due time.
 
 For an uncataloged branch, the verified branch-head resolver must confirm that it exists before admitting a marker.
 If a successful observation confirms the branch is absent, the request is audited and returns
@@ -2688,8 +2692,10 @@ their snapshots forever. A service-owned loop cleans them up.
   `SEXTANT_SERVICE_RETENTION_SCHEDULE=false` turns it off. Like a manual pass, it never runs `VACUUM` (#252).
   Compaction stays an offline operator action.
 - **Writer gate: priority and expedited lanes (#333, #403).** The single-writer gate has maintenance-priority,
-  default-branch expedited and normal lanes. Productions, registrations and request-thread writes keep FIFO order
-  within their lane. Maintenance writes (the idle-branch retire, the retired-head prune, repository reclaim's
+  refresh, default-branch expedited and normal lanes. Productions, registrations and request-thread writes keep FIFO
+  order within their lane; due refresh turns lead the expedited lane so older default-branch ensures cannot hold a
+  branch refresh behind unrelated work. Refreshes count toward the expedited streak. Maintenance writes (the
+  idle-branch retire, the retired-head prune, repository reclaim's
   catalog writes and audit, and the scheduled retention turns) take the **next turn after the current holder**,
   ahead of indexing. Default-branch ensures run ahead of feature-branch work, but after
   `SEXTANT_SERVICE_EXPEDITED_STREAK_LIMIT` consecutive default turns while normal work waits (default 8), one

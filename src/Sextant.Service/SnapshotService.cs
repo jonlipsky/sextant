@@ -1132,12 +1132,13 @@ public sealed partial class SnapshotService : IDisposable
     // writer stalls for good (ReleaseTurn covers a turn abandoned before it was granted).
     private Task TakeWriteTurnLocked() => TakeWriteTurnLocked(out _);
 
-    private Task TakeWriteTurnLocked(out long admission, bool priority = false, bool expedited = false, bool ensureAdmission = false)
+    private Task TakeWriteTurnLocked(
+        out long admission, bool priority = false, bool expedited = false, bool ensureAdmission = false, bool refresh = false)
     {
         if (!ensureAdmission)
             Interlocked.Increment(ref _ensureAdmissionBarrier);
         admission = Interlocked.Increment(ref _writeAdmissions);
-        var turn = _writeGate.WaitAsync(CancellationToken.None, priority, expedited);
+        var turn = _writeGate.WaitAsync(CancellationToken.None, priority, expedited, refresh);
         ProgressForTesting?.Invoke();
         return turn;
     }

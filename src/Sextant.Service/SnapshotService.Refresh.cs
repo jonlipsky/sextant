@@ -202,7 +202,10 @@ public sealed partial class SnapshotService
                 if (_refreshTurns.ContainsKey(marker.AdmissionId))
                 {
                     if (!RetryPending(marker.NextAttemptAt, now) && _refreshRetryWakeups.TryGetValue(marker.AdmissionId, out var wakeup))
-                        wakeup.TrySetResult();
+                    {
+                        if (wakeup.TrySetResult())
+                            Log($"refresh_turn_woken admission_id={marker.AdmissionId} due_at={marker.NextAttemptAt} source=rescan");
+                    }
                     continue;
                 }
                 if (_disposed)
@@ -217,8 +220,11 @@ public sealed partial class SnapshotService
                     _refreshCompletions.Add(marker.AdmissionId, completion);
                 }
 
-                Task? turn = !RetryPending(marker.NextAttemptAt, now)
-                    ? TakeWriteTurnLocked(out _, expedited: true, ensureAdmission: true)
+                var deferred = RetryPending(marker.NextAttemptAt, now);
+                Log($"refresh_turn_armed admission_id={marker.AdmissionId} due_at={marker.NextAttemptAt} " +
+                    $"lane={(deferred ? "retry" : "refresh")}");
+                Task? turn = !deferred
+                    ? TakeWriteTurnLocked(out _, ensureAdmission: true, refresh: true)
                     : null;
                 var operation = Task.Run(
                     () => RunPendingRefreshAsync(marker.AdmissionId, completion, turn), CancellationToken.None);
@@ -279,7 +285,11 @@ public sealed partial class SnapshotService
                     BeforeRefreshRetryDelayForTesting?.Invoke();
                     var delay = Task.Delay(TimeSpan.FromMilliseconds(marker.NextAttemptAt - now), _timeProvider, retryWait.Token);
                     if (RetryPending(marker.NextAttemptAt, _timeProvider.GetUtcNow().ToUnixTimeMilliseconds()))
-                        await Task.WhenAny(delay, wakeup.Task).ConfigureAwait(false);
+                    {
+                        var wake = await Task.WhenAny(delay, wakeup.Task).ConfigureAwait(false);
+                        Log($"refresh_turn_woken admission_id={admissionId} due_at={marker.NextAttemptAt} " +
+                            $"source={(wake == delay ? "due_time" : "rescan")}");
+                    }
                     await retryWait.CancelAsync().ConfigureAwait(false);
                     lifetime.ThrowIfCancellationRequested();
                     lock (_inFlightLock)
@@ -326,6 +336,8 @@ public sealed partial class SnapshotService
                             claimedIntentId = intent.Id;
                         ExecRaw("COMMIT;");
                         ProgressForTesting?.Invoke();
+                        if (claimed)
+                            Log($"refresh_turn_claimed admission_id={admissionId} intent_id={intent.Id} due_at={marker.NextAttemptAt}");
                     }
                     catch
                     {
@@ -577,7 +589,7 @@ public sealed partial class SnapshotService
         lock (_inFlightLock)
         {
             ThrowIfStopping();
-            return TakeWriteTurnLocked(out _, expedited: true, ensureAdmission: true);
+            return TakeWriteTurnLocked(out _, ensureAdmission: true, refresh: true);
         }
     }
 
@@ -763,6 +775,11 @@ public sealed partial class SnapshotService
         {
             ExecRaw("ROLLBACK;");
             throw;
+        }
+        if (next > now)
+        {
+            Log($"refresh_turn_armed admission_id={marker.AdmissionId} due_at={next} lane=retry");
+            ScheduleIntentRetryAt(next);
         }
     }
 

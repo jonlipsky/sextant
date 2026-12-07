@@ -7,9 +7,9 @@ namespace Sextant.Service;
 /// bounded so productions still progress: when a priority turn ends while a lower-lane waiter is queued, that turn's
 /// WHOLE hold counts toward <see cref="PriorityBurstBudget"/>; once the counted holds since the last normal turn reach
 /// it, the next turn goes to a lower lane. A priority turn that ends with no lower-lane waiter counts nothing.
-/// Between them sits an EXPEDITED lane (issue #403) for ensures that claim their repository's default branch: it goes
-/// before the normal lane (feature branches). Both lanes are FIFO; after a bounded burst of expedited turns while
-/// normal work waits, one normal turn runs.
+/// The EXPEDITED lane (issue #403) serves default-branch ensures ahead of normal feature-branch work; due refresh turns
+/// (issue #444) lead that lane so older default ensures cannot keep a current branch head waiting. Refreshes still count
+/// toward the expedited streak, which gives queued normal work a turn after a bounded burst.
 /// </summary>
 internal sealed class WriteGate
 {
@@ -22,6 +22,7 @@ internal sealed class WriteGate
     private readonly Lock _lock = new();
     private readonly LinkedList<Waiter> _normal = new();
     private readonly LinkedList<Waiter> _priority = new();
+    private readonly LinkedList<Waiter> _refresh = new();
     private readonly LinkedList<Waiter> _expedited = new();
     private readonly TimeProvider _time;
     private bool _held;
@@ -52,7 +53,7 @@ internal sealed class WriteGate
         get
         {
             lock (_lock)
-                return _expedited.Count;
+                return _refresh.Count + _expedited.Count;
         }
     }
 
@@ -90,7 +91,8 @@ internal sealed class WriteGate
     /// Queues a turn. The returned task completes when the caller owns the gate, which it must then <see cref="Release"/>
     /// exactly once. Cancelling the token removes a turn that is still queued; a turn already granted stays the caller's.
     /// </summary>
-    public Task WaitAsync(CancellationToken cancellationToken = default, bool priority = false, bool expedited = false)
+    public Task WaitAsync(
+        CancellationToken cancellationToken = default, bool priority = false, bool expedited = false, bool refresh = false)
     {
         if (cancellationToken.IsCancellationRequested)
             return Task.FromCanceled(cancellationToken);
@@ -101,12 +103,12 @@ internal sealed class WriteGate
             if (!_held)
             {
                 var granted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                Take(priority, expedited, granted.Task);
+                Take(priority, expedited || refresh, granted.Task);
                 granted.SetResult();
                 return granted.Task;
             }
-            waiter = new Waiter(priority, expedited);
-            waiter.Node = (priority ? _priority : expedited ? _expedited : _normal).AddLast(waiter);
+            waiter = new Waiter(priority, expedited || refresh);
+            waiter.Node = (priority ? _priority : refresh ? _refresh : expedited ? _expedited : _normal).AddLast(waiter);
             // Registered under the lock, so a grant (Release disposes it after taking the lock) can never run before it
             // is assigned. A token cancelled in the meantime runs Cancel inline (the lock is re-entrant).
             if (cancellationToken.CanBeCanceled)
@@ -120,8 +122,9 @@ internal sealed class WriteGate
     }
 
     /// <summary>Blocks until the caller owns the gate (synchronous callers only).</summary>
-    public void Wait(CancellationToken cancellationToken = default, bool priority = false, bool expedited = false) =>
-        WaitAsync(cancellationToken, priority, expedited).GetAwaiter().GetResult();
+    public void Wait(
+        CancellationToken cancellationToken = default, bool priority = false, bool expedited = false, bool refresh = false) =>
+        WaitAsync(cancellationToken, priority, expedited, refresh).GetAwaiter().GetResult();
 
     /// <summary>Ends the current turn and hands the gate to the next waiter, if any.</summary>
     public void Release()
@@ -134,7 +137,7 @@ internal sealed class WriteGate
                 throw new SemaphoreFullException("The write gate was released more often than it was taken.");
             released = _holdReleased;
 
-            if (_holderIsPriority && _normal.Count + _expedited.Count > 0)
+            if (_holderIsPriority && _normal.Count + _refresh.Count + _expedited.Count > 0)
                 _priorityBurst += _time.GetUtcNow() - _holderSince;
 
             if (_normal.Count == 0)
@@ -193,13 +196,14 @@ internal sealed class WriteGate
 
     private Waiter? PickLower()
     {
+        var refresh = _refresh.First?.Value;
         var expedited = _expedited.First?.Value;
         var normal = _normal.First?.Value;
         if (normal is null)
-            return expedited;
-        if (expedited is null || _expeditedStreak >= ExpeditedStreakLimit)
+            return refresh ?? expedited;
+        if (_expeditedStreak >= ExpeditedStreakLimit)
             return normal;
-        return expedited;
+        return refresh ?? expedited ?? normal;
     }
 
     // Caller holds _lock.

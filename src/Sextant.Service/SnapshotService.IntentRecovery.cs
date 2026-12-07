@@ -250,7 +250,12 @@ public sealed partial class SnapshotService
             if (IntentBackoffPending(IntentKey(head.Id), now))
             {
                 lock (_inFlightLock)
-                    nextDue = Math.Min(nextDue ?? long.MaxValue, _intentBackoff[IntentKey(head.Id)].DueAt);
+                {
+                    var due = _intentBackoff[IntentKey(head.Id)].DueAt;
+                    nextDue = Math.Min(nextDue ?? long.MaxValue, due);
+                    if (head.Kind == "refresh")
+                        Log($"refresh_turn_armed admission_id={head.AdmissionId} due_at={due} lane=retry");
+                }
                 continue;
             }
             try
