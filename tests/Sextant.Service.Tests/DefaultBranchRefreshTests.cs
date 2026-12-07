@@ -2581,6 +2581,50 @@ public sealed class DefaultBranchRefreshTests
     }
 
     [TestMethod]
+    public async Task InProgressRefreshAncestryPollPublishesBuiltHead()
+    {
+        await SeedMainAt("A");
+        _remote.Head = "B";
+        _remote.AllAncestors = true;
+        _remote.AncestryInProgressOnce = true;
+        BlockCommit("B");
+        var admission = await AdmitPush("ignored", "A");
+        await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        _remote.Head = "C";
+        _releaseBlocked!.TrySetResult();
+
+        await WaitUntil(() => _remote.AncestryCalls >= 1);
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        await WaitUntil(() => _remote.AncestryCalls >= 3);
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        await WaitUntil(() => PendingRefreshAttempts() == 1);
+        Assert.AreEqual("B", HeadCommit("main"));
+        Assert.AreEqual("retrying", _service.GetRefreshAdmissionStatus(admission.AdmissionId!)!.Status);
+    }
+
+    [TestMethod]
+    public async Task NeverAnsweredRefreshAncestryTimesOutWithoutPublishing()
+    {
+        await SeedMainAt("A");
+        _remote.Head = "B";
+        _remote.AllAncestors = true;
+        _remote.AncestryNeverAnswers = true;
+        BlockCommit("B");
+        var admission = await AdmitPush("ignored", "A");
+        await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        _remote.Head = "C";
+        _releaseBlocked!.TrySetResult();
+
+        await WaitUntil(() => _remote.AncestryCalls >= 1);
+        _clock.Advance(TimeSpan.FromMinutes(2));
+        await WaitUntil(() => PendingRefreshAttempts() == 1);
+        Assert.AreEqual("A", HeadCommit("main"));
+        Assert.AreEqual("retrying", _service.GetRefreshAdmissionStatus(admission.AdmissionId!)!.Status);
+    }
+
+    [TestMethod]
     public async Task RemoteHeadChangedRefreshYieldsToAnotherRepositoriesQueuedEnsure()
     {
         _remote.Head = "B";
@@ -3712,6 +3756,11 @@ public sealed class DefaultBranchRefreshTests
         public bool NonAncestor { get; set; }
         public bool AllAncestors { get; set; }
         public bool AncestryUnavailable { get; set; }
+        public bool AncestryInProgressOnce { get; set; }
+        public bool AncestryNeverAnswers { get; set; }
+        private readonly ConcurrentDictionary<(string Ancestor, string Descendant), int> _ancestryInProgressCalls = [];
+        private int _ancestryCalls;
+        public int AncestryCalls => Volatile.Read(ref _ancestryCalls);
         public HashSet<(string Ancestor, string Descendant)> NonAncestorPairs { get; } = [];
         public Action? OnHeadRead { get; set; }
         public Action? AfterStateRead { get; set; }
@@ -3835,6 +3884,23 @@ public sealed class DefaultBranchRefreshTests
                && descendant is "B" or "C" or "E")
             || (string.Equals(ancestor, "B", StringComparison.OrdinalIgnoreCase) && descendant == "C")
             || (string.Equals(ancestor, "X", StringComparison.OrdinalIgnoreCase) && descendant == "C")));
+
+        public AncestryResult CheckAncestry(
+            string repositoryRemoteUrl, string ancestor, string descendant, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _ancestryCalls);
+            if (AncestryNeverAnswers)
+                return new(null, "rebuild in progress");
+            if (AncestryInProgressOnce)
+            {
+                var key = (ancestor, descendant);
+                var call = _ancestryInProgressCalls.AddOrUpdate(key, 1, (_, current) => current + 1);
+                if (call == 1)
+                    return new(null, "rebuild in progress");
+            }
+            var answer = IsAncestor(repositoryRemoteUrl, ancestor, descendant, cancellationToken);
+            return new(answer, answer is null ? "ancestry unavailable" : null);
+        }
 
         private sealed class HeadReadBlock
         {

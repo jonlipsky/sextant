@@ -1890,7 +1890,9 @@ after a marker is claimed creates a second marker and a separate turn.
 If the final observation finds that the remote moved while a refresh was indexing, the refresh keeps useful
 forward progress instead of discarding it: when the existing ancestry checker proves the built commit is an
 ancestor of the observed head, and the branch has no published commit or its published commit is an ancestor
-of the built commit, the refresh uses `RepairRefreshPointer` to publish the built snapshot. The same refresh
+of the built commit, the refresh uses `RepairRefreshPointer` to publish the built snapshot. The refresh re-asks
+the same ancestry key at a short interval while the checker reports that its rebuild is in progress, up to the
+two-minute repair ancestry bound; a timeout leaves the ancestry unknown and does not publish. The same refresh
 then retries after the base retry delay (30 seconds, not its accumulated backoff, because the publish was
 progress) and reads the latest head on its next turn, leaving that catch-up work pending while other repositories
 can use the worker. A pointer that references anything but a published complete snapshot fails closed: no early

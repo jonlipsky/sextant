@@ -406,9 +406,19 @@ public sealed partial class SnapshotService
                         var ownsDefault = string.Equals(observation.DefaultBranch, marker.Branch, StringComparison.Ordinal);
                         if (!string.Equals(observation.Head, head, StringComparison.OrdinalIgnoreCase))
                         {
-                            var advanced = result.SnapshotId is long driftTarget
-                                && await CanPublishBuiltRefreshHeadAsync(marker, head, observation.Head).ConfigureAwait(false)
-                                && RepairRefreshPointer(marker, head, driftTarget, ownsDefault);
+                            var publishDecision = result.SnapshotId is long driftTarget
+                                ? await CanPublishBuiltRefreshHeadAsync(marker, head, observation.Head).ConfigureAwait(false)
+                                : new RefreshPublishDecision(false, "pointer_not_complete", null);
+                            var advanced = publishDecision.Publish
+                                && RepairRefreshPointer(marker, head, result.SnapshotId!.Value, ownsDefault);
+                            var logReason = advanced
+                                ? "published"
+                                : publishDecision.Publish ? "repair_refused" : publishDecision.Reason;
+                            if (publishDecision.Detail is not null)
+                                logReason += ":" + publishDecision.Detail;
+                            Log($"remote_head_changed published={(advanced ? "true" : "false")} reason={logReason} " +
+                                $"built={AbbreviateCommit(head)} observed={AbbreviateCommit(observation.Head)} " +
+                                $"published_commit={AbbreviateCommit(publishDecision.PublishedCommit)}");
                             // Forward progress is not a failure: retry after the base delay (back in line behind
                             // other queued work), so a branch that never goes quiet does not drift into the one-hour
                             // backoff between catch-ups. The attempt is still recorded.
@@ -606,16 +616,48 @@ public sealed partial class SnapshotService
         return new EnsureSnapshotResult { Status = "expired", AdmissionId = marker.AdmissionId, Reason = "refresh_expired" };
     }
 
-    private async Task<bool> CanPublishBuiltRefreshHeadAsync(
+    private sealed record RefreshPublishDecision(bool Publish, string Reason, string? Detail, string? PublishedCommit = null);
+
+    private static readonly TimeSpan RefreshAncestryPollInterval = TimeSpan.FromSeconds(1);
+
+    private async Task<AncestryResult> WaitForRefreshAncestryAsync(
+        PendingRefresh marker, string ancestor, string descendant)
+    {
+        using var bound = new CancellationTokenSource(RepairAncestryTimeout, _timeProvider);
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(bound.Token, _lifetime.Token);
+        while (!wait.IsCancellationRequested)
+        {
+            var answer = await IsRepairAncestorAsync(
+                marker.RepositoryUrl, ancestor, descendant, wait.Token).ConfigureAwait(false);
+            if (answer.IsAncestor is not null
+                || !string.Equals(answer.Detail, "rebuild in progress", StringComparison.OrdinalIgnoreCase))
+                return answer;
+            try
+            {
+                await Task.Delay(RefreshAncestryPollInterval, _timeProvider, wait.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (bound.IsCancellationRequested)
+            {
+                return new(null, "timeout");
+            }
+        }
+        return new(null, bound.IsCancellationRequested ? "timeout" : "ancestry checker unavailable");
+    }
+
+    private static string AbbreviateCommit(string? commit) =>
+        commit is { Length: > 0 } ? commit[..Math.Min(8, commit.Length)] : "none";
+
+    private async Task<RefreshPublishDecision> CanPublishBuiltRefreshHeadAsync(
         PendingRefresh marker, string builtHead, string? observedHead)
     {
         if (string.IsNullOrWhiteSpace(observedHead))
-            return false;
+            return new(false, "pointer_not_complete", null);
 
-        var remoteMove = await IsRepairAncestorAsync(
-            marker.RepositoryUrl, builtHead, observedHead, _lifetime.Token).ConfigureAwait(false);
+        var remoteMove = await WaitForRefreshAncestryAsync(marker, builtHead, observedHead).ConfigureAwait(false);
         if (remoteMove.IsAncestor != true)
-            return false;
+            return new(false,
+                remoteMove.IsAncestor is null ? "ancestry_unknown" : "not_descendant",
+                remoteMove.Detail);
 
         var publishedCommit = ReadCatalog(conn =>
         {
@@ -633,13 +675,17 @@ public sealed partial class SnapshotService
             return (HasPublishedSnapshot: true, CommitSha: snapshots.GetCommitSha(snapshot.CommitId));
         });
         if (!publishedCommit.HasPublishedSnapshot)
-            return true;
+            return new(true, "published", null);
         if (publishedCommit.CommitSha is not string previousHead)
-            return false;
+            return new(false, "pointer_not_complete", null);
 
-        var pointerMove = await IsRepairAncestorAsync(
-            marker.RepositoryUrl, previousHead, builtHead, _lifetime.Token).ConfigureAwait(false);
-        return pointerMove.IsAncestor == true;
+        var pointerMove = await WaitForRefreshAncestryAsync(marker, previousHead, builtHead).ConfigureAwait(false);
+        if (pointerMove.IsAncestor == true)
+            return new(true, "published", null, previousHead);
+        return new(false,
+            pointerMove.IsAncestor is null ? "ancestry_unknown" : "rewind",
+            pointerMove.Detail,
+            previousHead);
     }
 
     private bool RepairRefreshPointer(PendingRefresh marker, string verifiedHead, long target, bool ownsDefault)
