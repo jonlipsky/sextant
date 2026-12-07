@@ -406,10 +406,16 @@ public sealed partial class SnapshotService
                         var ownsDefault = string.Equals(observation.DefaultBranch, marker.Branch, StringComparison.Ordinal);
                         if (!string.Equals(observation.Head, head, StringComparison.OrdinalIgnoreCase))
                         {
-                            if (result.SnapshotId is long driftTarget
-                                && await CanPublishBuiltRefreshHeadAsync(marker, head, observation.Head).ConfigureAwait(false))
-                                RepairRefreshPointer(marker, head, driftTarget, ownsDefault);
-                            RetryRefresh(marker, claimTurn, "remote_head_changed");
+                            var advanced = result.SnapshotId is long driftTarget
+                                && await CanPublishBuiltRefreshHeadAsync(marker, head, observation.Head).ConfigureAwait(false)
+                                && RepairRefreshPointer(marker, head, driftTarget, ownsDefault);
+                            // Forward progress is not a failure: retry after the base delay (back in line behind
+                            // other queued work), so a branch that never goes quiet does not drift into the one-hour
+                            // backoff between catch-ups. The attempt is still recorded.
+                            if (advanced)
+                                RetryRefresh(marker with { Attempts = 0 }, claimTurn, "remote_head_changed");
+                            else
+                                RetryRefresh(marker, claimTurn, "remote_head_changed");
                             claimed = false;
                             continue;
                         }
@@ -618,9 +624,11 @@ public sealed partial class SnapshotService
             if (branchId is not long id || snapshots.GetBranchSnapshotId(id) is not long snapshotId)
                 return (HasPublishedSnapshot: false, CommitSha: (string?)null);
 
+            // A pointer that references anything but a published complete snapshot is unexpected: fail closed
+            // (no ancestry proof, no early publish) rather than treating the branch as unpublished.
             var snapshot = snapshots.GetById(snapshotId);
             if (snapshot is not { Status: SnapshotStatus.Complete, PublishedAt: not null })
-                return (HasPublishedSnapshot: false, CommitSha: (string?)null);
+                return (HasPublishedSnapshot: true, CommitSha: (string?)null);
 
             return (HasPublishedSnapshot: true, CommitSha: snapshots.GetCommitSha(snapshot.CommitId));
         });

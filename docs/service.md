@@ -1883,8 +1883,10 @@ If the final observation finds that the remote moved while a refresh was indexin
 forward progress instead of discarding it: when the existing ancestry checker proves the built commit is an
 ancestor of the observed head, and the branch has no published commit or its published commit is an ancestor
 of the built commit, the refresh uses `RepairRefreshPointer` to publish the built snapshot. The same refresh
-then retries with normal backoff and reads the latest head on its next turn, leaving that catch-up work pending
-while other repositories can use the worker. A rewind, force-push, or unknown ancestry does not authorize this
+then retries after the base retry delay (30 seconds, not its accumulated backoff, because the publish was
+progress) and reads the latest head on its next turn, leaving that catch-up work pending while other repositories
+can use the worker. A pointer that references anything but a published complete snapshot fails closed: no early
+publish. A rewind, force-push, or unknown ancestry does not authorize this
 early pointer advance. A `remote_head_changed` retry is never immediate.
 
 A selected rebuild of the verified head remains selected rather than reverting to its original identity.

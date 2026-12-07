@@ -2493,6 +2493,7 @@ public sealed class DefaultBranchRefreshTests
         await WaitUntil(() => PendingRefreshAttempts() == 1);
         Assert.AreEqual("B", HeadCommit("main"), "the completed index is useful progress despite a newer remote head");
         Assert.AreEqual("retrying", _service.GetRefreshAdmissionStatus(admission.AdmissionId!)!.Status);
+        AssertProgressRetryUsesBaseDelay();
         CollectionAssert.AreEqual(new[] { "B" }, _built.ToArray());
 
         _clock.Advance(TimeSpan.FromMinutes(1));
@@ -2516,6 +2517,30 @@ public sealed class DefaultBranchRefreshTests
 
         await WaitUntil(() => PendingRefreshAttempts() == 1);
         Assert.AreEqual("B", HeadCommit("main"));
+        Assert.AreEqual("retrying", _service.GetRefreshAdmissionStatus(admission.AdmissionId!)!.Status);
+        AssertProgressRetryUsesBaseDelay();
+    }
+
+    [TestMethod]
+    public async Task ForwardRemoteMoveAfterEarlierFailuresStillRetriesAfterTheBaseDelay()
+    {
+        await SeedMainAt("A");
+        _remote.Head = "B";
+        _remote.AllAncestors = true;
+        BlockCommit("B");
+        // Simulate a refresh that already failed many times (production had attempts = 8) before this claim.
+        _service.BeforeRefreshClaim = () => SetPendingRefreshAttempts(8);
+        var admission = await AdmitPush("ignored", "A");
+        await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        _service.BeforeRefreshClaim = null;
+
+        _remote.Head = "C";
+        _releaseBlocked!.TrySetResult();
+
+        await WaitUntil(() => PendingRefreshAttempts() == 9);
+        Assert.AreEqual("B", HeadCommit("main"));
+        var delay = PendingRefreshNextAttemptAt() - _clock.GetUtcNow().ToUnixTimeMilliseconds();
+        Assert.IsTrue(delay <= 30_000, $"progress retry waited {delay} ms; expected the base delay, not the attempt-8 backoff");
         Assert.AreEqual("retrying", _service.GetRefreshAdmissionStatus(admission.AdmissionId!)!.Status);
     }
 
@@ -3479,6 +3504,28 @@ public sealed class DefaultBranchRefreshTests
             ? "SELECT COUNT(*) FROM pending_refreshes WHERE claimed_by_turn IS NOT NULL;"
             : "SELECT COUNT(*) FROM pending_refreshes;";
         return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+
+    private long PendingRefreshNextAttemptAt()
+    {
+        using var conn = _db.OpenReadConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT next_attempt_at FROM pending_refreshes ORDER BY admitted_at LIMIT 1;";
+        return Convert.ToInt64(cmd.ExecuteScalar());
+    }
+
+    private void SetPendingRefreshAttempts(int attempts)
+    {
+        using var cmd = _db.GetConnection().CreateCommand();
+        cmd.CommandText = "UPDATE pending_refreshes SET attempts = @a;";
+        cmd.Parameters.AddWithValue("@a", attempts);
+        cmd.ExecuteNonQuery();
+    }
+
+    private void AssertProgressRetryUsesBaseDelay()
+    {
+        var delay = PendingRefreshNextAttemptAt() - _clock.GetUtcNow().ToUnixTimeMilliseconds();
+        Assert.IsTrue(delay > 0 && delay <= 30_000, $"progress retry waited {delay} ms; expected the base delay");
     }
 
     private int PendingRefreshAttempts()
