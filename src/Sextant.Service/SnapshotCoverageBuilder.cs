@@ -240,13 +240,24 @@ public static class SnapshotCoverageBuilder
                 $"{degradedProjects.Count} project version(s) failed evaluation but exposed documents " +
                 $"({NameSample(degradedProjects.Select(p => VersionName(ReasonPath(checkoutDir, p.ProjectPath), p.TargetFramework)).ToList())}); " +
                 "their references may be incomplete; see the `project_evaluation_degraded` diagnostics.");
-            AddCapped(diagnostics, degradedProjects, p => new ProjectOutcome
+            AddCapped(diagnostics, degradedProjects, p =>
             {
-                Severity = JobDiagnosticSeverity.Warning,
-                Code = "project_evaluation_degraded",
-                ProjectPath = ReasonPath(checkoutDir, p.ProjectPath),
-                Message = $"{VersionName(ReasonPath(checkoutDir, p.ProjectPath), p.TargetFramework)} failed evaluation " +
-                    $"({EvaluationReason(p.Reason)}); surviving documents were indexed as partial."
+                var hasFailureMessages = p.FailureMessages.Count > 0;
+                var details = EvaluationFailureDetails(
+                    hasFailureMessages ? p.FailureMessages : [p.Reason], checkoutDir);
+                var reason = EvaluationReason(p.Reason);
+                var explanation = hasFailureMessages && details.Length > 0
+                    && reason.StartsWith("unknown_build_error", StringComparison.Ordinal)
+                    ? details[2..]
+                    : $"({reason}){details}";
+                return new ProjectOutcome
+                {
+                    Severity = JobDiagnosticSeverity.Warning,
+                    Code = "project_evaluation_degraded",
+                    ProjectPath = ReasonPath(checkoutDir, p.ProjectPath),
+                    Message = $"{VersionName(ReasonPath(checkoutDir, p.ProjectPath), p.TargetFramework)} failed evaluation " +
+                        $"{explanation}; surviving documents were indexed as partial."
+                };
             }, "project_evaluation_degraded", "project versions failed evaluation");
         }
 
@@ -268,7 +279,8 @@ public static class SnapshotCoverageBuilder
 
         if (load.UnattributedFailureCount > 0)
         {
-            reasons.Add($"{load.UnattributedFailureCount} load failure(s) could not be attributed to a project; healthy evaluation cannot be proven.");
+            var detail = EvaluationFailureDetails(load.UnattributedFailureMessages, checkoutDir);
+            reasons.Add($"{load.UnattributedFailureCount} load failure(s) could not be attributed to a project; healthy evaluation cannot be proven{detail}.");
             diagnostics.Add(new ProjectOutcome
             {
                 Severity = JobDiagnosticSeverity.Warning,
@@ -753,6 +765,10 @@ public static class SnapshotCoverageBuilder
         ("unknown_build_error", Category(@"Unknown build error"))
     ];
 
+    private static readonly System.Text.RegularExpressions.Regex EvaluationErrorCodePattern = new(
+        @"\b[A-Z][A-Z0-9]{1,15}\d{4}\b",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
     private static System.Text.RegularExpressions.Regex Category(string pattern) => new(
         pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant
             | System.Text.RegularExpressions.RegexOptions.Singleline, TimeSpan.FromSeconds(1));
@@ -760,8 +776,7 @@ public static class SnapshotCoverageBuilder
     internal static string EvaluationReason(string reason)
     {
         // Raw MSBuild text can include credentials in feed URLs or arbitrary checkout contents.
-        var codes = System.Text.RegularExpressions.Regex.Matches(reason, @"\b(?:MSB|NETSDK|NU)\d{4}\b",
-            System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromSeconds(1))
+        var codes = EvaluationErrorCodePattern.Matches(reason)
             .Select(m => m.Value).Distinct(StringComparer.Ordinal).Take(5).ToList();
         string? category = null;
         foreach (var (name, pattern) in EvaluationCategories)
@@ -782,6 +797,31 @@ public static class SnapshotCoverageBuilder
         return category is null
             ? detail ?? "evaluation failed or target framework missing"
             : detail is null ? category : $"{category} ({detail})";
+    }
+
+    private static string EvaluationFailureDetails(IReadOnlyList<string> failures, string checkoutDir)
+    {
+        if (failures.Count == 0)
+            return string.Empty;
+
+        var codes = failures
+            .SelectMany(message => EvaluationErrorCodePattern.Matches(message).Select(match => match.Value))
+            .Distinct(StringComparer.Ordinal)
+            .Take(5)
+            .ToList();
+        var messages = failures
+            .Select(message => RestoreErrorClassifier.Sanitize(message, checkoutDir))
+            .Where(message => !string.IsNullOrWhiteSpace(message))
+            .Distinct(StringComparer.Ordinal)
+            .Take(3)
+            .ToList();
+        if (codes.Count == 0 && messages.Count == 0)
+            return string.Empty;
+
+        var detail = codes.Count > 0 ? $"; error codes: {string.Join(", ", codes)}" : string.Empty;
+        if (messages.Count > 0)
+            detail += $"; messages: {string.Join(" | ", messages)}";
+        return detail;
     }
 
     private static IReadOnlyList<ProjectEvaluationGap>? EvaluationGaps(

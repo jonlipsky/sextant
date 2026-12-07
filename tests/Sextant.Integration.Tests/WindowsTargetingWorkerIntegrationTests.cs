@@ -12,8 +12,9 @@ namespace Sextant.Integration.Tests;
 /// publish). Without <c>EnableWindowsTargeting=true</c> the SDK fails both with <c>NETSDK1100</c> off Windows, and the
 /// projects are indexed from their surviving documents only (<c>project_evaluation_degraded</c>, partial coverage).
 /// <para>
-/// The fixture has a WPF project (<c>net{N}-windows</c>, <c>UseWPF</c>) whose class derives from
-/// <c>System.Windows.Controls.Button</c> and uses its members, a Windows-SDK-projection project
+/// The fixture has a WPF + Windows Forms project (<c>net{N}-windows</c>, <c>UseWPF</c> and
+/// <c>UseWindowsForms</c>) whose class derives from <c>System.Windows.Controls.Button</c> and uses both desktop
+/// frameworks, a Windows-SDK-projection project
 /// (<c>net{N}-windows10.0.19041.0</c>, the WinUI-style TFM) that uses <c>Windows.Data.Json</c>, and an App that
 /// references both and calls into them. The reference packs (<c>Microsoft.WindowsDesktop.App.Ref</c>,
 /// <c>Microsoft.Windows.SDK.NET.Ref</c>) are ordinary packages, so the checkout's <c>nuget.config</c> names nuget.org
@@ -160,11 +161,13 @@ public sealed class WindowsTargetingWorkerIntegrationTests : IDisposable
                 }
                 """);
         }
-        WriteProject("Wpf", $"{Net}-windows", "<UseWPF>true</UseWPF>", "", """
+        WriteProject("Wpf", $"{Net}-windows", "<UseWPF>true</UseWPF><UseWindowsForms>true</UseWindowsForms>", "", """
             namespace Wpf
             {
                 public class MainButton : System.Windows.Controls.Button
                 {
+                    public System.Windows.Forms.Control CreateFormsControl() => new System.Windows.Forms.Button();
+
                     public void Press()
                     {
                         Content = "pressed";

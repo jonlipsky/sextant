@@ -23,6 +23,9 @@ public sealed record DegradedProject(string ProjectPath, string? TargetFramework
     /// <summary>The workspace project of the degraded version, when known (the platform reference pack is added to it, issue #295).</summary>
     public ProjectId? ProjectId { get; init; }
 
+    /// <summary>The workspace failure messages associated with this project version, in arrival order.</summary>
+    public IReadOnlyList<string> FailureMessages { get; init; } = [];
+
     /// <summary>True when the project's Apple workload is absent, even if injected restore properties allowed evaluation.</summary>
     public bool MissingWorkload { get; init; }
 }
@@ -43,6 +46,9 @@ public sealed record SolutionLoadResult(Solution Solution, IReadOnlyList<Skipped
 
     /// <summary>Failure diagnostics whose owner could not be resolved safely.</summary>
     public int UnattributedFailureCount { get; init; }
+
+    /// <summary>The failure messages whose owner could not be resolved safely, in arrival order.</summary>
+    public IReadOnlyList<string> UnattributedFailureMessages { get; init; } = [];
 
     /// <summary>
     /// Declared projects (absolute paths, declaration order) the load did not open because its deadline

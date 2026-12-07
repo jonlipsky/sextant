@@ -293,8 +293,8 @@ file-system inventory (project files on disk, excluding `obj`/`bin`/`.git`; subm
 | a configured solution is missing/invalid/outside the checkout | `solution_skipped` |
 | a declared project could not load on this worker (e.g. an iOS/Android/Mac/WPF head on Linux, #90) | `project_skipped` (`sdk_resolution_failed` when its `global.json` pins an SDK this worker lacks and the pin was not overridden, #113) |
 | a selected solution could not be fully read, or no project loaded at all | `solution_no_projects` / `no_projects_loaded` |
-| a project/TFM evaluation failed but still exposed documents (#130/#150) | `project_evaluation_degraded` |
-| a load failure could not be attributed safely | `project_evaluation_unattributed` |
+| a project/TFM evaluation failed but still exposed documents (#130/#150) | `project_evaluation_degraded` (includes the first error codes and sanitized failure messages) |
+| a load failure could not be attributed safely | `project_evaluation_unattributed` (includes the first error codes and sanitized failure messages) |
 | a declared submodule is not populated (no `.git` at its path) | `submodule_unpopulated` |
 | code in a loaded project did not bind (see [Binding health](#binding-health)) | (coverage `binding`) |
 | part of the tree could not be inspected (unreadable dir, `.gitmodules` entry escaping the checkout) | `coverage_scan_incomplete` |

@@ -116,6 +116,51 @@ public class ProjectExclusionCoverageTests
     }
 
     [TestMethod]
+    public void EvaluationDiagnosticsIncludeSanitizedErrorCodesAndMessages()
+    {
+        var project = Sdk("src/Win/Win.csproj");
+        var privatePath = Path.Combine(_root, "private", "App.csproj");
+        var load = Load(Path.Combine(_root, "App.slnx"), [project],
+            degraded:
+            [
+                new DegradedProject(project, "net10.0-windows", "Unknown build error")
+                {
+                    FailureMessages =
+                    [
+                        $"MSB1009: Project file not found at {privatePath} " +
+                        "from https://user:hunter2@feed.example/v3/index.json",
+                        "NETSDK1004: The assets file was not found.",
+                        "EW0001: A referenced git submodule is not checked out."
+                    ]
+                }
+            ]);
+        load = load with
+        {
+            UnattributedFailureCount = 1,
+            UnattributedFailureMessages =
+            [
+                "MSB4025: The project file is malformed; source https://user:hunter2@feed.example/v3/index.json"
+            ]
+        };
+
+        var result = Build(load, project);
+        var degraded = result.Diagnostics.Single(d => d.Code == "project_evaluation_degraded").Message;
+        var unattributed = result.Diagnostics.Single(d => d.Code == "project_evaluation_unattributed").Message;
+
+        StringAssert.Contains(degraded, "MSB1009");
+        StringAssert.Contains(degraded, "NETSDK1004");
+        StringAssert.Contains(degraded, "EW0001");
+        StringAssert.Contains(degraded, "Project file not found");
+        Assert.IsFalse(degraded.Contains("unknown_build_error", StringComparison.Ordinal));
+        StringAssert.Contains(unattributed, "MSB4025");
+        StringAssert.Contains(unattributed, "project file is malformed");
+        Assert.IsFalse(degraded.Contains("hunter2", StringComparison.Ordinal));
+        Assert.IsFalse(unattributed.Contains("hunter2", StringComparison.Ordinal));
+        Assert.IsFalse(degraded.Contains(_root, StringComparison.Ordinal));
+        Assert.IsFalse(unattributed.Contains(_root, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public void APlainNetVersion_WithThePlatformMessage_IsAGap()
     {
         var lib = Sdk("src/Lib/Lib.csproj");
