@@ -148,11 +148,14 @@ public partial class MainWindow { } }
     {
         var solution = CreateSolution(("App", "namespace AppNs { public partial class MainWindow { } }"));
         var app = solution.Projects.Single();
+        // Windows can build the Windows TFM. Use an unavailable workload there to exercise the same exclusion.
+        var targetFramework = excluded && OperatingSystem.IsWindows() ? "net10.0-android" : "net10.0-windows";
+        var failure = OperatingSystem.IsWindows() ? "NETSDK1147: missing workload" : "XamlCompiler.exe could not run";
         WriteAppProject(app.FilePath!, $"""
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <UseWPF>true</UseWPF>
-                <TargetFramework>net10.0-windows</TargetFramework>
+                <TargetFramework>{targetFramework}</TargetFramework>
                 {properties}
               </PropertyGroup>
             </Project>
@@ -164,7 +167,7 @@ public partial class MainWindow { } }
             """);
 
         SolutionLoader.LoadFailure[] failures = excluded
-            ? [new(app.Id, app.FilePath, "XamlCompiler.exe could not run")]
+            ? [new(app.Id, app.FilePath, failure)]
             : [];
         var result = SolutionLoader.ReconcileLoads([app.FilePath!], solution, failures, [],
             onDiagnostic: null);
