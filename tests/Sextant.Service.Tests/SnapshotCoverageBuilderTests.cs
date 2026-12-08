@@ -170,6 +170,27 @@ public class SnapshotCoverageBuilderTests
     }
 
     [TestMethod]
+    public void SynthesizedWpfCodeBehind_IsACompleteCoverageNote()
+    {
+        var project = At("src/App/App.csproj");
+        var load = Load([project]) with
+        {
+            WpfCodeBehindNotes =
+            [
+                "App: synthesized WPF code-behind for 1 XAML class because the markup compiler did not provide generated code-behind."
+            ]
+        };
+
+        var result = SnapshotCoverageBuilder.Build(
+            CheckoutDir, Resolution(), load, new SnapshotCoverageBuilder.Inventory([project], []));
+
+        Assert.AreEqual(SnapshotCoverageVerdict.Complete, result.Coverage.Verdict);
+        Assert.AreEqual(0, result.Coverage.ProjectsDegraded);
+        CollectionAssert.AreEqual(load.WpfCodeBehindNotes.ToArray(), result.Coverage.Notes!.ToArray());
+        Assert.IsFalse(result.Diagnostics.Any(d => d.Code == "project_evaluation_degraded"));
+    }
+
+    [TestMethod]
     public void FullyCoveredCheckout_IsCompleteWithNoReasons()
     {
         var load = Load([At("src/App/App.csproj")]);

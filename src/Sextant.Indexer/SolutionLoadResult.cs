@@ -70,4 +70,7 @@ public sealed record SolutionLoadResult(Solution Solution, IReadOnlyList<Skipped
 
     /// <summary>Projects bound against a platform reference pack after the load (issue #309); empty unless that opt-in ran.</summary>
     public IReadOnlyList<PlatformPackBinding> PlatformPackBindings { get; init; } = [];
+
+    /// <summary>Coverage notes for defensive WPF code-behind synthesized from XAML.</summary>
+    public IReadOnlyList<string> WpfCodeBehindNotes { get; init; } = [];
 }
