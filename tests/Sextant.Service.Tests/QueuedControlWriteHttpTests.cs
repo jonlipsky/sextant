@@ -1112,6 +1112,9 @@ public class QueuedControlWriteHttpTests
         using var cancel = await host.CancelAsync(new QueueCancelRequest { Repository = Repo, Branch = "feature" })
             .WaitAsync(Answered);
         Assert.AreEqual(HttpStatusCode.OK, cancel.StatusCode);
+        var result = JsonSerializer.Deserialize<QueueCancellationResult>(
+            await cancel.Content.ReadAsStringAsync(), ServiceJson.Options)!;
+        Assert.IsTrue(result.Skipped.Any(skip => skip.Reason == "shared_identity_waiters"));
         host.ReleaseWriter();
         await host.QuiesceAsync();
         Assert.AreEqual(2, host.Worker.Calls);
@@ -1154,6 +1157,8 @@ public class QueuedControlWriteHttpTests
         var settled = host.Service.GetStatus(job.Id)!.Job;
         Assert.AreEqual(includeRunning ? SnapshotJobStatus.Cancelled : SnapshotJobStatus.Complete, settled.Status);
         Assert.AreEqual(!includeRunning, settled.SnapshotId.HasValue);
+        using var catalog = host.Db.OpenReadConnection();
+        Assert.AreEqual(!includeRunning, new SnapshotStore(catalog).GetByIdentityHash(request.ToIdentity().Hash) is not null);
         Assert.AreEqual(includeRunning ? "commit-B" : "running-feature", await host.ResolveCommitAsync("feature"));
         Assert.AreEqual(1, host.Worker.Calls);
     }
