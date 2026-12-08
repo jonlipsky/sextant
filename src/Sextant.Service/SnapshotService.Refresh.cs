@@ -493,8 +493,10 @@ public sealed partial class SnapshotService
                                 $"published_commit={AbbreviateCommit(publishDecision.PublishedCommit)}");
                             // Forward progress is not a failure: retry after the base delay (back in line behind
                             // other queued work), so a branch that never goes quiet does not drift into the one-hour
-                            // backoff between catch-ups. The attempt is still recorded.
-                            RetryRefresh(marker, claimTurn, "remote_head_changed", baseDelay: advanced);
+                            // backoff between catch-ups. The attempt is still recorded, but a published advance never reaches the
+                            // attempt cap (issue #451): a refresh that keeps catching up with a busy branch is not failed.
+                            RetryRefresh(marker, claimTurn, "remote_head_changed", baseDelay: advanced,
+                                capped: !advanced);
                             claimed = false;
                             continue;
                         }
@@ -839,10 +841,10 @@ public sealed partial class SnapshotService
 
     private void RetryRefresh(
         PendingRefresh marker, string claimTurn, string error, bool immediate = false, bool countAttempt = true,
-        bool baseDelay = false)
+        bool baseDelay = false, bool capped = true)
     {
         var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
-        if (countAttempt && marker.Attempts >= _options.RefreshMaxAttempts - 1)
+        if (capped && countAttempt && marker.Attempts >= _options.RefreshMaxAttempts - 1)
         {
             SettleRefreshFailure(marker, claimTurn, SnapshotJobStatus.Failed, error, exhausted: true);
             return;

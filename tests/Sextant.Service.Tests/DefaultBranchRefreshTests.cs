@@ -2843,6 +2843,28 @@ public sealed class DefaultBranchRefreshTests
     }
 
     [TestMethod]
+    public async Task ForwardRemoteMoveAtTheAttemptCapIsNotFailed()
+    {
+        // Issue #451: the attempt cap ends refreshes that make no progress. A refresh that published an advance
+        // and is still catching up with a busy branch is progress, even at the cap (default 10).
+        await SeedMainAt("A");
+        _remote.Head = "B";
+        _remote.AllAncestors = true;
+        BlockCommit("B");
+        _service.BeforeRefreshClaim = () => SetPendingRefreshAttempts(9);
+        var admission = await AdmitPush("ignored", "A");
+        await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        _service.BeforeRefreshClaim = null;
+
+        _remote.Head = "C";
+        _releaseBlocked!.TrySetResult();
+
+        await WaitUntil(() => PendingRefreshAttempts() == 10);
+        Assert.AreEqual("B", HeadCommit("main"));
+        Assert.AreEqual("retrying", _service.GetRefreshAdmissionStatus(admission.AdmissionId!)!.Status);
+    }
+
+    [TestMethod]
     public async Task ForcePushedRemoteHeadDoesNotPublishBuiltHead()
     {
         await SeedMainAt("A");
