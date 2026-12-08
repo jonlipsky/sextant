@@ -2916,7 +2916,11 @@ public sealed partial class SnapshotService : IDisposable
                         var headMatches = request.ExpectedHeadCommit is null ||
                             (branch is not null && string.Equals(snapshots.GetBranchHeadCommit(branch.Id),
                                 request.ExpectedHeadCommit, StringComparison.OrdinalIgnoreCase));
-                        if (idle is null or { Upstream: true } && branch?.IsDefault != true && headMatches)
+                        var canCancel = idle is null || (idle is { Upstream: true } listed &&
+                            branch is not null && branch.SnapshotId == listed.SnapshotId &&
+                            branch.UpdatedAt == listed.UpdatedAt && branch.UpdatedAt < listed.ListedAtUnixMs &&
+                            !HasUpstreamActivity(conn, request, repositoryId, listed.ListedAtUnixMs, admitted.Id));
+                        if (canCancel && branch?.IsDefault != true && headMatches)
                         {
                             var filter = new QueueCancelFilter(
                                 request.Repository, request.Branch, null, null, admitted.Id, now,
@@ -3087,6 +3091,12 @@ public sealed partial class SnapshotService : IDisposable
         }
     }
 
+    private static bool HasUpstreamActivity(
+        SqliteConnection conn, RetireBranchRequest request, long repositoryId, long listedAt, long? intentId) =>
+        new BranchIntentStore(conn).HasAdmissionSince(repositoryId, request.Branch, listedAt, intentId) ||
+        new SnapshotJobStore(conn).HasBranchActivitySince(
+            RemoteUrlIdentity.Normalize(request.Repository), request.Branch, listedAt);
+
     private RetireBranchResult RetireBranchLocked(
         RetireBranchRequest request, AuditCaller principal, IdleRetireGuard? idle, bool advanceAdmitted = false,
         long? intentId = null)
@@ -3128,9 +3138,7 @@ public sealed partial class SnapshotService : IDisposable
             // Rule 5 (#273): an upstream deletion yields to any push admitted after the listing that called the branch
             // deleted (an intent admitted since, or a job), since that listing no longer speaks for the branch.
             bool UpstreamActivitySince(IdleRetireGuard listed) =>
-                intents.HasAdmissionSince(repositoryId, request.Branch, listed.ListedAtUnixMs, intent?.Id)
-                || new SnapshotJobStore(_conn).HasBranchActivitySince(
-                    RemoteUrlIdentity.Normalize(request.Repository), request.Branch, listed.ListedAtUnixMs);
+                HasUpstreamActivity(_conn, request, repositoryId, listed.ListedAtUnixMs, intent?.Id);
             if (branch is null)
             {
                 result = new RetireBranchResult
