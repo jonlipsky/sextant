@@ -2820,7 +2820,7 @@ public sealed partial class SnapshotService : IDisposable
         if (!entry.IntentAdmission.IsCompleted)
         {
             var admissionWait = entry.IntentAdmission.WaitAsync(_options.ControlWriteWait, _timeProvider, cancellationToken);
-            RetireWaitStartedForTesting?.Invoke();
+            RetireAdmissionWaitStartedForTesting?.Invoke();
             await ((Task)admissionWait).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             if (!entry.IntentAdmission.IsCompleted)
             {
@@ -2910,19 +2910,11 @@ public sealed partial class SnapshotService : IDisposable
                         // Issue #447: cancellation is admitted with the retire/delete itself, not after the branch
                         // intent reaches the head of the branch queue. A successful CAS/default check makes the
                         // cancellation durable in the same independent BEGIN IMMEDIATE transaction.
-                        var snapshotsStore = new SnapshotStore(conn);
-                        var branch = snapshotsStore.GetBranch(repositoryId, request.Branch);
-                        var defaultBranch = snapshotsStore.GetDefaultBranchId(repositoryId) is long defaultId
-                            ? snapshotsStore.GetBranchById(defaultId)?.Name
-                            : null;
-                        var isDefault = branch?.IsDefault == true
-                            || (defaultBranch is not null
-                                && string.Equals(defaultBranch, request.Branch, StringComparison.Ordinal));
-                        var headMatches = branch is not null
-                            && (request.ExpectedHeadCommit is null
-                                || snapshotsStore.BranchHeadMatches(branch.Id, request.ExpectedHeadCommit));
-                        if (idle is null or { Upstream: true } && !isDefault &&
-                            (branch is not null ? headMatches : request.ExpectedHeadCommit is null))
+                        var branch = snapshots.GetBranch(repositoryId, request.Branch);
+                        var headMatches = request.ExpectedHeadCommit is null ||
+                            (branch is not null && string.Equals(snapshots.GetBranchHeadCommit(branch.Id),
+                                request.ExpectedHeadCommit, StringComparison.OrdinalIgnoreCase));
+                        if (idle is null or { Upstream: true } && branch?.IsDefault != true && headMatches)
                         {
                             var filter = new QueueCancelFilter(
                                 request.Repository, request.Branch, null, null, admitted.Id, now,
@@ -4354,6 +4346,7 @@ public sealed partial class SnapshotService : IDisposable
     }
 
     internal Action? ControlWaitStartedForTesting { get; set; }
+    internal Action? RetireAdmissionWaitStartedForTesting { get; set; }
     internal Action? RetireWaitStartedForTesting { get; set; }
     internal Action? AfterRetireAdmissionCommitForTesting { get; set; }
     internal Action? AfterUpstreamDeleteIntentAdmissionForTesting { get; set; }

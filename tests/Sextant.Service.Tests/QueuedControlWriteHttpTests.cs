@@ -574,7 +574,11 @@ public class QueuedControlWriteHttpTests
         var response = await post.WaitAsync(Answered);
 
         Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode);
-        Assert.AreEqual("{\"status\":\"accepted\"}", await response.Content.ReadAsStringAsync());
+        using (var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
+        {
+            Assert.AreEqual("accepted", body.RootElement.GetProperty("status").GetString());
+            Assert.IsFalse(string.IsNullOrEmpty(body.RootElement.GetProperty("admission_id").GetString()));
+        }
         Assert.AreEqual("commit-B", await host.ResolveCommitAsync("feature"), "not applied while the writer is busy");
         Assert.AreEqual(0, host.Service.RecentAudit(action: AuditAction.Retire).Count);
 
@@ -602,7 +606,7 @@ public class QueuedControlWriteHttpTests
         };
         // The clock may only move once the handler's admission timer exists, or that timer would wait for a later advance.
         var admissionWaitStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.Service.RetireWaitStartedForTesting = () => admissionWaitStarted.TrySetResult();
+        host.Service.RetireAdmissionWaitStartedForTesting = () => admissionWaitStarted.TrySetResult();
         try
         {
             var post = host.RetireAsync("feature");
@@ -623,7 +627,7 @@ public class QueuedControlWriteHttpTests
         {
             releaseAdmission.Set();
             host.Service.AfterRetireAdmissionCommitForTesting = null;
-            host.Service.RetireWaitStartedForTesting = null;
+            host.Service.RetireAdmissionWaitStartedForTesting = null;
         }
     }
 
