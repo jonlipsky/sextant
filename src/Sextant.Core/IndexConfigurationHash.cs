@@ -114,8 +114,12 @@ public static class IndexConfigurationHash
     /// restore and bind, and reference-pack-bound projects are no longer misreported as excluded. Snapshots from before
     /// this change may lack those package symbols and must be rebuilt.
     /// </para>
+    /// <para>
+    /// <c>"14"</c> to <c>"15"</c> (issue #454): compilation windows keep synthesized WPF code-behind,
+    /// and binding coverage reports the most frequent unbound names with sample locations.
+    /// </para>
     /// </remarks>
-    public const string AnalyzerVersion = "14";
+    public const string AnalyzerVersion = "15";
 
     /// <summary>
     /// Computes the configuration hash for a resolved profile. The canonical pre-image is a fixed,

@@ -620,6 +620,21 @@ public sealed class LocalIndexerSnapshotWorker(
         var diagnostics = BuildDiagnostics(
             checkoutDir, resolution, load, sdkPins ?? [], installedSdks ?? [], published: true);
         diagnostics.AddRange(coverage.Diagnostics);
+        foreach (var project in coverage.Coverage.Binding?.Projects ?? [])
+        {
+            if (!project.Degraded || project.UnboundNameSamples is not { Count: > 0 })
+                continue;
+            diagnostics.Add(new ProjectOutcome
+            {
+                Severity = project.Excluded ? JobDiagnosticSeverity.Info : JobDiagnosticSeverity.Warning,
+                Code = "project_binding_degraded",
+                ProjectPath = project.Project,
+                Message = (project.TargetFramework is { } tfm ? $"({tfm}) " : string.Empty) +
+                    $"{project.UnboundNames} of {project.NamesExamined} names did not bind. Most frequent:" +
+                    BindingHealthBuilder.DescribeSamples(project)
+            });
+        }
+
         if (restore is { Clean: false })
         {
             var exclusions = coverage.Exclusions ?? [];

@@ -209,9 +209,14 @@ internal sealed class CompilationWindows
         {
             if (document.FilePath == null)
                 return null;
+            // Synthesized WPF documents carry a path for classification, but their text only lives in Roslyn.
+            TextLoader loader = document.Name.EndsWith(WpfCodeBehindSynthesizer.SyntheticDocumentSuffix, StringComparison.Ordinal)
+                ? TextLoader.From(TextAndVersion.Create(
+                    document.GetTextAsync().GetAwaiter().GetResult(), VersionStamp.Create(), document.FilePath))
+                : new FileTextLoader(document.FilePath, defaultEncoding: null);
             documents.Add(DocumentInfo.Create(
                 document.Id, document.Name, document.Folders, document.SourceCodeKind,
-                new FileTextLoader(document.FilePath, defaultEncoding: null), document.FilePath));
+                loader, document.FilePath));
         }
 
         var additional = new List<DocumentInfo>();

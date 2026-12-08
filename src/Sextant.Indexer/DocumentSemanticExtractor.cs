@@ -119,6 +119,8 @@ public sealed class DocumentContributionSet
     /// </summary>
     public long UnboundNames { get; internal set; }
 
+    internal UnboundNameCounts UnboundNameSamples { get; } = new();
+
     /// <summary>Invocations the compiler could not bind to one method (an invalid invocation operation).</summary>
     public long UnboundInvocations { get; internal set; }
 
@@ -179,6 +181,7 @@ public sealed class DocumentContributionSet
             AddCall(call);
         NamesExamined += other.NamesExamined;
         UnboundNames += other.UnboundNames;
+        UnboundNameSamples.MergeFrom(other.UnboundNameSamples);
         UnboundInvocations += other.UnboundInvocations;
     }
 }
@@ -317,7 +320,11 @@ public static class DocumentSemanticExtractor
             // recorded against the compiler's candidate symbols and marked candidate, as Roslyn's own
             // FindReferences reports candidate locations.
             if (IsBindingFailure(name, model, info.CandidateReason))
+            {
                 sink.UnboundNames++;
+                var line = name.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
+                sink.UnboundNameSamples.Add(name.Identifier.ValueText, filePath, line);
+            }
             foreach (var candidate in StoredCandidates(info.CandidateSymbols, resolveTargetProject, sink))
                 EmitReferenceTo(candidate, isCandidate: true, name, model, filePath, sink, resolveTargetProject);
             return;

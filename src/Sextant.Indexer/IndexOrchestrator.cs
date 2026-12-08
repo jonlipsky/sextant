@@ -1142,6 +1142,7 @@ public sealed class IndexOrchestrator
                         bindingCounts[ownerProjectId] = counter = new BindingCounter();
                     counter.NamesExamined += contributions.NamesExamined;
                     counter.UnboundNames += contributions.UnboundNames;
+                    counter.UnboundNameSamples.MergeFrom(contributions.UnboundNameSamples);
                     counter.UnboundInvocations += contributions.UnboundInvocations;
                     counter.CandidateOccurrences += candidateOccurrences;
                 }
@@ -1151,6 +1152,7 @@ public sealed class IndexOrchestrator
                         providerBindingCounts[ownerProjectId] = counter = new BindingCounter();
                     counter.NamesExamined += contributions.NamesExamined;
                     counter.UnboundNames += contributions.UnboundNames;
+                    counter.UnboundNameSamples.MergeFrom(contributions.UnboundNameSamples);
                     counter.UnboundInvocations += contributions.UnboundInvocations;
                     counter.CandidateOccurrences += candidateOccurrences;
                 }
@@ -1334,6 +1336,7 @@ public sealed class IndexOrchestrator
                         syntaxTree.FilePath, countingSet, includeDataflow: false);
                     counter.NamesExamined += countingSet.NamesExamined;
                     counter.UnboundNames += countingSet.UnboundNames;
+                    counter.UnboundNameSamples.MergeFrom(countingSet.UnboundNameSamples);
                     counter.UnboundInvocations += countingSet.UnboundInvocations;
                 }
                 if (bindingProjectPaths.ContainsKey(countedProjectId))
@@ -1804,7 +1807,7 @@ public sealed class IndexOrchestrator
                             .Select(c => new ProjectBindingCounts(
                                 providerBindingPaths[c.Key].Path, providerBindingPaths[c.Key].TargetFramework,
                                 c.Value.NamesExamined, c.Value.UnboundNames, c.Value.UnboundInvocations,
-                                c.Value.CandidateOccurrences))
+                                c.Value.CandidateOccurrences, UnboundNameSamples: c.Value.UnboundNameSamples.Samples(effectiveCtx.CheckoutDir)))
                             .ToList(),
                         providerSubmodulePaths.Values.SelectMany(p => p).ToList());
             }
@@ -2202,7 +2205,7 @@ public sealed class IndexOrchestrator
                 var (path, tfm, checkoutPath) = projectPaths[c.Key];
                 return new ProjectBindingCounts(
                     path, tfm, c.Value.NamesExamined, c.Value.UnboundNames, c.Value.UnboundInvocations,
-                    c.Value.CandidateOccurrences, checkoutPath);
+                    c.Value.CandidateOccurrences, checkoutPath, c.Value.UnboundNameSamples.Samples(ctx.CheckoutDir));
             });
         var health = BindingHealthBuilder.Build(projects, loadIssues, coverage.AllExclusions ?? coverage.Exclusions);
         return ctx with { Coverage = BindingHealthBuilder.Apply(coverage, health) };
@@ -2261,6 +2264,7 @@ public sealed class IndexOrchestrator
     {
         public long NamesExamined { get; set; }
         public long UnboundNames { get; set; }
+        public UnboundNameCounts UnboundNameSamples { get; } = new();
         public long UnboundInvocations { get; set; }
         public long CandidateOccurrences { get; set; }
     }

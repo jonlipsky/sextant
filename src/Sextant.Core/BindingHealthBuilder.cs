@@ -12,6 +12,7 @@ namespace Sextant.Core;
 /// from <paramref name="Project"/> for a project of a submodule (whose own path is relative to its repository);
 /// null means the two are the same.
 /// </param>
+/// <param name="UnboundNameSamples">Per-name counts and sample locations before ranking.</param>
 public sealed record ProjectBindingCounts(
     string Project,
     string? TargetFramework,
@@ -19,7 +20,8 @@ public sealed record ProjectBindingCounts(
     long UnboundNames,
     long UnboundInvocations,
     long CandidateOccurrences,
-    string? CheckoutProject = null);
+    string? CheckoutProject = null,
+    IEnumerable<UnboundNameSample>? UnboundNameSamples = null);
 
 /// <summary>
 /// Turns per-project binding counts into the <see cref="BindingHealth"/> of a snapshot's coverage and folds it
@@ -44,6 +46,9 @@ public static class BindingHealthBuilder
     /// <summary>How many degraded projects the coverage reason names before summarising the rest.</summary>
     public const int MaxNamedInReason = 5;
 
+    public const int MaxUnboundNames = 20;
+    public const int MaxUnboundLocations = 3;
+
     /// <summary>True when <paramref name="unboundNames"/> of <paramref name="namesExamined"/> crosses the degraded threshold.</summary>
     public static bool IsDegraded(long namesExamined, long unboundNames)
         => unboundNames >= DegradedMinUnboundNames
@@ -66,7 +71,8 @@ public static class BindingHealthBuilder
             .Select(g => new ProjectBindingCounts(
                 g.Key.Project, g.Key.TargetFramework,
                 g.Sum(p => p.NamesExamined), g.Sum(p => p.UnboundNames),
-                g.Sum(p => p.UnboundInvocations), g.Sum(p => p.CandidateOccurrences), g.Key.CheckoutProject))
+                g.Sum(p => p.UnboundInvocations), g.Sum(p => p.CandidateOccurrences), g.Key.CheckoutProject,
+                g.SelectMany(p => p.UnboundNameSamples ?? [])))
             .ToList();
 
         var issues = loadIssues ?? new Dictionary<string, string>(StringComparer.Ordinal);
@@ -77,6 +83,7 @@ public static class BindingHealthBuilder
                 // Exclusions and load issues are keyed by the checkout-relative path, so a submodule project is looked
                 // up by that spelling alone: its provider-relative path may equal a root project's.
                 var key = p.CheckoutProject ?? p.Project;
+                var degraded = IsDegraded(p.NamesExamined, p.UnboundNames);
                 return new ProjectBindingHealth
                 {
                     Project = p.Project,
@@ -85,7 +92,8 @@ public static class BindingHealthBuilder
                     UnboundNames = p.UnboundNames,
                     UnboundInvocations = p.UnboundInvocations,
                     CandidateOccurrences = p.CandidateOccurrences,
-                    Degraded = IsDegraded(p.NamesExamined, p.UnboundNames),
+                    Degraded = degraded,
+                    UnboundNameSamples = degraded ? RankSamples(p.UnboundNameSamples ?? []) : null,
                     Excluded = ProjectExclusionClassifier.IsVersionExcluded(excludedVersions, key, p.TargetFramework),
                     LoadIssue = issues.TryGetValue(key, out var issue) ? issue : null
                 };
@@ -113,6 +121,24 @@ public static class BindingHealthBuilder
             Projects = listed
         };
     }
+
+    private static IReadOnlyList<UnboundNameSample>? RankSamples(IEnumerable<UnboundNameSample> samples)
+    {
+        var ranked = samples.GroupBy(s => s.Name, StringComparer.Ordinal)
+            .Select(g => new UnboundNameSample(g.Key, g.Sum(s => s.Count),
+                g.SelectMany(s => s.Locations).Distinct(StringComparer.Ordinal).Take(MaxUnboundLocations).ToArray()))
+            .OrderByDescending(s => s.Count)
+            .ThenBy(s => s.Name, StringComparer.Ordinal)
+            .Take(MaxUnboundNames)
+            .ToArray();
+        return ranked.Length > 0 ? ranked : null;
+    }
+
+    public static string DescribeSamples(ProjectBindingHealth project) =>
+        project.UnboundNameSamples is { Count: > 0 } samples
+            ? " [" + string.Join(", ", samples.Select(s =>
+                $"{s.Name} ×{s.Count} ({string.Join(", ", s.Locations)})")) + "]"
+            : string.Empty;
 
     private static List<ProjectBindingHealth> Listed(IEnumerable<ProjectBindingHealth> entries) => entries
         .Where(e => e.UnboundNames > 0 || e.UnboundInvocations > 0 || e.LoadIssue is not null)
@@ -163,7 +189,7 @@ public static class BindingHealthBuilder
         var degraded = health.Projects.Where(p => p.Degraded && !p.Excluded).ToList();
         var named = degraded.Take(MaxNamedInReason)
             .Select(p => $"{p.Project}{(p.TargetFramework is { Length: > 0 } tfm ? $" ({tfm})" : string.Empty)}: " +
-                         $"{p.UnboundNames} unbound name(s)")
+                         $"{p.UnboundNames} unbound name(s)" + DescribeSamples(p))
             .ToList();
         var more = health.ProjectsDegraded - named.Count;
         var reason =
