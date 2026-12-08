@@ -97,6 +97,7 @@ public sealed partial class SnapshotService
                 {
                     var shareIntents = new BranchIntentStore(conn);
                     if (shareIntents.GetByQueuedEnsureId(target) is { } shared
+                        && shared.Outcome is not ("cancelled" or "superseded_by_retire")
                         && shareIntents.IsNewestEnsureBefore(shared.Id))
                         return new EnsureAdmissionOutcome(target, shared.AdmissionId);
                 }

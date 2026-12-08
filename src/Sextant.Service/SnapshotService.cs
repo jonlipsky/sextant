@@ -825,7 +825,9 @@ public sealed partial class SnapshotService : IDisposable
                     shareAccepted = duplicate.Accepted;
                 }
                 // A durable (intent-backed) replayed ensure never shares; only ensures without an intent use the barrier.
-                else if (!(persist && convergence) && duplicate.WriteAdmission == barrier)
+                else if (!(persist && convergence) && duplicate.WriteAdmission == barrier &&
+                    (!duplicate.Admission.IsCompletedSuccessfully || !duplicate.Admission.Result.HasDurableRow ||
+                        ReadCatalog(conn => ReadQueuedRow(conn, duplicate.Admission.Result.Seq)) is not null))
                 {
                     _duplicateEnsureAdmissions++;
                     if (replaySeq is long replay)

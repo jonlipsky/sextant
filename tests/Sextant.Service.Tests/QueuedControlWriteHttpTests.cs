@@ -691,10 +691,9 @@ public class QueuedControlWriteHttpTests
     }
 
     [TestMethod]
-    public async Task Retire_QueuedBehindAnAdvance_EvaluatesItsCasWhenItApplies()
+    public async Task Retire_WithAMatchingAdmissionCas_CancelsTheEarlierAdvance()
     {
-        // When it was submitted, feature was at B and the CAS would have passed; by the time it applies, the push
-        // queued before it has moved feature to C, so it must not retire the branch.
+        // The retirement sees B while the earlier push still waits for the writer.
         var clock = new ManualClock();
         await using var host = await Harness.StartAsync(clock);
         await host.SeedAsync();
@@ -712,10 +711,12 @@ public class QueuedControlWriteHttpTests
 
         host.ReleaseWriter();
         await WaitUntilAsync(() => Task.FromResult(host.Service.RecentAudit(action: AuditAction.Retire).Count == 1));
-        Assert.AreEqual("commit-C", await host.ResolveCommitAsync("feature"));
+        Assert.IsNull(await host.ResolveCommitAsync("feature"));
+        Assert.AreEqual(SnapshotJobStatus.Cancelled,
+            host.Service.GetStatusByIdentity(Ensure("commit-C", "feature").ToIdentity().Hash)?.Job.Status);
         var audit = host.Service.RecentAudit(action: AuditAction.Retire)[0];
-        Assert.AreEqual(AuditOutcome.Denied, audit.Outcome);
-        Assert.AreEqual(BranchGuardReason.HeadMismatch, audit.Detail);
+        Assert.AreEqual(AuditOutcome.Complete, audit.Outcome);
+        Assert.AreEqual("retired", audit.Detail);
     }
 
     [TestMethod]
