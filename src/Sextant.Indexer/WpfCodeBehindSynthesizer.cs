@@ -23,7 +23,8 @@ internal static class WpfCodeBehindSynthesizer
 
     internal static WpfCodeBehindSynthesis Synthesize(
         Solution solution,
-        Action<string>? onDiagnostic = null)
+        Action<string>? onDiagnostic = null,
+        IReadOnlySet<ProjectId>? excluded = null)
     {
         var covered = new HashSet<ProjectId>();
         var notes = new List<string>();
@@ -31,14 +32,20 @@ internal static class WpfCodeBehindSynthesizer
 
         foreach (var project in solution.Projects.Where(p => p.Language == LanguageNames.CSharp))
         {
-            if (Path.GetDirectoryName(project.FilePath) is not { } projectDir)
+            if (excluded?.Contains(project.Id) == true || Path.GetDirectoryName(project.FilePath) is not { } projectDir)
                 continue;
             var projectXml = TryParseXaml(project.FilePath!, out var xml, out _) ? xml : null;
-            if (!project.MetadataReferences.Any(r => string.Equals(
-                    Path.GetFileNameWithoutExtension(r.Display), "PresentationFramework", StringComparison.OrdinalIgnoreCase))
-                && projectXml?.Descendants().Any(e => e.Name.LocalName == "UseWPF"
-                    && string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase)) != true)
+            bool Enabled(string name) => projectXml?.Descendants().Any(e => e.Name.LocalName == name
+                && string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase)) == true;
+            if (Enabled("UseWinUI") || Enabled("UseUWP")
+                || projectXml?.Descendants().Any(e =>
+                    (e.Name.LocalName == "TargetPlatformIdentifier" && e.Value.Trim().Equals("UAP", StringComparison.OrdinalIgnoreCase))
+                    || e.Attributes().Any(a => a.Name.LocalName is "Include" or "Update"
+                        && a.Value.StartsWith("Microsoft.WindowsAppSDK", StringComparison.OrdinalIgnoreCase))) == true
+                || project.MetadataReferences.Any(r => Path.GetFileNameWithoutExtension(r.Display)
+                    is "Microsoft.WinUI" or "Windows" or "Microsoft.UI.Xaml"))
                 continue;
+            var useWpf = Enabled("UseWPF");
 
             var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             var obj = Path.Combine(projectDir, "obj") + Path.DirectorySeparatorChar;
@@ -59,9 +66,13 @@ internal static class WpfCodeBehindSynthesizer
                 if (!TryParseXaml(xamlPath, out var root, out var error))
                 {
                     complete = false;
-                    onDiagnostic?.Invoke($"Skipped malformed or unreadable XAML '{xamlPath}': {error}");
+                    if (useWpf)
+                        onDiagnostic?.Invoke($"Skipped malformed or unreadable XAML '{xamlPath}': {error}");
                     continue;
                 }
+
+                if (!useWpf && root.Name.NamespaceName != "http://schemas.microsoft.com/winfx/2006/xaml/presentation")
+                    continue;
 
                 var xClass = root.Attribute(XName.Get("Class", XamlXNamespace))?.Value
                     ?? root.Attribute(XName.Get("Class", "http://schemas.microsoft.com/winfx/2009/xaml"))?.Value;

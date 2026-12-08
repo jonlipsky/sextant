@@ -140,6 +140,41 @@ public partial class MainWindow { } }
     }
 
     [TestMethod]
+    [DataRow("<UseWinUI>true</UseWinUI>", false, 0)]
+    [DataRow("<TargetPlatformIdentifier>UAP</TargetPlatformIdentifier>", false, 0)]
+    [DataRow("", true, 0)]
+    [DataRow("", false, 1)]
+    public void SynthesisHonorsProjectTypeAndExclusion(string properties, bool excluded, int count)
+    {
+        var solution = CreateSolution(("App", "namespace AppNs { public partial class MainWindow { } }"));
+        var app = solution.Projects.Single();
+        // Windows can build the Windows TFM. Use an unavailable workload there to exercise the same exclusion.
+        var targetFramework = excluded && OperatingSystem.IsWindows() ? "net10.0-android" : "net10.0-windows";
+        var failure = OperatingSystem.IsWindows() ? "NETSDK1147: missing workload" : "XamlCompiler.exe could not run";
+        WriteAppProject(app.FilePath!, $"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <UseWPF>true</UseWPF>
+                <TargetFramework>{targetFramework}</TargetFramework>
+                {properties}
+              </PropertyGroup>
+            </Project>
+            """);
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(app.FilePath!)!, "MainWindow.xaml"), """
+            <Window x:Class="AppNs.MainWindow"
+                    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" />
+            """);
+
+        SolutionLoader.LoadFailure[] failures = excluded
+            ? [new(app.Id, app.FilePath, failure)]
+            : [];
+        var result = SolutionLoader.ReconcileLoads([app.FilePath!], solution, failures, [],
+            onDiagnostic: null);
+        Assert.HasCount(count, result.WpfCodeBehindNotes);
+    }
+
+    [TestMethod]
     public void MalformedXaml_IsSkippedWithInfoDiagnosticAndNoLoadFailure()
     {
         var diagnostics = new List<string>();
