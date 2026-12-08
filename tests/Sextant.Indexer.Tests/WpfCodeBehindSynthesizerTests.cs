@@ -174,9 +174,6 @@ public partial class MainWindow { } }
         if (OperatingSystem.IsWindows())
             Assert.Inconclusive("This fixture exercises the non-Windows design-time WPF load.");
 
-        if (!MSBuildLocator.IsRegistered)
-            MSBuildLocator.RegisterDefaults();
-
         var lib = Path.Combine(_root, "Lib", "Lib.csproj");
         var app = Path.Combine(_root, "App", "App.csproj");
         var solution = Path.Combine(_root, "Fixture.slnx");
@@ -236,23 +233,28 @@ public partial class MainWindow { } }
             </configuration>
             """);
 
-        var restoreInfo = BoundedProcess.CreateDotnetRestoreStartInfo(solution, _root);
+        // App's ProjectReference restores Lib in the same graph. Restoring the solution also presents
+        // Lib as a separate entry point and can make NuGet write the same assets file twice.
+        var restoreInfo = BoundedProcess.CreateDotnetRestoreStartInfo(app, _root);
         var restoreLog = Path.Combine(_root, "restore.log");
-        restoreInfo.ArgumentList.Add("-v:n");
-        restoreInfo.ArgumentList.Add($"-flp:logfile={restoreLog};verbosity=normal");
+        // Keep the tiny restore in one MSBuild process so no worker can inherit the output pipes.
+        restoreInfo.ArgumentList.Add("-maxcpucount:1");
+        restoreInfo.ArgumentList.Add("-tl:off");
+        restoreInfo.ArgumentList.Add($"-flp:logfile={restoreLog};errorsonly");
+
+        // A previous workspace test may have registered MSBuildLocator in this test host.
+        // Let the child CLI resolve its own SDK, as the service restore does.
+        foreach (var variable in new[] { "MSBUILD_EXE_PATH", "MSBuildExtensionsPath", "MSBuildSDKsPath", "MSBuildLoadMicrosoftTargetsReadOnly" })
+            restoreInfo.Environment.Remove(variable);
         var restore = await Task.Run(() => BoundedProcess.Run(restoreInfo, TimeSpan.FromMinutes(2)));
-        if (!restore.TimedOut && !restore.Succeeded &&
-            (restore.StandardOutput.Contains("NU1301", StringComparison.Ordinal) ||
-             restore.StandardError.Contains("NU1301", StringComparison.Ordinal)))
-        {
-            Assert.Inconclusive("nuget.org was unreachable while restoring the Windows Desktop reference pack. " +
-                restore.Describe());
-        }
         if (!restore.Succeeded)
         {
             var fileLog = File.Exists(restoreLog) ? File.ReadAllText(restoreLog) : "(MSBuild did not create the log)";
-            Assert.Fail($"{restore.Describe()}\n--- MSBuild restore log ---\n{fileLog}");
+            Assert.Fail($"{restore.Describe()}\n--- MSBuild restore errors ---\n{fileLog}");
         }
+
+        if (!MSBuildLocator.IsRegistered)
+            MSBuildLocator.RegisterDefaults();
 
         var diagnostics = new List<string>();
         using var loadDeadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
