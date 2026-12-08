@@ -281,6 +281,46 @@ public partial class MainWindow { } }
         Assert.AreEqual(Microsoft.CodeAnalysis.Accessibility.Internal, window.DeclaredAccessibility);
         Assert.AreEqual("System.Windows.Controls.Slider", ((IFieldSymbol)window.GetMembers("slider").Single()).Type.ToDisplayString());
 
+        Assert.AreEqual("System.Windows.Window", window.BaseType!.ToDisplayString());
+        var compilation = (await project.GetCompilationAsync())!;
+        var generated = compilation.SyntaxTrees.Single(t => t.FilePath.EndsWith(
+            "SextantWpfCodeBehind.g.cs", StringComparison.Ordinal));
+        var errors = compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToArray();
+        Assert.HasCount(0, errors, string.Join(Environment.NewLine, errors.AsEnumerable()));
+
+        var counts = Measure(compilation, root);
+        Assert.IsTrue(counts.NamesExamined > 0);
+        Assert.AreEqual(0L, counts.UnboundNames);
+        Assert.AreEqual(0L, counts.UnboundInvocations);
+        var withoutSynthesis = Measure(compilation.RemoveSyntaxTrees(generated), root);
+        CollectionAssert.IsSubsetOf(new[] { "InitializeComponent", "toolbar" },
+            withoutSynthesis.UnboundNameSamples.Samples(_root).Select(s => s.Name).ToArray());
+        Assert.IsTrue(withoutSynthesis.UnboundInvocations > 0);
+
+        var detached = CompilationWindows.Detach(load.Solution)!;
+        using var detachedWorkspace = detached.Workspace;
+        var skeleton = (await new SkeletonCache(load.Solution).BuildAsync([project.Id], CancellationToken.None))!.Value;
+        using var skeletonWorkspace = skeleton.Solution.Workspace;
+        foreach (var rebuilt in new[] { detached, skeleton.Solution })
+        {
+            var rebuiltProject = rebuilt.GetProject(project.Id)!;
+            var rebuiltRoot = (await rebuilt.GetDocument(document.Id)!.GetSyntaxRootAsync())!;
+            var rebuiltCompilation = (await rebuiltProject.GetCompilationAsync())!;
+            var rebuiltCounts = Measure(rebuiltCompilation, rebuiltRoot);
+            Assert.AreEqual(counts.NamesExamined, rebuiltCounts.NamesExamined);
+            Assert.AreEqual(0L, rebuiltCounts.UnboundNames);
+            Assert.AreEqual(0L, rebuiltCounts.UnboundInvocations);
+        }
+
+
+        DocumentContributionSet Measure(Compilation input, SyntaxNode root)
+        {
+            var sink = new DocumentContributionSet();
+            DocumentSemanticExtractor.ExtractDocument(root, input.GetSemanticModel(root.SyntaxTree),
+                document.FilePath!, sink, includeDataflow: false);
+            return sink;
+        }
+
         var symbols = await SymbolExtractor.ExtractFromProjectAsync(project, 1);
         Assert.IsTrue(symbols.Any(s => s.SymbolKey == "M:AppNs.MainWindow.Run"));
         Assert.IsFalse(symbols.Any(s => s.SymbolKey.Contains("InitializeComponent", StringComparison.Ordinal)

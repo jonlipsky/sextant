@@ -100,6 +100,10 @@ public class UnresolvedBindingIndexingTests
         Assert.IsNull(app.TargetFramework, "a single-target project has no framework to show");
         Assert.IsTrue(app.UnboundNames >= BindingHealthBuilder.DegradedMinUnboundNames, $"unbound: {app.UnboundNames}");
         Assert.IsTrue(app.UnboundInvocations >= CallerMethods, $"unbound invocations: {app.UnboundInvocations}");
+        var samples = app.UnboundNameSamples!;
+        Assert.IsTrue(samples.Count > 0);
+        Assert.AreEqual(app.UnboundNames, samples.Sum(sample => sample.Count));
+        Assert.IsTrue(samples.All(sample => sample.Locations.Count is >= 1 and <= 3));
         Assert.AreEqual(app.CandidateOccurrences, binding.CandidateOccurrences);
         Assert.IsTrue(binding.CandidateOccurrences >= 4L * CallerMethods, "two references + two call edges per caller");
         Assert.IsFalse(binding.Projects.Any(p => p.Project != "src/App/App.csproj"), "Abs and Core bind cleanly");

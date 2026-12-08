@@ -53,6 +53,25 @@ public class SnapshotWorkerVerdictTests
             SnapshotCoverageBuilder.Build(CheckoutDir, resolution, load, inventory ?? EmptyInventory));
 
     [TestMethod]
+    public void BuildResult_ReportsUnboundNameSamplesInJobDiagnostics()
+    {
+        var resolution = Resolution();
+        var load = Load([new SolutionCoverage($"{CheckoutDir}/App.slnx", 1, 1, [])]);
+        var coverage = SnapshotCoverageBuilder.Build(CheckoutDir, resolution, load, EmptyInventory);
+        var binding = BindingHealthBuilder.Build([new ProjectBindingCounts(
+            "App.csproj", "net10.0-windows", 100, 30, 10, 0,
+            UnboundNameSamples: [new("InitializeComponent", 30, ["MainWindow.xaml.cs:12"])])]);
+
+        var result = LocalIndexerSnapshotWorker.BuildResult(42, CheckoutDir, resolution, load,
+            coverage with { Coverage = BindingHealthBuilder.Apply(coverage.Coverage, binding) });
+
+        Assert.AreEqual(SnapshotJobStatus.Partial, result.Status);
+        var diagnostic = result.Projects.Single(p => p.Code == "project_binding_degraded");
+        Assert.AreEqual("App.csproj", diagnostic.ProjectPath);
+        StringAssert.Contains(diagnostic.Message, "InitializeComponent ×30 (MainWindow.xaml.cs:12)");
+    }
+
+    [TestMethod]
     public void BuildResult_FullyCoveredSelection_IsComplete()
     {
         var load = Load([new SolutionCoverage($"{CheckoutDir}/App.slnx", DeclaredProjectCount: 2, LoadedProjectCount: 2, [])]);

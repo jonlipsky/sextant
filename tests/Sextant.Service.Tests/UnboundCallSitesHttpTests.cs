@@ -121,6 +121,10 @@ public class UnboundCallSitesHttpTests
         Assert.AreEqual("src/App/App.csproj", app.GetProperty("project").GetString());
         Assert.IsTrue(app.GetProperty("degraded").GetBoolean());
         Assert.IsTrue(app.GetProperty("unbound_names").GetInt64() >= BindingHealthBuilder.DegradedMinUnboundNames);
+        var sample = app.GetProperty("unbound_name_samples")[0];
+        Assert.IsFalse(string.IsNullOrWhiteSpace(sample.GetProperty("name").GetString()));
+        Assert.IsTrue(sample.GetProperty("count").GetInt64() > 0);
+        Assert.IsTrue(sample.GetProperty("locations").GetArrayLength() is >= 1 and <= 3);
         Assert.IsTrue(app.GetProperty("candidate_occurrences").GetInt64() >= 4L * CallerMethods);
         Assert.AreEqual(
             "1 project file(s) outside every selected solution were not indexed: samples/Demo/Demo.csproj.",

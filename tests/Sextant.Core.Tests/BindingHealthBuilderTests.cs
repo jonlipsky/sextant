@@ -15,6 +15,34 @@ public class BindingHealthBuilderTests
         new(project, tfm, examined, unbound, invocations, candidates);
 
     [TestMethod]
+    public void UnboundNameSamples_RankMergedCountsAndCapNamesAndLocations()
+    {
+        var locations = Enumerable.Range(1, 8).Select(line => $"Source.cs:{line}").ToArray();
+        var first = Counts("App.csproj", 1000, 100) with
+        {
+            UnboundNameSamples = Enumerable.Range(0, 30)
+                .Select(i => new UnboundNameSample($"Missing{i:D2}", 2, locations))
+                .Append(new UnboundNameSample("Frequent", 1, ["Source.cs:1"]))
+        };
+        var second = Counts("App.csproj", 100, 3) with
+        {
+            UnboundNameSamples = [new("Frequent", 3, ["Source.cs:1", "Other.cs:2"])]
+        };
+        var health = BindingHealthBuilder.Build([first, second, second with { Project = "Small.csproj" }]);
+        var samples = health.Projects[0].UnboundNameSamples!;
+        Assert.HasCount(20, samples);
+        Assert.AreEqual("Frequent", samples[0].Name);
+        Assert.AreEqual(4L, samples[0].Count);
+        CollectionAssert.AreEqual(new[] { "Source.cs:1", "Other.cs:2" }, samples[0].Locations.ToArray());
+        Assert.AreEqual("Missing00", samples[1].Name);
+        Assert.AreEqual("Missing18", samples[^1].Name);
+        Assert.HasCount(3, samples[1].Locations);
+        Assert.IsNull(health.Projects[1].UnboundNameSamples);
+        StringAssert.Contains(BindingHealthBuilder.Apply(Complete, health).Reasons.Single(),
+            "Frequent ×4 (Source.cs:1, Other.cs:2)");
+    }
+
+    [TestMethod]
     [DataRow(10_000L, 24L, false, DisplayName = "below the absolute floor")]
     [DataRow(10_000L, 25L, false, DisplayName = "below the ratio")]
     [DataRow(10_000L, 50L, true, DisplayName = "at both")]

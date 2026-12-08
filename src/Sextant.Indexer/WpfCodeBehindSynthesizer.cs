@@ -16,6 +16,8 @@ internal sealed record WpfCodeBehindSynthesis(
 
 internal static class WpfCodeBehindSynthesizer
 {
+    internal const string SyntheticDocumentSuffix = ".SextantWpfCodeBehind.g.cs";
+
     private const long MaxXamlBytes = 1024 * 1024;
     private const string XamlXNamespace = "http://schemas.microsoft.com/winfx/2006/xaml";
 
@@ -102,7 +104,7 @@ internal static class WpfCodeBehindSynthesizer
             if (classes.Count == 0)
                 continue;
 
-            var syntheticName = $"{project.Name}.SextantWpfCodeBehind.g.cs";
+            var syntheticName = project.Name + SyntheticDocumentSuffix;
             solution = solution.AddDocument(DocumentId.CreateNewId(project.Id), syntheticName,
                 SourceText.From(string.Join("\n\n", classes)), filePath: Path.Combine(projectDir, "obj", syntheticName));
             if (complete)

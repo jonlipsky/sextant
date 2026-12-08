@@ -255,6 +255,9 @@ public sealed record BindingHealth
     public const int MaxProjects = 25;
 }
 
+/// <summary>A name that failed to bind, with its frequency and sample file:line locations.</summary>
+public sealed record UnboundNameSample(string Name, long Count, IReadOnlyList<string> Locations);
+
 /// <summary>One project's binding health inside <see cref="BindingHealth.Projects"/>.</summary>
 public sealed record ProjectBindingHealth
 {
@@ -270,6 +273,10 @@ public sealed record ProjectBindingHealth
 
     /// <summary>Names in the project that did not bind.</summary>
     public long UnboundNames { get; init; }
+
+    /// <summary>The most frequent unbound names in a degraded project.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<UnboundNameSample>? UnboundNameSamples { get; init; }
 
     /// <summary>Invocations in the project that did not bind to one method.</summary>
     public long UnboundInvocations { get; init; }
