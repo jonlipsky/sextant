@@ -36,6 +36,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\Shared\BoundedProcess.cs" Link="Shared\BoundedProcess.cs" />
     <Compile Include="..\Shared\TestTempRoot.cs" Link="Shared\TestTempRoot.cs" />
     <Compile Include="..\Shared\TestRunLifecycle.cs" Link="Shared\TestRunLifecycle.cs" />
   </ItemGroup>

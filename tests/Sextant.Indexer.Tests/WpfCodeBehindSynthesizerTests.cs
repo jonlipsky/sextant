@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Microsoft.Build.Locator;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -169,6 +168,7 @@ public partial class MainWindow { } }
         Assert.AreEqual(expected, WpfCodeBehindSynthesizer.IsMarkupFailure(message));
 
     [TestMethod]
+    [Timeout(240_000)]
     public async Task SdkWpfSolution_BindsReferencedControlAndWindowMembers()
     {
         if (OperatingSystem.IsWindows())
@@ -184,7 +184,12 @@ public partial class MainWindow { } }
             <Solution><Project Path="App/App.csproj" /><Project Path="Lib/Lib.csproj" /></Solution>
             """);
         File.WriteAllText(Path.Combine(_root, "Directory.Build.props"), """
-            <Project><PropertyGroup><UseWPF>true</UseWPF></PropertyGroup></Project>
+            <Project>
+              <PropertyGroup>
+                <UseWPF>true</UseWPF>
+                <NuGetAudit>false</NuGetAudit>
+              </PropertyGroup>
+            </Project>
             """);
         WriteAppProject(lib, """
             <Project Sdk="Microsoft.NET.Sdk">
@@ -222,26 +227,30 @@ public partial class MainWindow { } }
             </Window>
             """);
 
-        var start = new ProcessStartInfo("dotnet")
+        File.WriteAllText(Path.Combine(_root, "nuget.config"), """
+            <configuration>
+              <packageSources>
+                <clear />
+                <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+              </packageSources>
+            </configuration>
+            """);
+
+        var restore = BoundedProcess.DotnetRestore(solution, TimeSpan.FromMinutes(2), _root);
+        if (!restore.TimedOut && !restore.Succeeded &&
+            (restore.StandardOutput.Contains("NU1301", StringComparison.Ordinal) ||
+             restore.StandardError.Contains("NU1301", StringComparison.Ordinal)))
         {
-            WorkingDirectory = _root,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        foreach (var arg in new[] { "restore", solution, "-p:EnableWindowsTargeting=true", "-p:DesignTimeBuild=true", "-p:NuGetAudit=false",
-            "--disable-build-servers", "-nodeReuse:false", "--source", "https://api.nuget.org/v3/index.json" })
-            start.ArgumentList.Add(arg);
-        using var restore = Process.Start(start)!;
-        var stdout = restore.StandardOutput.ReadToEndAsync();
-        var stderr = restore.StandardError.ReadToEndAsync();
-        await restore.WaitForExitAsync();
-        var restoreOutput = await stdout + await stderr;
-        if (restore.ExitCode != 0 && restoreOutput.Contains("NU1301", StringComparison.Ordinal))
-            Assert.Inconclusive("nuget.org was unreachable while restoring the Windows Desktop reference pack. " + restoreOutput);
-        Assert.AreEqual(0, restore.ExitCode, restoreOutput);
+            Assert.Inconclusive("nuget.org was unreachable while restoring the Windows Desktop reference pack. " +
+                restore.Describe());
+        }
+        Assert.IsTrue(restore.Succeeded, restore.Describe());
 
         var diagnostics = new List<string>();
-        var load = await SolutionLoader.LoadSolutionResilientlyAsync(solution, diagnostics.Add);
+        using var loadDeadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var load = await SolutionLoader.LoadSolutionResilientlyAsync(solution, diagnostics.Add, loadDeadline.Token)
+            .WaitAsync(TimeSpan.FromSeconds(70));
+        using var workspace = load.Solution.Workspace;
         var project = load.Solution.Projects.Single(p => p.FilePath == app);
         Assert.IsTrue(project.Documents.Any(d => d.Name == "App.GlobalUsings.g.cs"));
         Assert.IsTrue(diagnostics.Any(WpfCodeBehindSynthesizer.IsMarkupFailure), string.Join(Environment.NewLine, diagnostics));
