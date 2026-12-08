@@ -437,8 +437,7 @@ public static class SolutionLoader
         IReadOnlyList<string> declared, Solution solution, IReadOnlyCollection<LoadFailure> failures,
         List<SkippedProject> knownSkipped, Action<string>? onDiagnostic)
     {
-        var wpf = WpfCodeBehindSynthesizer.Synthesize(solution, onDiagnostic);
-        solution = wpf.Solution;
+        var excluded = new HashSet<ProjectId>();
         var loaded = LoadedProjectsByPath(solution);
         var ambiguousFileNames = AmbiguousFileNames(declared);
         // A diagnostic may fire before its project is in CurrentSolution, so resolve any typed ProjectId
@@ -448,6 +447,7 @@ public static class SolutionLoader
         var attributed = new HashSet<LoadFailure>();
         var result = new List<SkippedProject>(knownSkipped);
         var degraded = new List<DegradedProject>();
+        var failedVariants = new List<DegradedProject>();
         var seen = new HashSet<string>(
             result.Select(s => NormalizePath(s.ProjectPath)), StringComparer.OrdinalIgnoreCase);
 
@@ -499,21 +499,16 @@ public static class SolutionLoader
                 if ((relevantFailures.FirstOrDefault(f => PlatformReferencePacks.IsWorkloadFailure(f.Message))
                         ?? relevantFailures.FirstOrDefault(f => ProjectExclusionClassifier.IsExclusionEvidence(f.Message))) is { } evidenceFailure)
                     reason = evidenceFailure.Message;
-                if (wpf.CoveredProjects.Contains(variant.Id)
-                    && relevantFailures.Count > 0
-                    && relevantFailures.All(f => WpfCodeBehindSynthesizer.IsMarkupFailure(f.Message)))
-                    reason = null;
+                var tfm = VariantFramework(variant, expected);
+                if (ProjectExclusionClassifier.Classify(projectPath, tfm, projectPath, reason) != null)
+                    excluded.Add(variant.Id);
                 if (reason == null)
                     continue;
-                var tfm = VariantFramework(variant, expected);
-                if (variant.Documents.Any())
-                    degraded.Add(new DegradedProject(projectPath, tfm, reason)
-                    {
-                        ProjectId = variant.Id,
-                        FailureMessages = relevantFailures.Select(f => f.Message).Distinct(StringComparer.Ordinal).ToList()
-                    });
-                else
-                    result.Add(new SkippedProject(projectPath, reason) { TargetFramework = tfm });
+                failedVariants.Add(new DegradedProject(projectPath, tfm, reason)
+                {
+                    ProjectId = variant.Id,
+                    FailureMessages = relevantFailures.Select(f => f.Message).Distinct(StringComparer.Ordinal).ToList()
+                });
             }
             foreach (var failure in projectFailures.Where(f =>
                          f.ProjectId != null && !variants.Any(v => v.Id == f.ProjectId)))
@@ -527,6 +522,20 @@ public static class SolutionLoader
                     {
                         TargetFramework = tfm
                     });
+        }
+
+        var wpf = WpfCodeBehindSynthesizer.Synthesize(solution, onDiagnostic, excluded);
+        solution = wpf.Solution;
+        foreach (var variant in failedVariants)
+        {
+            if (wpf.CoveredProjects.Contains(variant.ProjectId!)
+                && variant.FailureMessages.Count > 0
+                && variant.FailureMessages.All(WpfCodeBehindSynthesizer.IsMarkupFailure))
+                continue;
+            if (solution.GetProject(variant.ProjectId!)!.Documents.Any())
+                degraded.Add(variant);
+            else
+                result.Add(new SkippedProject(variant.ProjectPath, variant.Reason) { TargetFramework = variant.TargetFramework });
         }
 
         ReportUnattributedFailures(resolvedFailures, attributed, onDiagnostic);
