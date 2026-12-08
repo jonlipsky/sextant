@@ -330,7 +330,7 @@ public static class SnapshotCoverageBuilder
         // indexed (#124) and every project a solution reaches is loaded, so such a file is outside every build
         // of the repository (a sample, a template, a scratch project): what is missing is only the code INSIDE
         // it, which the note names. An explicit `solutions` list is a deliberate scope, reported the same way.
-        var notes = new List<string>();
+        var notes = new List<string>(load.WpfCodeBehindNotes);
         if (unreferenced.Count > 0)
         {
             var paths = unreferenced.Select(p => RepoRelative(checkoutDir, p)).Order(StringComparer.Ordinal).ToList();

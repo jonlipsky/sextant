@@ -37,6 +37,17 @@ Windows code or produce final application binaries.
 Degraded and unattributed evaluation diagnostics include the first MSBuild/NuGet error codes and a bounded sample of
 sanitized messages. URLs and local paths are removed before the details are stored in the job diagnostic ledger.
 
+**WPF code-behind synthesis (issue #450, `AnalyzerVersion` `"14"`).** On Linux/macOS design-time loads,
+`UseWPF` projects may lose XAML code-behind because the markup compiler cannot resolve controls supplied by
+project references. Sextant defensively parses bounded, DTD-free `Page`, `Window`, `UserControl`, and application
+XAML, then adds synthetic `.g.cs` documents containing `x:Name`/`Name` fields, `InitializeComponent`, and
+`IComponentConnector.Connect`. CLR namespaces are resolved through `clr-namespace:...;assembly=...` and local
+mappings, plus the WPF presentation namespace; unresolved tags use `object`. Synthesis is skipped when a real
+generated code-behind document exists, and synthetic documents participate in Roslyn binding but are excluded
+from symbol output. A project is no longer `project_evaluation_degraded` when its only load failure was WPF
+markup compilation and synthesis succeeded; any other failure remains degraded. Coverage records an informational
+WPF synthesis note. Malformed or oversized XAML is skipped with an informational diagnostic.
+
 **Missing Apple workloads during restore and load (issue #438, `AnalyzerVersion` `"13"`).** When selected projects
 target iOS, Mac Catalyst or tvOS and the matching workload is not installed, the service restore and workspace load
 import generated MSBuild properties from the active SDK workload manifests. The local CLI/daemon uses the same fallback

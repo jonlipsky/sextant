@@ -81,7 +81,9 @@ public static class SolutionLoader
                 "the per-project failures.");
         }
 
-        return reconciled.ToResult(TransitiveProjectReferences.Close(CompilerInputs.Normalize(solution, onDiagnostic), onDiagnostic));
+        var reconciledSolution = TransitiveProjectReferences.Close(
+            CompilerInputs.Normalize(reconciled.Solution, onDiagnostic), onDiagnostic);
+        return reconciled.ToResult(reconciledSolution);
     }
 
     /// <summary>
@@ -183,8 +185,10 @@ public static class SolutionLoader
             ? projectPaths
             : projectPaths.Where(p => !deferredSet.Contains(NormalizePath(p))).ToList();
         var reconciled = ReconcileLoads(attempted, solution, failures, thrownSkipped, onDiagnostic);
-        return reconciled.ToResult(TransitiveProjectReferences.Close(
-            CompilerInputs.Normalize(WithoutSkippedStubs(solution, reconciled.SkippedProjects), onDiagnostic), onDiagnostic)) with
+        var reconciledSolution = TransitiveProjectReferences.Close(
+            CompilerInputs.Normalize(
+                WithoutSkippedStubs(reconciled.Solution, reconciled.SkippedProjects), onDiagnostic), onDiagnostic);
+        return reconciled.ToResult(reconciledSolution) with
         {
             DeferredProjects = deferred,
             LoadTimings = openTimings
@@ -267,7 +271,9 @@ public static class SolutionLoader
             ? projectPaths
             : projectPaths.Where(p => !deferredSet.Contains(NormalizePath(p))).ToList();
         var reconciled = ReconcileLoads(attempted, solution, failures, thrownSkipped, onDiagnostic);
-        return reconciled.ToResult(TransitiveProjectReferences.Close(CompilerInputs.Normalize(solution, onDiagnostic), onDiagnostic)) with
+        var reconciledSolution = TransitiveProjectReferences.Close(
+            CompilerInputs.Normalize(reconciled.Solution, onDiagnostic), onDiagnostic);
+        return reconciled.ToResult(reconciledSolution) with
         {
             DeferredProjects = deferred,
             LoadTimings = openTimings,
@@ -397,7 +403,9 @@ public static class SolutionLoader
             ExceptionDispatchInfo.Throw(originalException);
         }
 
-        return reconciled.ToResult(TransitiveProjectReferences.Close(CompilerInputs.Normalize(loadedSolution, onDiagnostic), onDiagnostic));
+        var reconciledSolution = TransitiveProjectReferences.Close(
+            CompilerInputs.Normalize(reconciled.Solution, onDiagnostic), onDiagnostic);
+        return reconciled.ToResult(reconciledSolution);
     }
 
     internal sealed record LoadReconciliation(
@@ -406,12 +414,15 @@ public static class SolutionLoader
         int UnattributedFailureCount)
     {
         internal IReadOnlyList<string> UnattributedFailureMessages { get; init; } = [];
+        internal IReadOnlyList<string> WpfCodeBehindNotes { get; init; } = [];
+        internal Solution Solution { get; init; } = null!;
 
         internal SolutionLoadResult ToResult(Solution solution) => new(solution, SkippedProjects)
         {
             DegradedProjects = DegradedProjects,
             UnattributedFailureCount = UnattributedFailureCount,
-            UnattributedFailureMessages = UnattributedFailureMessages
+            UnattributedFailureMessages = UnattributedFailureMessages,
+            WpfCodeBehindNotes = WpfCodeBehindNotes
         };
     }
 
@@ -426,6 +437,8 @@ public static class SolutionLoader
         IReadOnlyList<string> declared, Solution solution, IReadOnlyCollection<LoadFailure> failures,
         List<SkippedProject> knownSkipped, Action<string>? onDiagnostic)
     {
+        var wpf = WpfCodeBehindSynthesizer.Synthesize(solution, onDiagnostic);
+        solution = wpf.Solution;
         var loaded = LoadedProjectsByPath(solution);
         var ambiguousFileNames = AmbiguousFileNames(declared);
         // A diagnostic may fire before its project is in CurrentSolution, so resolve any typed ProjectId
@@ -486,6 +499,10 @@ public static class SolutionLoader
                 if ((relevantFailures.FirstOrDefault(f => PlatformReferencePacks.IsWorkloadFailure(f.Message))
                         ?? relevantFailures.FirstOrDefault(f => ProjectExclusionClassifier.IsExclusionEvidence(f.Message))) is { } evidenceFailure)
                     reason = evidenceFailure.Message;
+                if (wpf.SynthesizedProjects.Contains(variant.Id)
+                    && relevantFailures.Count > 0
+                    && relevantFailures.All(f => WpfCodeBehindSynthesizer.IsMarkupFailure(f.Message)))
+                    reason = null;
                 if (reason == null)
                     continue;
                 var tfm = VariantFramework(variant, expected);
@@ -522,7 +539,9 @@ public static class SolutionLoader
         var unattributedFailures = resolvedFailures.Where(f => !attributed.Contains(f)).ToList();
         return new LoadReconciliation(skips, degradedVersions, unattributedFailures.Count)
         {
-            UnattributedFailureMessages = unattributedFailures.Select(f => f.Message).Distinct(StringComparer.Ordinal).ToList()
+            UnattributedFailureMessages = unattributedFailures.Select(f => f.Message).Distinct(StringComparer.Ordinal).ToList(),
+            WpfCodeBehindNotes = wpf.Notes,
+            Solution = solution
         };
     }
 

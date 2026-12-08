@@ -115,7 +115,7 @@ public static class IndexConfigurationHash
     /// this change may lack those package symbols and must be rebuilt.
     /// </para>
     /// </remarks>
-    public const string AnalyzerVersion = "13";
+    public const string AnalyzerVersion = "14";
 
     /// <summary>
     /// Computes the configuration hash for a resolved profile. The canonical pre-image is a fixed,

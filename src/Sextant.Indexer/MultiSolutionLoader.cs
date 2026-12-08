@@ -60,6 +60,9 @@ public sealed record MultiSolutionLoadResult(
     /// </summary>
     public IReadOnlyList<PlatformPackBinding> PlatformPackBindings { get; init; } = [];
 
+    /// <summary>Coverage notes for defensive WPF code-behind synthesized from XAML.</summary>
+    public IReadOnlyList<string> WpfCodeBehindNotes { get; init; } = [];
+
     /// <summary>
     /// How the projects were loaded (issue #267): <see cref="SolutionLoadModes.Solution"/> (one whole-solution open)
     /// or <see cref="SolutionLoadModes.Union"/> (each project of the multi-solution union opened individually).
@@ -219,7 +222,8 @@ public static class MultiSolutionLoader
             DegradedProjects = loaded.DegradedProjects,
             PlatformPackBindings = packBindings,
             UnattributedFailureCount = loaded.UnattributedFailureCount,
-            UnattributedFailureMessages = loaded.UnattributedFailureMessages
+            UnattributedFailureMessages = loaded.UnattributedFailureMessages,
+            WpfCodeBehindNotes = loaded.WpfCodeBehindNotes
         };
     }
 

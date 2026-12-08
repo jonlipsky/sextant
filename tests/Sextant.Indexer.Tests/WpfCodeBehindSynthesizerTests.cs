@@ -1,0 +1,187 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.CodeAnalysis.Text;
+
+namespace Sextant.Indexer.Tests;
+
+[TestClass]
+public sealed class WpfCodeBehindSynthesizerTests
+{
+    private string _root = null!;
+
+    [TestInitialize]
+    public void Initialize()
+    {
+        _root = Path.Combine(Path.GetTempPath(), "sextant-wpf-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_root);
+    }
+
+    [TestCleanup]
+    public void Cleanup()
+    {
+        if (Directory.Exists(_root))
+            Directory.Delete(_root, recursive: true);
+    }
+
+    [TestMethod]
+    public async Task ReferencedControl_BindsNameFieldAndFindsCallHierarchy()
+    {
+        var solution = CreateSolution(
+            ("Lib", "namespace LibNs { public class WDToolbar { public void Ping() { } } }"),
+            ("App", "namespace AppNs { public partial class MainWindow { public void Run() { toolbar.Ping(); } } }"));
+
+        var app = solution.GetProject(solution.ProjectIds.First(p =>
+            solution.GetProject(p)!.AssemblyName == "App"))!;
+        var lib = solution.GetProject(solution.ProjectIds.First(p =>
+            solution.GetProject(p)!.AssemblyName == "Lib"))!;
+        solution = solution.AddProjectReference(app.Id, new ProjectReference(lib.Id));
+
+        WriteAppProject(app.FilePath!, """
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><UseWPF>true</UseWPF><TargetFramework>net10.0-windows</TargetFramework></PropertyGroup>
+</Project>
+""");
+        var xaml = Path.Combine(Path.GetDirectoryName(app.FilePath!)!, "MainWindow.xaml");
+        File.WriteAllText(xaml, """
+<Window x:Class="AppNs.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:lib="clr-namespace:LibNs;assembly=Lib">
+  <lib:WDToolbar x:Name="toolbar" />
+</Window>
+""");
+
+        var synthesis = WpfCodeBehindSynthesizer.Synthesize(solution);
+        solution = synthesis.Solution;
+        app = solution.GetProject(app.Id)!;
+        var synthetic = app.Documents.Single(d => d.Name.EndsWith(".g.cs", StringComparison.Ordinal));
+        var text = (await synthetic.GetTextAsync()).ToString();
+        StringAssert.Contains(text, "global::LibNs.WDToolbar toolbar;");
+
+        var compilation = await app.GetCompilationAsync();
+        Assert.IsNotNull(compilation);
+        var syntaxRoot = await app.Documents.Single(d =>
+            d.GetTextAsync().Result.ToString().Contains("toolbar.Ping", StringComparison.Ordinal))
+            .GetSyntaxRootAsync();
+        var invocation = syntaxRoot!.DescendantNodes().OfType<InvocationExpressionSyntax>().Single();
+        var semantic = compilation!.GetSemanticModel(invocation.SyntaxTree);
+        var ping = semantic.GetSymbolInfo(invocation).Symbol;
+        Assert.IsNotNull(ping);
+        Assert.AreEqual("Ping", ping!.Name);
+
+        var callers = await SymbolFinder.FindCallersAsync(ping, solution);
+        Assert.IsTrue(callers.Any(c => c.Locations.Any(l => l.SourceTree != null)));
+    }
+
+    [TestMethod]
+    public void LocalControl_AndPresentationControl_AreResolved()
+    {
+        var solution = CreateSolution(("App", """
+namespace AppNs { public class LocalButton { }
+public partial class MainWindow { } }
+"""));
+        var app = solution.GetProject(solution.ProjectIds.Single())!;
+        WriteAppProject(app.FilePath!, """
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><UseWPF>true</UseWPF><TargetFramework>net10.0-windows</TargetFramework></PropertyGroup>
+</Project>
+""");
+        var xaml = Path.Combine(Path.GetDirectoryName(app.FilePath!)!, "MainWindow.xaml");
+        File.WriteAllText(xaml, """
+<Window x:Class="AppNs.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:AppNs">
+  <local:LocalButton x:Name="localButton" />
+  <Button x:Name="okButton" x:FieldModifier="public" />
+</Window>
+""");
+
+        var text = WpfCodeBehindSynthesizer.Synthesize(solution);
+        app = text.Solution.GetProject(app.Id)!;
+        var generated = app.Documents.Single(d => d.Name.EndsWith(".g.cs", StringComparison.Ordinal));
+        var source = generated.GetTextAsync().Result.ToString();
+        StringAssert.Contains(source, "global::AppNs.LocalButton localButton;");
+        StringAssert.Contains(source, "public global::System.Windows.Controls.Button okButton;");
+        StringAssert.Contains(source, "InitializeComponent");
+        StringAssert.Contains(source, "IComponentConnector.Connect");
+    }
+
+    [TestMethod]
+    public void UnresolvableTag_FallsBackToObject()
+    {
+        var solution = CreateSolution(("App", "namespace AppNs { public partial class MainWindow { } }"));
+        var app = solution.GetProject(solution.ProjectIds.Single())!;
+        WriteAppProject(app.FilePath!, """
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><UseWPF>true</UseWPF><TargetFramework>net10.0-windows</TargetFramework></PropertyGroup>
+</Project>
+""");
+        var xaml = Path.Combine(Path.GetDirectoryName(app.FilePath!)!, "MainWindow.xaml");
+        File.WriteAllText(xaml, """
+<Window x:Class="AppNs.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:missing="clr-namespace:MissingNs;assembly=MissingLib">
+  <missing:UnknownControl x:Name="unknown" />
+</Window>
+""");
+
+        var synthesis = WpfCodeBehindSynthesizer.Synthesize(solution);
+        app = synthesis.Solution.GetProject(app.Id)!;
+        var source = app.Documents.Single(d => d.Name.EndsWith(".g.cs", StringComparison.Ordinal))
+            .GetTextAsync().Result.ToString();
+        StringAssert.Contains(source, "object unknown;");
+    }
+
+    [TestMethod]
+    public void MalformedXaml_IsSkippedWithInfoDiagnosticAndNoLoadFailure()
+    {
+        var diagnostics = new List<string>();
+        var solution = CreateSolution(("App", "namespace AppNs { public partial class MainWindow { } }"));
+        var app = solution.GetProject(solution.ProjectIds.Single())!;
+        WriteAppProject(app.FilePath!, """
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><UseWPF>true</UseWPF><TargetFramework>net10.0-windows</TargetFramework></PropertyGroup>
+</Project>
+""");
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(app.FilePath!)!, "Broken.xaml"), "<Window x:Class=\"AppNs.MainWindow\">");
+
+        var synthesis = WpfCodeBehindSynthesizer.Synthesize(solution, diagnostics.Add);
+
+        Assert.AreEqual(0, synthesis.SynthesizedProjects.Count);
+        Assert.IsTrue(diagnostics.Any(d => d.Contains("Skipped malformed or unreadable XAML", StringComparison.Ordinal)));
+    }
+
+    private Solution CreateSolution(params (string Name, string Source)[] projects)
+    {
+        var workspace = new AdhocWorkspace();
+        var solution = workspace.CurrentSolution;
+        foreach (var (name, source) in projects)
+        {
+            var projectId = ProjectId.CreateNewId();
+            var projectPath = Path.Combine(_root, name, name + ".csproj");
+            var sourcePath = Path.Combine(_root, name, name + ".cs");
+            Directory.CreateDirectory(Path.GetDirectoryName(projectPath)!);
+            solution = solution
+                .AddProject(projectId, name, name, LanguageNames.CSharp)
+                .WithProjectFilePath(projectId, projectPath)
+                .WithProjectAssemblyName(projectId, name)
+                .WithProjectCompilationOptions(projectId,
+                    new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+                .WithProjectMetadataReferences(projectId,
+                    [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)])
+                .AddDocument(DocumentId.CreateNewId(projectId), name + ".cs",
+                    SourceText.From(source), filePath: sourcePath);
+        }
+        return solution;
+    }
+
+    private static void WriteAppProject(string path, string text)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, text);
+    }
+}
