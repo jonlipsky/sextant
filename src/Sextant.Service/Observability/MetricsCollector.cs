@@ -55,6 +55,7 @@ public sealed class MetricsCollector(
             CollectedAt = windowEnd,
             IndexingLatency = indexing,
             QueueDelay = queue,
+            RepositoryQueueWait = metrics.CollectRepositoryQueueWait(visibleRepositoryKeys),
             PhaseLatency = CollectPhaseLatency(),
             QueryLatency = metrics.QueryLatency.Snapshot(),
             Jobs = jobs,

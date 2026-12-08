@@ -142,6 +142,7 @@ control token (or the explicit dev opt-out below) to start.
 | `SEXTANT_SERVICE_ANCESTRY_CACHE_MAX_MB` | Maximum size of one repository's persistent commit-ancestry graph in clone mode. An over-limit graph is rotated; that check returns `ancestry_unknown` and the next check rebuilds it. Must be a positive whole number of MiB; invalid values **fail startup** | `1024` |
 | `SEXTANT_SERVICE_ANCESTRY_BUILD_TIMEOUT_SECONDS` | Independent deadline for background ancestry graph work, in seconds (1–3600). Invalid values **fail startup** | `900` |
 | `SEXTANT_SERVICE_EXPEDITED_STREAK_LIMIT` | Maximum consecutive default-branch writer turns while a feature-branch turn waits, then one feature turn is granted. Range 1–1000; invalid values **fail startup** | `8` |
+| `SEXTANT_SERVICE_REPOSITORY_QUEUE_PRIORITIES` | JSON object mapping repository URLs to integer priorities, for example `{"https://github.com/elevenworks/monorepo":10}`. Higher values go first among eligible default-branch repositories. Unlisted repositories have priority zero. | `{}` |
 | `SEXTANT_SERVICE_BUILD_GENERATOR_PROJECTS` | Build a source generator that a project references as a PROJECT (`OutputItemType="Analyzer"`) from the loaded workspace and run it in the service process, so the code it generates binds (issue #352; see [Operator-visible limits](#operator-visible-limits) and the trust note in `docs/runbooks.md`). `false` builds nothing and leaves such a generator unresolved. An unparseable value **fails startup** | `true` |
 | `SEXTANT_SERVICE_PACKAGE_SOURCE_CREDENTIALS` | **Secret.** Credentials for private package source hosts, `host[:port]=username:password` entries separated by `;` (the password may contain `:` but not `;`). The restore hands each one to NuGet only for an `https` request to exactly that host and port (443 when no port is given), through the service's own credential provider plugin; a repository's `nuget.config` cannot redirect it (see [Private package feeds](#private-package-feeds-issue-231)). Not part of the snapshot identity. A malformed value **fails startup** | unset |
 
@@ -2713,9 +2714,12 @@ their snapshots forever. A service-owned loop cleans them up.
   `SEXTANT_SERVICE_RETENTION_SCHEDULE=false` turns it off. Like a manual pass, it never runs `VACUUM` (#252).
   Compaction stays an offline operator action.
 - **Writer gate: priority and expedited lanes (#333, #403).** The single-writer gate has maintenance-priority,
-  refresh, default-branch expedited and normal lanes. Productions, registrations and request-thread writes keep FIFO
-  order within their lane; due refresh turns lead the expedited lane so older default-branch ensures cannot hold a
-  branch refresh behind unrelated work. Refreshes count toward the expedited streak. Maintenance writes (the
+  refresh, default-branch expedited and normal lanes. A repository with default-branch work waiting gets a turn
+  before another repository can take a second default-branch turn during that wait. Among eligible repositories,
+  higher configured priority goes first, followed by due refreshes and FIFO order. Durable branch intents still
+  govern per-branch execution order. Refreshes count toward the expedited streak. The control-plane Prometheus
+  histogram `sextant_repository_queue_wait_seconds` tracks elapsed time from durable or live admission to each
+  actual production start, including replay and refreshes, with a repository label. Maintenance writes (the
   idle-branch retire, the retired-head prune, repository reclaim's
   catalog writes and audit, and the scheduled retention turns) take the **next turn after the current holder**,
   ahead of indexing. Default-branch ensures run ahead of feature-branch work, but after

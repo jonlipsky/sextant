@@ -106,6 +106,56 @@ public sealed class ServiceMetrics
             return action();
     }
 
+    private readonly Dictionary<string, QueueWaitHistogram> _repositoryQueueWait = new(StringComparer.Ordinal);
+
+    internal void RecordProductionQueueWait(string repository, long? ensureSequence, long? refreshAdmittedAt, long startedAt)
+    {
+        lock (_queuedEnsureLock)
+        {
+            var admittedAt = refreshAdmittedAt;
+            if (ensureSequence is long seq && _queuedEnsures.TryGetValue(seq, out var admission))
+                admittedAt = admission.AdmittedAtUnixMs;
+            if (admittedAt is not long admitted)
+                return;
+
+            var key = Grants.RepositoryGrantKey.Of(repository);
+            if (!_repositoryQueueWait.TryGetValue(key, out var histogram))
+                _repositoryQueueWait[key] = histogram = new QueueWaitHistogram();
+            histogram.Record(Math.Max(0, (startedAt - admitted) / 1000.0));
+        }
+    }
+
+    internal IReadOnlyList<RepositoryQueueWait> CollectRepositoryQueueWait(IReadOnlySet<string>? visibleKeys)
+    {
+        lock (_queuedEnsureLock)
+        {
+            return _repositoryQueueWait
+                .Where(entry => visibleKeys is null || visibleKeys.Contains(entry.Key))
+                .OrderBy(entry => entry.Key, StringComparer.Ordinal)
+                .Select(entry => entry.Value.Snapshot(DefaultBranchFreshnessTracker.LabelOf(entry.Key)))
+                .ToArray();
+        }
+    }
+
+    private sealed class QueueWaitHistogram
+    {
+        private readonly long[] _buckets = new long[RepositoryQueueWait.BucketBounds.Count];
+        private long _count;
+        private double _sum;
+
+        internal void Record(double seconds)
+        {
+            for (var index = 0; index < _buckets.Length; index++)
+                if (seconds <= RepositoryQueueWait.BucketBounds[index])
+                    _buckets[index]++;
+            _count++;
+            _sum += seconds;
+        }
+
+        internal RepositoryQueueWait Snapshot(string repository) =>
+            new(repository, (long[])_buckets.Clone(), _count, _sum);
+    }
+
     /// <summary>Query-plane request latency (HTTP MCP + snapshot paging), recorded by the host middleware.</summary>
     public LatencyHistogram QueryLatency { get; } = new();
 

@@ -416,6 +416,30 @@ public class MetricsCollectorTests
         cmd.ExecuteNonQuery();
     }
 
+    [TestMethod]
+    public void ProductionQueueWaitExposesCumulativeSecondsBucketsAndFiltersRepositories()
+    {
+        const string visible = "https://github.com/metrics/visible";
+        const string hidden = "https://github.com/metrics/hidden";
+        var metrics = new ServiceMetrics();
+        metrics.RecordQueuedEnsureAdmission(1, "identity", expedited: true, admittedAtUnixMs: 1000);
+        metrics.RecordProductionQueueWait(visible, ensureSequence: 1, refreshAdmittedAt: null, startedAt: 4000);
+        metrics.RecordProductionQueueWait(visible, ensureSequence: null, refreshAdmittedAt: 1000, startedAt: 8000);
+        metrics.RecordProductionQueueWait(hidden, ensureSequence: null, refreshAdmittedAt: 1000, startedAt: 4000);
+
+        var paths = new ServicePaths(ServiceVolumes.Rooted(Path.Combine(_root, "volumes")));
+        var collector = new MetricsCollector(_db.GetConnection(), paths, _dbPath, metrics, hasWorkerCapacity: true);
+        var snapshot = collector.Collect(visibleRepositoryKeys: new HashSet<string> { visible });
+        var series = snapshot.RepositoryQueueWait.Single();
+        Assert.AreEqual(visible, series.Repository);
+        Assert.AreEqual(2L, series.Count);
+        Assert.AreEqual(10.0, series.SumSeconds);
+        var text = PrometheusExposition.Render(snapshot);
+        StringAssert.Contains(text, "sextant_repository_queue_wait_seconds_bucket{repository=\"" + visible + "\",le=\"5\"} 1");
+        StringAssert.Contains(text, "sextant_repository_queue_wait_seconds_bucket{repository=\"" + visible + "\",le=\"+Inf\"} 2");
+        Assert.IsFalse(text.Contains(hidden, StringComparison.Ordinal));
+    }
+
     private MetricsSnapshot Collect(DateTimeOffset now, AlertThresholds? thresholds = null, ServiceMetrics? metrics = null)
     {
         var paths = new ServicePaths(ServiceVolumes.Rooted(Path.Combine(_root, "volumes")));

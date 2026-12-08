@@ -552,6 +552,10 @@ public sealed record ServiceOptions
     /// </summary>
     public bool GitObjectStore { get; init; } = true;
 
+    /// <summary>Priority among eligible default-branch repositories, keyed by canonical repository URL.</summary>
+    public IReadOnlyDictionary<string, int> RepositoryQueuePriorities { get; init; } =
+        new Dictionary<string, int>();
+
     /// <summary>
     /// Maximum consecutive expedited default-branch writer turns while normal work waits
     /// (<c>SEXTANT_SERVICE_EXPEDITED_STREAK_LIMIT</c>, default 8; range 1–1000).
@@ -707,6 +711,7 @@ public sealed record ServiceOptions
             GitObjectStore = EnvBool("GIT_OBJECT_STORE") ?? true,
             AncestryCacheMaxBytes = ParseAncestryCacheMaxBytes(Env("ANCESTRY_CACHE_MAX_MB")),
             AncestryBuildTimeout = ParsePositiveSeconds("ANCESTRY_BUILD_TIMEOUT_SECONDS", Env("ANCESTRY_BUILD_TIMEOUT_SECONDS"), 900),
+            RepositoryQueuePriorities = ParseRepositoryQueuePriorities(Env("REPOSITORY_QUEUE_PRIORITIES")),
             ExpeditedStreakLimit = ParseExpeditedStreakLimit(Env("EXPEDITED_STREAK_LIMIT")),
             RefreshMaxAttempts = ParseRefreshMaxAttempts(Environment.GetEnvironmentVariable(EnvPrefix + "REFRESH_MAX_ATTEMPTS")),
             QueuedEnsureMaxAge = TimeSpan.FromHours(EnvInt("QUEUED_ENSURE_MAX_AGE_HOURS") is int ageHours && ageHours > 0
@@ -756,6 +761,29 @@ public sealed record ServiceOptions
                 $"Environment variable {EnvPrefix}ANCESTRY_CACHE_MAX_MB has an invalid value '{value}'. " +
                 "Use a positive whole number of MiB. Refusing to start with an unbounded ancestry cache.");
         return mib * 1024 * 1024;
+    }
+
+    internal static IReadOnlyDictionary<string, int> ParseRepositoryQueuePriorities(string? value)
+    {
+        var priorities = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(value))
+            return priorities;
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(value);
+            foreach (var entry in document.RootElement.EnumerateObject())
+            {
+                var key = Grants.RepositoryGrantKey.Of(entry.Name);
+                if (key.Length == 0 || !entry.Value.TryGetInt32(out var priority) || !priorities.TryAdd(key, priority))
+                    throw new FormatException();
+            }
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException or FormatException)
+        {
+            throw new InvalidOperationException(
+                $"Environment variable {EnvPrefix}REPOSITORY_QUEUE_PRIORITIES must be a JSON object mapping unique repository URLs to integer priorities.");
+        }
+        return priorities;
     }
 
     internal static int ParseExpeditedStreakLimit(string? value)

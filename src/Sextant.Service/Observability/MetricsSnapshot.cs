@@ -289,6 +289,7 @@ public sealed record MetricsSnapshot
 {
     public required long CollectedAt { get; init; }
     public required LatencyStats IndexingLatency { get; init; }
+    public IReadOnlyList<RepositoryQueueWait> RepositoryQueueWait { get; init; } = [];
     public required LatencyStats QueueDelay { get; init; }
 
     /// <summary>
@@ -325,4 +326,11 @@ public sealed record MetricsSnapshot
 
     public IReadOnlyList<Alert> Alerts { get; init; } = [];
     public IReadOnlyList<Sextant.Store.AuditCostAttribution> CostByRepository { get; init; } = [];
+}
+
+
+public sealed record RepositoryQueueWait(string Repository, IReadOnlyList<long> Buckets, long Count, double SumSeconds)
+{
+    internal static IReadOnlyList<int> BucketBounds { get; } =
+        [1, 5, 15, 30, 60, 120, 300, 900, 1800, 3600, 7200, 14400];
 }

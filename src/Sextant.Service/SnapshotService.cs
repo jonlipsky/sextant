@@ -150,7 +150,8 @@ public sealed partial class SnapshotService : IDisposable
         _deniedLimiter = new DeniedAuditLimiter(_timeProvider);
         _freshness = new DefaultBranchFreshnessTracker(
             _timeProvider, 3 * _options.FreshnessCheckInterval + TimeSpan.FromMinutes(1));
-        _writeGate = new WriteGate(_timeProvider, expeditedStreakLimit: options.ExpeditedStreakLimit);
+        _writeGate = new WriteGate(_timeProvider, expeditedStreakLimit: options.ExpeditedStreakLimit,
+            repositoryPriorities: options.RepositoryQueuePriorities);
         _jobIds = new JobIdReservations(
             JobIdReservations.FloorPathFor(options.CatalogDbPath),
             () => ReadCatalog(conn => new SnapshotJobStore(conn).MaxJobId()));
@@ -864,8 +865,7 @@ public sealed partial class SnapshotService : IDisposable
             // once admitted (as the #199 lookup path does).
             var turn = needsDefaultLookup || (replaySeq is not null && persist)
                 ? null
-                : TakeWriteTurnLocked(out _, expedited: expedited,
-                    ensureAdmission: true);
+                : TakeEnsureWriteTurnLocked(request, expedited);
             if (turn is not null)
                 ticket = AdmitAdvanceLocked(request, hash, expedited: expedited);
             if (!request.SuppressesBranchUpdate)
@@ -1128,9 +1128,8 @@ public sealed partial class SnapshotService : IDisposable
     }
 
     // Issue #158: queues a turn on the single writer for a control write (an ensure or a retire). The caller holds
-    // _inFlightLock, so turns are taken in admission order, and the write gate grants waiting turns first-in,
-    // first-out (SemaphoreSlim releases its asynchronous waiters in the order they queued), so writes apply in
-    // submission order: a branch delete's retire is never overtaken by the re-create push's ensure that followed it.
+    // _inFlightLock, so turns are queued in admission order. The gate schedules default work across repositories
+    // and retains lane order within each repository. Durable branch intents enforce ordering on each branch.
     // The one exception is the idle-branch retirement (issue #333), which takes the priority lane and so can run before an
     // earlier-admitted ensure; ApplyRetireAsync therefore answers it BranchBusy while a branch-advance ensure of the same
     // repository and branch is still admitted (_latestAdvance), and the idle rule never deletes a branch with such work.
@@ -1139,13 +1138,18 @@ public sealed partial class SnapshotService : IDisposable
     // writer stalls for good (ReleaseTurn covers a turn abandoned before it was granted).
     private Task TakeWriteTurnLocked() => TakeWriteTurnLocked(out _);
 
+    private Task TakeEnsureWriteTurnLocked(EnsureSnapshotRequest request, bool expedited) =>
+        TakeWriteTurnLocked(out _, expedited: expedited, ensureAdmission: true,
+            defaultRepository: expedited ? RepositoryGrantKey.Of(request.RepositoryRemoteUrl) : null);
+
     private Task TakeWriteTurnLocked(
-        out long admission, bool priority = false, bool expedited = false, bool ensureAdmission = false, bool refresh = false)
+        out long admission, bool priority = false, bool expedited = false, bool ensureAdmission = false, bool refresh = false,
+        string? defaultRepository = null)
     {
         if (!ensureAdmission)
             Interlocked.Increment(ref _ensureAdmissionBarrier);
         admission = Interlocked.Increment(ref _writeAdmissions);
-        var turn = _writeGate.WaitAsync(CancellationToken.None, priority, expedited, refresh);
+        var turn = _writeGate.WaitAsync(CancellationToken.None, priority, expedited, refresh, defaultRepository);
         ProgressForTesting?.Invoke();
         return turn;
     }
@@ -1422,7 +1426,7 @@ public sealed partial class SnapshotService : IDisposable
                 lock (_inFlightLock)
                 {
                     var expedited = IsDefaultBranchWork(request);
-                    turn = TakeWriteTurnLocked(out _, expedited: expedited, ensureAdmission: true);
+                    turn = TakeEnsureWriteTurnLocked(request, expedited);
                 }
             }
 
@@ -1445,7 +1449,7 @@ public sealed partial class SnapshotService : IDisposable
                     await WaitForBranchIntentHeadAsync(
                         ensureIntent.RepositoryId, ensureIntent.Branch, ensureIntent.Id, _lifetime.Token).ConfigureAwait(false);
                     lock (_inFlightLock)
-                        turn = TakeWriteTurnLocked(out _, expedited: IsDefaultBranchWork(request), ensureAdmission: true);
+                        turn = TakeEnsureWriteTurnLocked(request, IsDefaultBranchWork(request));
                 }
             }
 
@@ -1646,7 +1650,7 @@ public sealed partial class SnapshotService : IDisposable
     // none can be in flight while the caller holds the gate.
     private Task<EnsureSnapshotResult> StartProduction(
         EnsureSnapshotRequest request, string hash, long jobId, bool existed, AuditCaller principal, long? seq,
-        bool isRefresh, bool hasDurableRow = false)
+        bool isRefresh, bool hasDurableRow = false, long? refreshAdmittedAt = null)
     {
         lock (_inFlightLock)
         {
@@ -1657,7 +1661,7 @@ public sealed partial class SnapshotService : IDisposable
             // Registered under the lock BEFORE the production can deregister itself (it takes the same lock).
             var entry = new InFlightProduction(jobId, _lifetime.Token, seq);
             entry.Production = Task.Run(
-                () => RunProductionAsync(request, hash, jobId, existed, principal, entry, seq, isRefresh, hasDurableRow), CancellationToken.None);
+                () => RunProductionAsync(request, hash, jobId, existed, principal, entry, seq, isRefresh, hasDurableRow, refreshAdmittedAt), CancellationToken.None);
             _inFlight[hash] = entry;
             // After the production Task completed (not from inside its frame, which still roots the job's state) and,
             // issue #273, after the turn that started it released the writer: that ensure or refresh turn records its
@@ -1699,7 +1703,7 @@ public sealed partial class SnapshotService : IDisposable
     // needs the gate) never attaches to this already-finished production.
     private async Task<EnsureSnapshotResult> RunProductionAsync(
         EnsureSnapshotRequest request, string hash, long jobId, bool existed, AuditCaller principal, InFlightProduction entry,
-        long? seq, bool isRefresh, bool hasDurableRow)
+        long? seq, bool isRefresh, bool hasDurableRow, long? refreshAdmittedAt)
     {
         try
         {
@@ -1708,7 +1712,7 @@ public sealed partial class SnapshotService : IDisposable
                 ? request with { BranchUpdate = "none" }
                 : request;
             var produced = await ProduceLockedAsync(workRequest, hash, jobId, existed, entry.Cancellation.Token,
-                hasDurableRow ? seq : null).ConfigureAwait(false);
+                hasDurableRow ? seq : null, seq, refreshAdmittedAt).ConfigureAwait(false);
             var (result, refusal) = isRefresh || !NeedsBranchConvergence(request) ||
                 produced.Status == SnapshotJobStatus.Cancelled
                 ? (produced, null)
@@ -1748,7 +1752,8 @@ public sealed partial class SnapshotService : IDisposable
 
     // The production critical section. The caller holds the write gate (and has checked the lease).
     private async Task<EnsureSnapshotResult> ProduceLockedAsync(
-        EnsureSnapshotRequest request, string hash, long jobId, bool existed, CancellationToken productionCancellation, long? queuedSequence)
+        EnsureSnapshotRequest request, string hash, long jobId, bool existed, CancellationToken productionCancellation,
+        long? queuedSequence, long? admissionSequence, long? refreshAdmittedAt)
     {
         var jobs = new SnapshotJobStore(_conn);
         var snapshots = new SnapshotStore(_conn);
@@ -1807,6 +1812,9 @@ public sealed partial class SnapshotService : IDisposable
 
         if (!jobs.MarkRunning(jobId, _lease.OwnerToken, queuedSequence))
             return CancelledQueuedEnsureResult(hash, null);
+
+        _metrics.RecordProductionQueueWait(request.RepositoryRemoteUrl, admissionSequence, refreshAdmittedAt,
+            _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
 
         // Issue #125: on the LAST attempt the bound allows, tell the worker so a clone-mode checkout degrades
         // a persistently-transient SUBMODULE failure to partial coverage instead of failing the whole job.

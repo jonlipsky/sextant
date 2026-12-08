@@ -25,6 +25,7 @@ public static class PrometheusExposition
         Gauge(sb, "sextant_indexing_latency_p95_ms", "Indexing latency p95 (ms).", s.IndexingLatency.P95Ms);
         Gauge(sb, "sextant_queue_delay_p50_ms", "Queue delay p50 (ms).", s.QueueDelay.P50Ms);
         Gauge(sb, "sextant_queue_delay_p95_ms", "Queue delay p95 (ms).", s.QueueDelay.P95Ms);
+        RepositoryQueueWaitHistogram(sb, s.RepositoryQueueWait);
         // Per-phase job wall time (issue #267), one series per phase.
         if (s.PhaseLatency.Count > 0)
         {
@@ -252,6 +253,29 @@ public static class PrometheusExposition
         // The last line, so a reader can tell a complete body from a truncated one.
         sb.Append("# EOF\n");
         return sb.ToString();
+    }
+
+    private static void RepositoryQueueWaitHistogram(StringBuilder sb, IReadOnlyList<RepositoryQueueWait> series)
+    {
+        const string name = "sextant_repository_queue_wait_seconds";
+        if (series.Count == 0)
+            return;
+        sb.Append("# HELP ").Append(name).Append(" Seconds from admission to production start.\n");
+        sb.Append("# TYPE ").Append(name).Append(" histogram\n");
+        foreach (var repository in series)
+        {
+            var label = "{repository=\"" + Escape(repository.Repository) + "\"";
+            for (var index = 0; index < RepositoryQueueWait.BucketBounds.Count; index++)
+                sb.Append(name).Append("_bucket").Append(label).Append(",le=\"")
+                    .Append(RepositoryQueueWait.BucketBounds[index].ToString(CultureInfo.InvariantCulture))
+                    .Append("\"} ").Append(repository.Buckets[index].ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append(name).Append("_bucket").Append(label).Append(",le=\"+Inf\"} ")
+                .Append(repository.Count.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append(name).Append("_count").Append(label).Append("} ")
+                .Append(repository.Count.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append(name).Append("_sum").Append(label).Append("} ")
+                .Append(repository.SumSeconds.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        }
     }
 
     private static void Gauge(StringBuilder sb, string name, string help, double value)
