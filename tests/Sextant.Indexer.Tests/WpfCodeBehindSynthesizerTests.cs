@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using Microsoft.Build.Locator;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -79,6 +81,8 @@ public sealed class WpfCodeBehindSynthesizerTests
     public void LocalControl_AndPresentationControl_AreResolved()
     {
         var solution = CreateSolution(("App", """
+[assembly: System.Windows.Markup.XmlnsDefinition("http://schemas.microsoft.com/winfx/2006/xaml/presentation", "System.Windows.Controls")]
+namespace System.Windows.Controls { public class Button { } public class Window { } }
 namespace AppNs { public class LocalButton { }
 public partial class MainWindow { } }
 """));
@@ -151,8 +155,118 @@ public partial class MainWindow { } }
 
         var synthesis = WpfCodeBehindSynthesizer.Synthesize(solution, diagnostics.Add);
 
-        Assert.AreEqual(0, synthesis.SynthesizedProjects.Count);
+        Assert.AreEqual(0, synthesis.CoveredProjects.Count);
         Assert.IsTrue(diagnostics.Any(d => d.Contains("Skipped malformed or unreadable XAML", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [DataRow("Msbuild failed when processing the file '/repo/TouchDraw2ForWindows.csproj' with message: The tag 'WDToolbar' does not exist in XML...", true)]
+    [DataRow("error MC3074: The tag 'WDSpinner' does not exist in XML namespace 'example'.", true)]
+    [DataRow("Unknown build error, 'Could not find a part of the path '/repo/Lib/bin/Debug/net10.0-windows/Lib.dll'. Line 5 Position 10.'", true)]
+    [DataRow("The MarkupCompilePass2 target failed.", true)]
+    [DataRow("CS0103: The name InitializeComponent does not exist in the current context", false)]
+    public void MarkupFailureDetection(string message, bool expected) =>
+        Assert.AreEqual(expected, WpfCodeBehindSynthesizer.IsMarkupFailure(message));
+
+    [TestMethod]
+    public async Task SdkWpfSolution_BindsReferencedControlAndWindowMembers()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Inconclusive("This fixture exercises the non-Windows design-time WPF load.");
+
+        if (!MSBuildLocator.IsRegistered)
+            MSBuildLocator.RegisterDefaults();
+
+        var lib = Path.Combine(_root, "Lib", "Lib.csproj");
+        var app = Path.Combine(_root, "App", "App.csproj");
+        var solution = Path.Combine(_root, "Fixture.slnx");
+        File.WriteAllText(solution, """
+            <Solution><Project Path="App/App.csproj" /><Project Path="Lib/Lib.csproj" /></Solution>
+            """);
+        File.WriteAllText(Path.Combine(_root, "Directory.Build.props"), """
+            <Project><PropertyGroup><UseWPF>true</UseWPF></PropertyGroup></Project>
+            """);
+        WriteAppProject(lib, """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0-windows</TargetFramework></PropertyGroup>
+            </Project>
+            """);
+        WriteAppProject(app, """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0-windows</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+              <ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup>
+            </Project>
+            """);
+        File.WriteAllText(Path.Combine(_root, "Lib", "WDToolbar.cs"), """
+            namespace LibNs;
+            public class WDToolbar : System.Windows.Controls.Control { public void Ping() { } }
+            """);
+        File.WriteAllText(Path.Combine(_root, "App", "MainWindow.xaml.cs"), """
+            namespace AppNs;
+            internal partial class MainWindow
+            {
+                public void Run()
+                {
+                    InitializeComponent();
+                    toolbar.Ping();
+                    this.Close();
+                }
+            }
+            """);
+        File.WriteAllText(Path.Combine(_root, "App", "MainWindow.xaml"), """
+            <Window x:Class="AppNs.MainWindow"
+                    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:lib="clr-namespace:LibNs;assembly=Lib">
+              <Grid><lib:WDToolbar x:Name="toolbar" /><Slider x:Name="slider" /></Grid>
+            </Window>
+            """);
+
+        var start = new ProcessStartInfo("dotnet")
+        {
+            WorkingDirectory = _root,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (var arg in new[] { "restore", solution, "-p:EnableWindowsTargeting=true", "-p:DesignTimeBuild=true", "-p:NuGetAudit=false",
+            "--disable-build-servers", "-nodeReuse:false", "--source", "https://api.nuget.org/v3/index.json" })
+            start.ArgumentList.Add(arg);
+        using var restore = Process.Start(start)!;
+        var stdout = restore.StandardOutput.ReadToEndAsync();
+        var stderr = restore.StandardError.ReadToEndAsync();
+        await restore.WaitForExitAsync();
+        var restoreOutput = await stdout + await stderr;
+        if (restore.ExitCode != 0 && restoreOutput.Contains("NU1301", StringComparison.Ordinal))
+            Assert.Inconclusive("nuget.org was unreachable while restoring the Windows Desktop reference pack. " + restoreOutput);
+        Assert.AreEqual(0, restore.ExitCode, restoreOutput);
+
+        var diagnostics = new List<string>();
+        var load = await SolutionLoader.LoadSolutionResilientlyAsync(solution, diagnostics.Add);
+        var project = load.Solution.Projects.Single(p => p.FilePath == app);
+        Assert.IsTrue(project.Documents.Any(d => d.Name == "App.GlobalUsings.g.cs"));
+        Assert.IsTrue(diagnostics.Any(WpfCodeBehindSynthesizer.IsMarkupFailure), string.Join(Environment.NewLine, diagnostics));
+        Assert.IsFalse(load.DegradedProjects.Any(p => p.ProjectPath == app), string.Join(Environment.NewLine, diagnostics));
+        Assert.IsTrue(load.WpfCodeBehindNotes.Any(n => n.Contains("App: synthesized", StringComparison.Ordinal)),
+            string.Join(Environment.NewLine, diagnostics));
+        Assert.HasCount(0, load.SkippedProjects);
+
+        var document = project.Documents.Single(d => d.Name == "MainWindow.xaml.cs");
+        var root = (await document.GetSyntaxRootAsync())!;
+        var model = (await document.GetSemanticModelAsync())!;
+        var methods = root.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Select(i => (IMethodSymbol?)model.GetSymbolInfo(i).Symbol).ToArray();
+        Assert.AreEqual("InitializeComponent", methods[0]?.Name);
+        Assert.AreEqual("LibNs.WDToolbar", methods[1]?.ContainingType.ToDisplayString());
+        Assert.AreEqual("System.Windows.Window", methods[2]?.ContainingType.ToDisplayString());
+        var window = model.Compilation.GetTypeByMetadataName("AppNs.MainWindow")!;
+        Assert.AreEqual(Microsoft.CodeAnalysis.Accessibility.Internal, window.DeclaredAccessibility);
+        Assert.AreEqual("System.Windows.Controls.Slider", ((IFieldSymbol)window.GetMembers("slider").Single()).Type.ToDisplayString());
+
+        var symbols = await SymbolExtractor.ExtractFromProjectAsync(project, 1);
+        Assert.IsTrue(symbols.Any(s => s.SymbolKey == "M:AppNs.MainWindow.Run"));
+        Assert.IsFalse(symbols.Any(s => s.SymbolKey.Contains("InitializeComponent", StringComparison.Ordinal)
+            || s.SymbolKey.Contains("toolbar", StringComparison.Ordinal) || s.SymbolKey.Contains("slider", StringComparison.Ordinal)));
+        Console.WriteLine(string.Join(Environment.NewLine, diagnostics));
     }
 
     private Solution CreateSolution(params (string Name, string Source)[] projects)

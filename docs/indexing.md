@@ -38,15 +38,21 @@ Degraded and unattributed evaluation diagnostics include the first MSBuild/NuGet
 sanitized messages. URLs and local paths are removed before the details are stored in the job diagnostic ledger.
 
 **WPF code-behind synthesis (issue #450, `AnalyzerVersion` `"14"`).** On Linux/macOS design-time loads,
-`UseWPF` projects may lose XAML code-behind because the markup compiler cannot resolve controls supplied by
-project references. Sextant defensively parses bounded, DTD-free `Page`, `Window`, `UserControl`, and application
-XAML, then adds synthetic `.g.cs` documents containing `x:Name`/`Name` fields, `InitializeComponent`, and
-`IComponentConnector.Connect`. CLR namespaces are resolved through `clr-namespace:...;assembly=...` and local
-mappings, plus the WPF presentation namespace; unresolved tags use `object`. Synthesis is skipped when a real
-generated code-behind document exists, and synthetic documents participate in Roslyn binding but are excluded
-from symbol output. A project is no longer `project_evaluation_degraded` when its only load failure was WPF
-markup compilation and synthesis succeeded; any other failure remains degraded. Coverage records an informational
-WPF synthesis note. Malformed or oversized XAML is skipped with an informational diagnostic.
+WPF projects identified by `UseWPF` or a `PresentationFramework` reference may lose XAML code-behind when the
+markup compiler cannot resolve project-reference controls. Sextant parses bounded, DTD-free project XAML and
+synthesizes a partial class for each uncovered `x:Class`, including its root base type, named fields,
+`InitializeComponent`, and `IComponentConnector.Connect`. It resolves element namespace URIs through
+`clr-namespace` mappings or `XmlnsDefinition` attributes from reference metadata and referenced source projects.
+Unresolved fields use `object`. Metadata is cached per reference path during reconciliation, and source projects
+are scanned without building Roslyn compilations.
+
+A class with matching markup-generated code or its own `InitializeComponent` is already covered. Synthetic
+`.g.cs` documents participate in binding and are excluded from symbol output. Coverage records a synthesis note.
+Only projects with markup-only load failures and coverage for all discovered XAML classes have their
+`project_evaluation_degraded` status cleared. Malformed or oversized XAML leaves a diagnostic and prevents this
+recovery. When the workspace supplies no XAML items, the fallback directory walk skips nested projects, `bin`,
+and `obj`. The fallback does not evaluate MSBuild item exclusions such as `Page Remove` or
+`EnableDefaultPageItems=false`.
 
 **Missing Apple workloads during restore and load (issue #438, `AnalyzerVersion` `"13"`).** When selected projects
 target iOS, Mac Catalyst or tvOS and the matching workload is not installed, the service restore and workspace load

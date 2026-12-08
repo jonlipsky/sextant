@@ -499,7 +499,7 @@ public static class SolutionLoader
                 if ((relevantFailures.FirstOrDefault(f => PlatformReferencePacks.IsWorkloadFailure(f.Message))
                         ?? relevantFailures.FirstOrDefault(f => ProjectExclusionClassifier.IsExclusionEvidence(f.Message))) is { } evidenceFailure)
                     reason = evidenceFailure.Message;
-                if (wpf.SynthesizedProjects.Contains(variant.Id)
+                if (wpf.CoveredProjects.Contains(variant.Id)
                     && relevantFailures.Count > 0
                     && relevantFailures.All(f => WpfCodeBehindSynthesizer.IsMarkupFailure(f.Message)))
                     reason = null;

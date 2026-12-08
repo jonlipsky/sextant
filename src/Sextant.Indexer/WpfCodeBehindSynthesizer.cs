@@ -1,6 +1,5 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
 using System.Security;
 using System.Text.RegularExpressions;
@@ -13,59 +12,70 @@ namespace Sextant.Indexer;
 internal sealed record WpfCodeBehindSynthesis(
     Solution Solution,
     IReadOnlyList<string> Notes,
-    IReadOnlySet<ProjectId> SynthesizedProjects);
+    IReadOnlySet<ProjectId> CoveredProjects);
 
 internal static class WpfCodeBehindSynthesizer
 {
     private const long MaxXamlBytes = 1024 * 1024;
-    private const string XamlNamespace = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
     private const string XamlXNamespace = "http://schemas.microsoft.com/winfx/2006/xaml";
 
     internal static WpfCodeBehindSynthesis Synthesize(
         Solution solution,
         Action<string>? onDiagnostic = null)
     {
-        var synthesized = new HashSet<ProjectId>();
+        var covered = new HashSet<ProjectId>();
         var notes = new List<string>();
+        var types = new WpfXamlTypeCatalog();
 
-        foreach (var project in solution.Projects.Where(p => p.Language == LanguageNames.CSharp).ToList())
+        foreach (var project in solution.Projects.Where(p => p.Language == LanguageNames.CSharp))
         {
-            if (!IsUseWpfProject(project))
+            if (Path.GetDirectoryName(project.FilePath) is not { } projectDir)
                 continue;
-            if (HasRealGeneratedCodeBehind(project))
-                continue;
-
-            var projectPath = project.FilePath;
-            if (string.IsNullOrWhiteSpace(projectPath))
-                continue;
-            var projectDir = Path.GetDirectoryName(projectPath);
-            if (string.IsNullOrWhiteSpace(projectDir))
+            var projectXml = TryParseXaml(project.FilePath!, out var xml, out _) ? xml : null;
+            if (!project.MetadataReferences.Any(r => string.Equals(
+                    Path.GetFileNameWithoutExtension(r.Display), "PresentationFramework", StringComparison.OrdinalIgnoreCase))
+                && projectXml?.Descendants().Any(e => e.Name.LocalName == "UseWPF"
+                    && string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase)) != true)
                 continue;
 
-            var xamlFiles = Directory.Exists(projectDir)
-                ? Directory.EnumerateFiles(projectDir, "*.xaml", SearchOption.AllDirectories)
-                    .Where(IsProjectItem)
-                    .Where(p => !p.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}",
-                        StringComparison.OrdinalIgnoreCase)
-                        && !p.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}",
-                            StringComparison.OrdinalIgnoreCase))
-                : [];
-
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var obj = Path.Combine(projectDir, "obj") + Path.DirectorySeparatorChar;
+            var generatedPaths = project.Documents.Select(d => d.FilePath).OfType<string>()
+                .Where(path => path.StartsWith(obj, pathComparison)
+                    && (path.EndsWith(".g.cs", pathComparison) || path.EndsWith(".g.i.cs", pathComparison))).ToArray();
             var classes = new List<string>();
-            foreach (var xamlPath in xamlFiles.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            var seenClasses = new HashSet<string>(StringComparer.Ordinal);
+            var complete = true;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var resolve = new Lazy<WpfXamlTypeCatalog.ProjectTypes>(() => types.ForProject(project));
+            var files = project.AdditionalDocuments.Where(d =>
+                d.FilePath?.EndsWith(".xaml", StringComparison.OrdinalIgnoreCase) == true)
+                .Select(d => d.FilePath!).ToArray();
+            foreach (var xamlPath in (files.Length > 0 ? files : EnumerateXaml(projectDir))
+                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
             {
                 if (!TryParseXaml(xamlPath, out var root, out var error))
                 {
+                    complete = false;
                     onDiagnostic?.Invoke($"Skipped malformed or unreadable XAML '{xamlPath}': {error}");
                     continue;
                 }
 
-                if (root.Name.LocalName is not ("Page" or "Application" or "Window" or "UserControl"))
-                    continue;
-
                 var xClass = root.Attribute(XName.Get("Class", XamlXNamespace))?.Value
                     ?? root.Attribute(XName.Get("Class", "http://schemas.microsoft.com/winfx/2009/xaml"))?.Value;
                 if (string.IsNullOrWhiteSpace(xClass))
+                    continue;
+                if (!xClass.Split('.').All(SyntaxFacts.IsValidIdentifier))
+                {
+                    complete = false;
+                    continue;
+                }
+                if (!seenClasses.Add(xClass))
+                    continue;
+
+                var declarations = types.Source(project).Classes[xClass];
+                if (declarations.Any(c => c.HasInitializeComponent)
+                    || HasGeneratedDocument(generatedPaths, Path.GetRelativePath(projectDir, xamlPath), pathComparison))
                     continue;
 
                 var fields = new List<(string Modifier, string Type, string Name)>();
@@ -74,98 +84,68 @@ internal static class WpfCodeBehindSynthesizer
                 {
                     var name = element.Attribute(XName.Get("Name", XamlXNamespace))?.Value
                         ?? element.Attribute("Name")?.Value;
-                    if (string.IsNullOrWhiteSpace(name) || !SyntaxFacts.IsValidIdentifier(name))
-                        continue;
-                    if (!seenFields.Add(name))
+                    if (string.IsNullOrWhiteSpace(name) || !SyntaxFacts.IsValidIdentifier(name) || !seenFields.Add(name))
                         continue;
 
-                    var modifier = element.Attribute(XName.Get("FieldModifier", XamlXNamespace))?.Value
-                        ?? "private";
-                    var type = ResolveElementType(solution, project, element);
-                    fields.Add((FieldModifier(modifier), type, name));
+                    var modifier = element.Attribute(XName.Get("FieldModifier", XamlXNamespace))?.Value ?? "internal";
+                    fields.Add((FieldModifier(modifier), resolve.Value.Resolve(element), name));
                 }
 
-                classes.Add(GeneratePartialClass(xClass, fields));
+                var baseType = resolve.Value.Resolve(root);
+                complete &= baseType != "object";
+                var explicitAccess = declarations.Any(c => c.HasExplicitAccess);
+                var classModifier = root.Attribute(XName.Get("ClassModifier", XamlXNamespace))?.Value;
+                var publicByDefault = classModifier == null || FieldModifier(classModifier) == "public";
+                classes.Add(GeneratePartialClass(xClass, baseType, !explicitAccess && publicByDefault, fields));
             }
 
             if (classes.Count == 0)
                 continue;
 
             var syntheticName = $"{project.Name}.SextantWpfCodeBehind.g.cs";
-            var syntheticPath = Path.Combine(projectDir, "obj", syntheticName);
-            var source = string.Join(Environment.NewLine + Environment.NewLine,
-                classes.Select(c => c));
-            solution = solution.AddDocument(
-                DocumentId.CreateNewId(project.Id),
-                syntheticName,
-                SourceText.From(source),
-                filePath: syntheticPath);
-            synthesized.Add(project.Id);
+            solution = solution.AddDocument(DocumentId.CreateNewId(project.Id), syntheticName,
+                SourceText.From(string.Join("\n\n", classes)), filePath: Path.Combine(projectDir, "obj", syntheticName));
+            if (complete)
+                covered.Add(project.Id);
             var count = classes.Count;
-            var note = $"{project.Name}: synthesized WPF code-behind for {count} XAML " +
-                       (count == 1 ? "class" : "classes") +
-                       " because the markup compiler did not provide generated code-behind.";
-            notes.Add(note);
-            onDiagnostic?.Invoke($"WPF code-behind synthesized for '{project.Name}' ({count} class(es)).");
+            notes.Add($"{project.Name}: synthesized WPF code-behind for {count} XAML " +
+                      (count == 1 ? "class" : "classes") +
+                      " because the markup compiler did not provide generated code-behind.");
+            onDiagnostic?.Invoke($"WPF code-behind synthesized for '{project.Name}' ({count} class(es), {watch.ElapsedMilliseconds} ms).");
         }
 
-        return new WpfCodeBehindSynthesis(solution, notes, synthesized);
+        return new WpfCodeBehindSynthesis(solution, notes, covered);
     }
 
-    internal static bool IsMarkupFailure(string? message)
-    {
-        if (string.IsNullOrWhiteSpace(message))
-            return false;
-        return message.Contains("The tag '", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("XamlCompiler", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("MarkupCompile", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("XamlCompiler.exe", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("InitializeComponent", StringComparison.OrdinalIgnoreCase);
-    }
+    // MSBuildWorkspace can drop MC1000 and retain just the markup compiler's
+    // missing-reference message and XAML line/position.
+    internal static bool IsMarkupFailure(string? message) =>
+        message != null && Regex.IsMatch(message,
+            @"\bMC[0-9]{4}\b|The tag '[^']+' does not exist in XML(?: namespace|\.{3})|\bMarkupCompilePass[12]\b"
+                + @"|Unknown build error, 'Could not find (?:a part of the path|file) '[^']+\.dll'\. Line [0-9]+ Position [0-9]+\.'",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    private static bool IsProjectItem(string path)
+    private static IEnumerable<string> EnumerateXaml(string directory)
     {
-        // SDK-style WPF projects include all Page and ApplicationDefinition XAML by default.
-        // Parsing the root defensively is sufficient to distinguish resources and other XAML.
-        return true;
-    }
+        foreach (var file in Directory.EnumerateFiles(directory, "*.xaml"))
+            yield return file;
 
-    private static bool HasRealGeneratedCodeBehind(Project project)
-    {
-        return project.Documents.Any(d =>
-            d.FilePath is { } path
-            && (path.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase)
-                || path.EndsWith(".g.i.cs", StringComparison.OrdinalIgnoreCase)));
-    }
-
-    private static bool IsUseWpfProject(Project project)
-    {
-        var path = project.FilePath;
-        if (string.IsNullOrWhiteSpace(path))
-            return false;
-        try
+        foreach (var child in Directory.EnumerateDirectories(directory))
         {
-            var info = new FileInfo(path);
-            if (!info.Exists || info.Length > MaxXamlBytes)
-                return false;
-            var settings = new XmlReaderSettings
-            {
-                DtdProcessing = DtdProcessing.Prohibit,
-                XmlResolver = null,
-                MaxCharactersFromEntities = 0,
-                MaxCharactersInDocument = MaxXamlBytes
-            };
-            using var reader = XmlReader.Create(path, settings);
-            var document = XDocument.Load(reader, LoadOptions.None);
-            return document.Descendants()
-                .Any(e => e.Name.LocalName == "UseWPF"
-                          && string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase));
+            if (Path.GetFileName(child) is "obj" or "bin" or ".git"
+                || File.GetAttributes(child).HasFlag(FileAttributes.ReparsePoint)
+                || Directory.EnumerateFiles(child, "*.*proj").Any())
+                continue;
+            foreach (var file in EnumerateXaml(child))
+                yield return file;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or XmlException
-                                    or SecurityException or ArgumentException)
-        {
-            return false;
-        }
+    }
+
+    private static bool HasGeneratedDocument(string[] generatedPaths, string relativeXamlPath, StringComparison comparison)
+    {
+        var suffix = Path.DirectorySeparatorChar + Path.ChangeExtension(relativeXamlPath, null);
+        return generatedPaths.Any(path => path.EndsWith(suffix + ".g.cs", comparison)
+            || path.EndsWith(suffix + ".g.i.cs", comparison));
     }
 
     private static bool TryParseXaml(
@@ -212,222 +192,6 @@ internal static class WpfCodeBehindSynthesizer
         }
     }
 
-    private static string ResolveElementType(Solution solution, Project project, XElement element)
-    {
-        var root = element.Document!.Root!;
-        var clrDeclarations = root.Attributes()
-            .Where(a => a.IsNamespaceDeclaration && a.Value.StartsWith("clr-namespace:", StringComparison.OrdinalIgnoreCase))
-            .ToList();
-        var elementPrefix = element.GetPrefixOfNamespace(element.Name.NamespaceName);
-        foreach (var declaration in clrDeclarations)
-        {
-            var declaredPrefix = declaration.Name.LocalName == "xmlns" ? "" : declaration.Name.LocalName;
-            if (string.Equals(declaredPrefix, elementPrefix, StringComparison.Ordinal))
-                return ResolveClrNamespaceType(solution, project, declaration.Value, element.Name.LocalName);
-        }
-        if (element.Name.LocalName is "Window" or "Application" or "Page" or "UserControl"
-            or "Grid" or "StackPanel" or "DockPanel" or "Canvas" or "WrapPanel"
-            or "Button" or "TextBox" or "TextBlock" or "Label" or "Border"
-            or "Image" or "ComboBox" or "CheckBox" or "RadioButton"
-            or "ListBox" or "Menu" or "MenuItem" or "ToolBar"
-            or "TabControl" or "ScrollViewer" or "ResourceDictionary")
-            return PresentationType(element.Name.LocalName, solution, project);
-        if (clrDeclarations.Count == 1)
-            return ResolveClrNamespaceType(solution, project, clrDeclarations[0].Value, element.Name.LocalName);
-        foreach (var declaration in clrDeclarations)
-        {
-            var uri = declaration.Value;
-            var declaredPrefix = declaration.Name.LocalName == "xmlns" ? "" : declaration.Name.LocalName;
-            var actualPrefix = element.GetPrefixOfNamespace(XNamespace.Get(uri));
-            if (string.Equals(declaredPrefix, actualPrefix, StringComparison.Ordinal))
-                return ResolveClrNamespaceType(solution, project, uri, element.Name.LocalName);
-        }
-        if (clrDeclarations.Count == 1
-            && element.Name.LocalName is not ("Window" or "Application" or "Page" or "UserControl"
-                or "Grid" or "StackPanel" or "DockPanel" or "Canvas" or "WrapPanel"
-                or "Button" or "TextBox" or "TextBlock" or "Label" or "Border"
-                or "Image" or "ComboBox" or "CheckBox" or "RadioButton"
-                or "ListBox" or "Menu" or "MenuItem" or "ToolBar"
-                or "TabControl" or "ScrollViewer" or "ResourceDictionary"))
-            return ResolveClrNamespaceType(solution, project, clrDeclarations[0].Value, element.Name.LocalName);
-        if (clrDeclarations.Count == 1)
-        {
-            var uri = clrDeclarations[0].Value;
-            if (element.Name.NamespaceName == uri)
-                return ResolveClrNamespaceType(solution, project, uri, element.Name.LocalName);
-        }
-        var hasPresentationDefault = root.Attributes()
-            .Any(a => a.IsNamespaceDeclaration
-                      && a.Name.LocalName == "xmlns"
-                      && a.Value == XamlNamespace);
-        if (clrDeclarations.Count > 0
-            && element.Name.NamespaceName != XamlNamespace
-            && (!hasPresentationDefault || !string.IsNullOrWhiteSpace(element.Name.NamespaceName)))
-            return ResolveClrNamespaceType(solution, project, clrDeclarations[0].Value, element.Name.LocalName);
-
-        var ns = element.Name.NamespaceName;
-        if (string.IsNullOrWhiteSpace(ns) || ns == XamlNamespace)
-        {
-            var presentationDefault = root.Attributes()
-                .Any(a => a.IsNamespaceDeclaration
-                          && (a.Name.LocalName == "xmlns")
-                          && a.Value == XamlNamespace);
-            if (ns == XamlNamespace || presentationDefault)
-                return PresentationType(element.Name.LocalName, solution, project);
-            return "object";
-        }
-        if (ns.StartsWith("clr-namespace:", StringComparison.OrdinalIgnoreCase))
-            return ResolveClrNamespaceType(solution, project, ns, element.Name.LocalName);
-
-        var prefix = element.GetPrefixOfNamespace(ns);
-        var mappings = root.Attributes()
-            .Where(a => a.IsNamespaceDeclaration)
-            .Select(a => (Prefix: a.Name.LocalName, Uri: a.Value))
-            .ToList();
-        var mapping = mappings.FirstOrDefault(m => m.Uri == ns);
-        if (mapping.Uri == null)
-            mapping = prefix.Length == 0
-                ? mappings.FirstOrDefault(m => m.Prefix == "xmlns")
-                : mappings.FirstOrDefault(m => m.Prefix == prefix);
-        if (mapping.Uri == null)
-            return "object";
-
-        if (mapping.Uri == XamlNamespace)
-            return PresentationType(element.Name.LocalName, solution, project);
-        if (mapping.Uri.StartsWith("clr-namespace:", StringComparison.Ordinal))
-            return ResolveClrNamespaceType(solution, project, mapping.Uri, element.Name.LocalName);
-        return "object";
-    }
-
-    private static string ResolveClrNamespaceType(
-        Solution solution,
-        Project project,
-        string mapping,
-        string typeName)
-    {
-        var parts = mapping.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        var clr = parts.FirstOrDefault(p => p.StartsWith("clr-namespace=", StringComparison.OrdinalIgnoreCase));
-        if (clr == null)
-            clr = parts.FirstOrDefault(p => p.StartsWith("clr-namespace:", StringComparison.OrdinalIgnoreCase));
-        if (clr == null)
-            return "object";
-        var namespaceName = clr.Contains('=')
-            ? clr[(clr.IndexOf('=') + 1)..].Trim()
-            : clr[(clr.IndexOf(':') + 1)..].Trim();
-        var assembly = parts
-            .FirstOrDefault(p => p.StartsWith("assembly=", StringComparison.OrdinalIgnoreCase));
-        if (assembly != null)
-        {
-            var assemblyName = assembly[(assembly.IndexOf('=') + 1)..].Trim();
-            if (!AssemblyMatches(solution, project, assemblyName))
-                return "object";
-        }
-        return $"global::{namespaceName}.{typeName}";
-    }
-
-    private static bool AssemblyMatches(Solution solution, Project project, string assemblyName)
-    {
-        assemblyName = assemblyName.Split(',')[0].Trim();
-        foreach (var candidate in solution.Projects)
-        {
-            if (string.Equals(candidate.AssemblyName, assemblyName, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(candidate.Name, assemblyName, StringComparison.OrdinalIgnoreCase)
-                || (!string.IsNullOrEmpty(candidate.FilePath)
-                    && string.Equals(Path.GetFileNameWithoutExtension(candidate.FilePath), assemblyName,
-                        StringComparison.OrdinalIgnoreCase)))
-                return true;
-        }
-        return project.MetadataReferences.Any(r =>
-            r.Display is { } display
-            && string.Equals(Path.GetFileNameWithoutExtension(display), assemblyName,
-                StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static bool TypeExists(Solution solution, Project project, string namespaceName, string typeName)
-    {
-        var fullName = $"{namespaceName}.{typeName}";
-        foreach (var candidate in solution.Projects)
-        {
-            var compilation = candidate.GetCompilationAsync().GetAwaiter().GetResult();
-            if (compilation?.GetTypeByMetadataName(fullName) != null)
-                return true;
-            if (TypeDeclaredInProject(candidate, namespaceName, typeName))
-                return true;
-        }
-        return TypeDeclaredInProject(project, namespaceName, typeName);
-    }
-
-    private static bool NamespaceDeclared(Solution solution, Project project, string namespaceName)
-    {
-        foreach (var candidate in solution.Projects)
-            if (TypeNamespaceDeclared(candidate, namespaceName))
-                return true;
-        return TypeNamespaceDeclared(project, namespaceName);
-    }
-
-    private static bool TypeNamespaceDeclared(Project project, string namespaceName)
-    {
-        foreach (var document in project.Documents)
-        {
-            var text = document.GetTextAsync().GetAwaiter().GetResult()?.ToString();
-            if (text == null)
-                continue;
-            if (text.Contains($"namespace {namespaceName}", StringComparison.Ordinal)
-                || text.Contains($"namespace global::{namespaceName}", StringComparison.Ordinal))
-                return true;
-        }
-        return false;
-    }
-
-    private static bool TypeDeclaredInProject(Project project, string namespaceName, string typeName)
-    {
-        foreach (var document in project.Documents)
-        {
-            var text = document.GetTextAsync().GetAwaiter().GetResult()?.ToString();
-            if (text != null)
-            {
-                var escapedNamespace = Regex.Escape(namespaceName);
-                var escapedType = Regex.Escape(typeName);
-                if (Regex.IsMatch(text,
-                    $@"\bnamespace\s+(?:global::)?{escapedNamespace}(?:\.|\s*\{{)[\s\S]*?\b(?:class|record|struct)\s+{escapedType}\b",
-                    RegexOptions.CultureInvariant,
-                    TimeSpan.FromMilliseconds(250)))
-                    return true;
-            }
-            var root = document.GetSyntaxRootAsync().GetAwaiter().GetResult();
-            if (root == null)
-                continue;
-            foreach (var type in root.DescendantNodes().OfType<TypeDeclarationSyntax>())
-            {
-                if (!string.Equals(type.Identifier.Text, typeName, StringComparison.Ordinal))
-                    continue;
-                var namespaceDeclaration = type.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().FirstOrDefault();
-                if (namespaceDeclaration != null
-                    && string.Equals(namespaceDeclaration.Name.ToString(), namespaceName, StringComparison.Ordinal))
-                    return true;
-            }
-        }
-        return false;
-    }
-
-    private static string PresentationType(string typeName, Solution solution, Project project)
-    {
-        var namespaceName = typeName switch
-        {
-            "Line" or "Ellipse" or "Rectangle" or "Polygon" or "Polyline" or "Path" or "GeometryModel" => "System.Windows.Shapes",
-            "Image" or "MediaElement" or "DrawingImage" => "System.Windows.Controls",
-            _ => "System.Windows.Controls"
-        };
-        if (typeName is "Window" or "Application" or "Page" or "UserControl" or "Frame")
-            namespaceName = "System.Windows.Controls";
-        if (typeName is "ResourceDictionary")
-            namespaceName = "System.Windows";
-        var fullName = $"{namespaceName}.{typeName}";
-        return TypeExists(solution, project, namespaceName, typeName)
-            ? $"global::{fullName}"
-            : $"global::{fullName}";
-    }
-
     private static string FieldModifier(string modifier)
     {
         var compact = modifier.Replace("_", string.Empty, StringComparison.Ordinal).Replace("-", string.Empty, StringComparison.Ordinal);
@@ -445,6 +209,8 @@ internal static class WpfCodeBehindSynthesizer
 
     private static string GeneratePartialClass(
         string xClass,
+        string baseType,
+        bool isPublic,
         IReadOnlyList<(string Modifier, string Type, string Name)> fields)
     {
         var dot = xClass.LastIndexOf('.');
@@ -456,8 +222,10 @@ internal static class WpfCodeBehindSynthesizer
         body.Add("        public void InitializeComponent() { }");
         body.Add("        void global::System.Windows.Markup.IComponentConnector.Connect(int connectionId, object target) { }");
 
+        var bases = baseType == "object" ? "" : baseType + ", ";
+        var access = isPublic ? "public " : "";
         var classDeclaration =
-            $"    public partial class {className} : global::System.Windows.Markup.IComponentConnector\n" +
+            $"    {access}partial class {className} : {bases}global::System.Windows.Markup.IComponentConnector\n" +
             "    {\n" +
             string.Join("\n", body) +
             "\n    }";
