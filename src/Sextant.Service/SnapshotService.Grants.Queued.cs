@@ -59,14 +59,6 @@ public sealed partial class SnapshotService
             ExecRaw("ROLLBACK;");
             throw;
         }
-        lock (_inFlightLock)
-        {
-            _cancelledQueuedEnsures.Remove(seq);
-            if (result.AdmissionId is not null)
-                _cancelledAdmissions.Remove(result.AdmissionId);
-            if (result.JobId.HasValue)
-                _cancelledJobIds.Remove(result.JobId.Value);
-        }
         if (removed > 0)
         {
             WakeBranchIntentForQueuedEnsure(seq);
@@ -78,7 +70,7 @@ public sealed partial class SnapshotService
     // The branch intent an ensure admission resolved to (issue #273, D2): its own queued sequence, or the sequence of the
     // identical earlier ensure it shares, with that intent's public admission id.
     private readonly record struct EnsureAdmissionOutcome(
-        long Seq, string? AdmissionId, IReadOnlyList<string>? CoalescedKinds = null)
+        long Seq, string? AdmissionId, IReadOnlyList<string>? CoalescedKinds = null, bool HasDurableRow = true)
     {
         public bool SharedWith(long seq) => Seq != seq;
     }
@@ -165,7 +157,7 @@ public sealed partial class SnapshotService
             if (!bestEffort || LeaseLost || _lifetime.IsCancellationRequested)
                 throw;
             onAdmitted?.Invoke();
-            return new EnsureAdmissionOutcome(seq, admissionId);
+            return new EnsureAdmissionOutcome(seq, admissionId, HasDurableRow: false);
         }
     }
 

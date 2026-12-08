@@ -17,6 +17,14 @@ public sealed partial class SnapshotService
         string Outcome,
         bool IncludeRunning);
 
+    private static string? CatalogDefaultBranch(SqliteConnection conn, string repositoryUrl)
+    {
+        var snapshots = new SnapshotStore(conn);
+        return snapshots.GetRepositoryId(repositoryUrl) is long repositoryId &&
+            snapshots.GetDefaultBranchId(repositoryId) is long branchId
+                ? snapshots.GetBranchById(branchId)?.Name : null;
+    }
+
     public QueueListResult ListQueue(string? repository, string? branch, int offset = 0, int limit = 100)
     {
         offset = Math.Max(0, offset);
@@ -36,16 +44,6 @@ public sealed partial class SnapshotService
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read())
                     repos[reader.GetInt64(0)] = reader.GetString(1);
-            }
-
-            string? BranchName(long repositoryId, string? branchName)
-            {
-                if (!string.IsNullOrWhiteSpace(branchName))
-                    return branchName;
-                var snapshots = new SnapshotStore(conn);
-                return snapshots.GetDefaultBranchId(repositoryId) is long id
-                    ? snapshots.GetBranchById(id)?.Name
-                    : null;
             }
 
             foreach (var intent in new BranchIntentStore(conn).ListUnsettled())
@@ -73,6 +71,7 @@ public sealed partial class SnapshotService
                 }
 
                 long? jobId = null;
+                var state = intent.State;
                 if (intent.QueuedEnsureId is long seq)
                 {
                     var queued = ReadQueuedRow(conn, seq);
@@ -80,24 +79,27 @@ public sealed partial class SnapshotService
                     {
                         var queuedRow = queued.Value;
                         queuedHashes.Add(queuedRow.IdentityHash);
-                        jobId = new SnapshotJobStore(conn).GetJobByIdentity(queuedRow.IdentityHash)?.Id;
+                        var job = new SnapshotJobStore(conn).GetJobByIdentity(queuedRow.IdentityHash);
+                        jobId = job?.Id ?? _jobIds.Find(queuedRow.IdentityHash)?.Id;
+                        if (job?.Status == SnapshotJobStatus.Running && job.BranchName == intent.Branch)
+                            state = SnapshotJobStatus.Running;
                     }
                 }
 
                 entries.Add(new QueueListEntry
                 {
                     Repository = repo,
-                    Branch = BranchName(intent.RepositoryId, intent.Branch),
+                    Branch = intent.Branch,
                     Kind = intent.Kind,
                     Commit = commit,
                     AdmissionId = intent.AdmissionId,
                     JobId = jobId,
-                    State = intent.State,
+                    State = state,
                     AdmittedAt = intent.AdmittedAt,
-                    BranchUpdate = branchUpdate,
+                    BranchUpdate = intent.Kind is "ensure" or "refresh" ? branchUpdate ?? BranchUpdateMode.Advance : null,
                     Lane = intent.Kind is "ensure" or "refresh"
-                        ? (intent.Kind == "refresh" || request?.SuppressesBranchUpdate == true
-                            ? "normal"
+                        ? (intent.Kind == "refresh" ? "refresh"
+                            : request?.SuppressesBranchUpdate == true ? "normal"
                             : IsDefaultBranchWork(request ?? new EnsureSnapshotRequest
                             {
                                 RepositoryRemoteUrl = url,
@@ -131,13 +133,7 @@ public sealed partial class SnapshotService
                     var repo = RemoteUrlIdentity.Normalize(row.Request.RepositoryRemoteUrl);
                     if (repositoryFilter is not null && !string.Equals(repo, repositoryFilter, StringComparison.Ordinal))
                         continue;
-                    var repositoryId = new SnapshotStore(conn).GetRepositoryId(row.Request.RepositoryRemoteUrl);
-                    var branchName = row.Request.BranchName
-                        ?? (repositoryId is long id
-                            ? new SnapshotStore(conn).GetDefaultBranchId(id) is long branchId
-                                ? new SnapshotStore(conn).GetBranchById(branchId)?.Name
-                                : null
-                            : null);
+                    var branchName = row.Request.BranchName ?? CatalogDefaultBranch(conn, row.Request.RepositoryRemoteUrl);
                     if (!string.IsNullOrWhiteSpace(branch) &&
                         !string.Equals(branchName, branch, StringComparison.Ordinal))
                         continue;
@@ -145,7 +141,8 @@ public sealed partial class SnapshotService
                     var intent = new BranchIntentStore(conn).GetByQueuedEnsureId(row.Seq);
                     if (intent is not null)
                         continue;
-                    var jobId = new SnapshotJobStore(conn).GetJobByIdentity(row.Hash)?.Id;
+                    var job = new SnapshotJobStore(conn).GetJobByIdentity(row.Hash);
+                    var jobId = job?.Id ?? _jobIds.Find(row.Hash)?.Id;
                     queuedHashes.Add(row.Hash);
                     entries.Add(new QueueListEntry
                     {
@@ -155,9 +152,9 @@ public sealed partial class SnapshotService
                         Commit = row.Request.CommitSha,
                         AdmissionId = null,
                         JobId = jobId,
-                        State = "queued",
+                        State = job?.Status == SnapshotJobStatus.Running ? SnapshotJobStatus.Running : "queued",
                         AdmittedAt = row.AdmittedAt,
-                        BranchUpdate = row.Request.BranchUpdate,
+                        BranchUpdate = row.Request.BranchUpdate ?? BranchUpdateMode.Advance,
                         Lane = row.Request.SuppressesBranchUpdate ? "normal"
                             : (IsDefaultBranchWork(row.Request) ? "expedited" : "normal"),
                         Attempts = 0,
@@ -173,14 +170,7 @@ public sealed partial class SnapshotService
                 var repo = RemoteUrlIdentity.Normalize(job.RepositoryUrl);
                 if (repositoryFilter is not null && !string.Equals(repo, repositoryFilter, StringComparison.Ordinal))
                     continue;
-                string? branchName = job.BranchName;
-                if (branchName is null)
-                {
-                    var snapshots = new SnapshotStore(conn);
-                    if (snapshots.GetRepositoryId(job.RepositoryUrl) is long id
-                        && snapshots.GetDefaultBranchId(id) is long branchId)
-                        branchName = snapshots.GetBranchById(branchId)?.Name;
-                }
+                var branchName = job.BranchName ?? CatalogDefaultBranch(conn, job.RepositoryUrl);
                 if (!string.IsNullOrWhiteSpace(branch) &&
                     !string.Equals(branchName, branch, StringComparison.Ordinal))
                     continue;
@@ -264,32 +254,49 @@ public sealed partial class SnapshotService
         return result;
     }
 
-    public async Task<QueueCancellationResult> CancelQueuedWorkAsync(
+    public Task<QueueCancellationResult> CancelQueuedWorkAsync(
         QueueCancelRequest request, AuditCaller principal = default, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrEmpty(request.Repository);
-        var repositoryKey = RemoteUrlIdentity.Normalize(request.Repository);
 
-        lock (_inFlightLock)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            ThrowIfStopping();
-        }
+        return WaitForCallerAsync(CancelAsync(), cancellationToken);
 
-        var filter = new QueueCancelFilter(
-            request.Repository, request.Branch, request.AdmissionId, request.JobId,
-            null, null, "cancelled", request.IncludeRunning);
-        return await RunGrantWriteAsync(conn =>
+        async Task<QueueCancellationResult> CancelAsync()
         {
-            var result = CancelWorkLocked(conn, filter, principal);
+            var filter = new QueueCancelFilter(
+                request.Repository, request.Branch, request.AdmissionId, request.JobId,
+                null, null, "cancelled", request.IncludeRunning);
+            var result = await RunGrantWriteAsync(
+                conn => CancelWorkLocked(conn, filter, principal), CancellationToken.None).ConfigureAwait(false);
+
+            lock (_inFlightLock)
+            {
+                foreach (var (hash, production) in result.Running)
+                    if (_inFlight.TryGetValue(hash, out var current) && ReferenceEquals(current, production))
+                        production.Cancellation.Cancel();
+            }
+            WakeCancelledQueueWork();
             return new QueueCancellationResult
             {
                 Counts = result.Counts,
                 CancelledIds = result.CancelledIds,
                 Skipped = result.Skipped
             };
-        }, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private void WakeCancelledQueueWork()
+    {
+        lock (_inFlightLock)
+        {
+            foreach (var wakeup in _branchIntentWakeups.Values)
+                wakeup.TrySetResult();
+            _branchIntentWakeups.Clear();
+            foreach (var wakeup in _refreshRetryWakeups.Values)
+                wakeup.TrySetResult();
+        }
+        SchedulePendingRefreshes();
     }
 
     private CancellationWork CancelWorkLocked(
@@ -298,11 +305,13 @@ public sealed partial class SnapshotService
         var counts = new Dictionary<string, long>(StringComparer.Ordinal);
         var cancelled = new List<string>();
         var skipped = new List<QueueCancelSkip>();
+        var running = new List<(string Hash, InFlightProduction Production)>();
         var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
         var repositoryKey = RemoteUrlIdentity.Normalize(filter.Repository);
         var intents = new BranchIntentStore(conn);
         var jobs = new SnapshotJobStore(conn);
         var refreshes = new PendingRefreshStore(conn);
+        var defaultBranch = CatalogDefaultBranch(conn, filter.Repository);
 
         string? RepositoryUrl(long repositoryId)
         {
@@ -313,50 +322,6 @@ public sealed partial class SnapshotService
         }
 
         var matchingHashes = new HashSet<string>(StringComparer.Ordinal);
-        if (filter.JobId.HasValue)
-        {
-            if (jobs.GetJob(filter.JobId.Value) is { } direct)
-                matchingHashes.Add(direct.IdentityHash);
-        }
-
-        foreach (var intent in intents.ListUnsettled())
-        {
-            if (filter.BeforeIntentId.HasValue && intent.Id >= filter.BeforeIntentId.Value)
-                continue;
-            if (filter.BeforeAdmittedAt.HasValue && intent.AdmittedAt > filter.BeforeAdmittedAt.Value)
-                continue;
-            if (!string.Equals(
-                    RemoteUrlIdentity.Normalize(RepositoryUrl(intent.RepositoryId) ?? ""),
-                    repositoryKey, StringComparison.Ordinal))
-                continue;
-            if (!string.IsNullOrWhiteSpace(filter.Branch) &&
-                !string.Equals(intent.Branch, filter.Branch, StringComparison.Ordinal))
-                continue;
-            if (!string.IsNullOrWhiteSpace(filter.AdmissionId) &&
-                !string.Equals(intent.AdmissionId, filter.AdmissionId, StringComparison.Ordinal))
-                continue;
-            if (filter.JobId.HasValue)
-            {
-                if (intent.QueuedEnsureId is not long intentSeq)
-                    continue;
-                if (ReadQueuedRow(conn, intentSeq) is not { } linked)
-                    continue;
-                if (jobs.GetJobByIdentity(linked.IdentityHash)?.Id != filter.JobId)
-                    continue;
-            }
-            if (intent.QueuedEnsureId is long seq)
-            {
-                if (ReadQueuedRow(conn, seq) is { } queued)
-                    matchingHashes.Add(queued.IdentityHash);
-            }
-            if (!string.IsNullOrWhiteSpace(filter.AdmissionId) ||
-                filter.BeforeIntentId.HasValue ||
-                string.IsNullOrWhiteSpace(filter.AdmissionId) && !filter.JobId.HasValue)
-            {
-                // Intent matches the branch/repository/admission filter and is cancellation-eligible.
-            }
-        }
-
         using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = "SELECT seq, identity_hash, request_json, admitted_at FROM queued_ensures;";
@@ -380,7 +345,7 @@ public sealed partial class SnapshotService
                     RemoteUrlIdentity.Normalize(row.Request.RepositoryRemoteUrl),
                     repositoryKey, StringComparison.Ordinal);
                 var branchMatches = string.IsNullOrWhiteSpace(filter.Branch)
-                    || string.Equals(row.Request.BranchName ?? "", filter.Branch, StringComparison.Ordinal);
+                    || string.Equals(row.Request.BranchName ?? defaultBranch, filter.Branch, StringComparison.Ordinal);
                 var admissionMatches = string.IsNullOrWhiteSpace(filter.AdmissionId)
                     || string.Equals(intent?.AdmissionId, filter.AdmissionId, StringComparison.Ordinal);
                 var reserved = filter.JobId.HasValue ? _jobIds.Find(filter.JobId.Value) : null;
@@ -395,16 +360,13 @@ public sealed partial class SnapshotService
                     !admittedMatches || !intentMatches)
                     continue;
 
-                matchingHashes.Add(row.Hash);
-                var waiterCount = 1;
                 lock (_inFlightLock)
                 {
-                    waiterCount = _pendingEnsures.GetValueOrDefault(row.Hash);
-                    _cancelledQueuedEnsures.Add(row.Seq);
-                    if (intent?.AdmissionId is not null)
-                        _cancelledAdmissions.Add(intent.AdmissionId);
+                    if (_inFlight.TryGetValue(row.Hash, out var active) && active.QueuedSequence == row.Seq &&
+                        jobs.GetJob(active.JobId)?.Status == SnapshotJobStatus.Running)
+                        continue;
                 }
-
+                matchingHashes.Add(row.Hash);
                 using var delete = conn.CreateCommand();
                 delete.CommandText = "DELETE FROM queued_ensures WHERE seq = @seq;";
                 delete.Parameters.AddWithValue("@seq", row.Seq);
@@ -413,34 +375,26 @@ public sealed partial class SnapshotService
                     intents.Settle(intent.Id, filter.Outcome, now);
                 if (intent?.AdmissionId is not null)
                     refreshes.DeleteUnclaimed(intent.AdmissionId);
-                lock (_inFlightLock)
-                {
-                    _cancelledQueuedEnsures.Remove(row.Seq);
-                    if (intent?.AdmissionId is not null)
-                        _cancelledAdmissions.Remove(intent.AdmissionId);
-                }
-
                 var job = jobs.GetJobByIdentity(row.Hash);
-                if (job is not null)
+                if (HasQueuedIdentity(conn, row.Hash))
                 {
-                    if (waiterCount <= 1)
+                    skipped.Add(new QueueCancelSkip
                     {
-                        if (job.Status == SnapshotJobStatus.Queued &&
-                            jobs.SettleQueued(job.Id, SnapshotJobStatus.Cancelled, "cancelled by queue control"))
-                        {
-                            counts["job"] = counts.GetValueOrDefault("job") + 1;
-                            cancelled.Add($"job:{job.Id}");
-                            lock (_inFlightLock) _cancelledJobIds.Remove(job.Id);
-                        }
-                    }
-                    else
+                        Id = job is null ? $"ensure:{row.Seq}" : $"job:{job.Id}",
+                        Kind = job is null ? "ensure" : "job",
+                        Reason = "shared_identity_waiters"
+                    });
+                }
+                else
+                {
+                    if (job is null && _jobIds.Find(row.Hash) is { } reservation)
+                        job = jobs.EnsureJob(row.Hash, reservation.RepositoryUrl, reservation.CommitSha,
+                            reservation.BranchName, reservation.Id).job;
+                    if (job is { Status: SnapshotJobStatus.Queued } &&
+                        jobs.SettleQueued(job.Id, SnapshotJobStatus.Cancelled, "cancelled by queue control"))
                     {
-                        skipped.Add(new QueueCancelSkip
-                        {
-                            Id = $"ensure:{row.Seq}",
-                            Kind = "ensure",
-                            Reason = "shared_identity_waiters"
-                        });
+                        counts["job"] = counts.GetValueOrDefault("job") + 1;
+                        cancelled.Add($"job:{job.Id}");
                     }
                 }
                 counts["ensure"] = counts.GetValueOrDefault("ensure") + 1;
@@ -450,6 +404,9 @@ public sealed partial class SnapshotService
 
         foreach (var intent in intents.ListUnsettled())
         {
+            if (filter.JobId.HasValue ||
+                (filter.BeforeIntentId.HasValue && intent.Kind is not ("ensure" or "refresh")))
+                continue;
             if (filter.BeforeIntentId.HasValue && intent.Id >= filter.BeforeIntentId.Value)
                 continue;
             if (filter.BeforeAdmittedAt.HasValue && intent.AdmittedAt > filter.BeforeAdmittedAt.Value)
@@ -465,16 +422,11 @@ public sealed partial class SnapshotService
                 !string.Equals(intent.AdmissionId, filter.AdmissionId, StringComparison.Ordinal))
                 continue;
 
-            if (intent.QueuedEnsureId is long seq)
-            {
-                if (matchingHashes.Count > 0 && ReadQueuedRow(conn, seq) is { } linked &&
-                    matchingHashes.Contains(linked.IdentityHash))
-                    continue;
-                if (ReadQueuedRow(conn, seq) is null)
-                {
-                    // Its queued row was already removed or coalesced; settle only if it is still eligible.
-                }
-            }
+            if (intent.QueuedEnsureId is long seq && ReadQueuedRow(conn, seq) is not null)
+                continue;
+
+            if (intent.Kind == "refresh" && intent.ClaimedByTurn is { } turn && IsLiveIntentTurn(turn))
+                continue;
 
             if (intents.Settle(intent.Id, filter.Outcome, now))
             {
@@ -487,16 +439,7 @@ public sealed partial class SnapshotService
                 cancelled.Add($"intent:{intent.Id}");
             }
             if (intent.AdmissionId is not null)
-            {
-                lock (_inFlightLock)
-                {
-                    if (intent.Kind is "retire" or "delete")
-                        _cancelledAdmissions.Remove(intent.AdmissionId);
-                    else
-                        _cancelledAdmissions.Add(intent.AdmissionId);
-                }
                 refreshes.DeleteUnclaimed(intent.AdmissionId);
-            }
         }
 
         foreach (var job in ListUnfinishedSnapshotJobs(conn))
@@ -504,7 +447,7 @@ public sealed partial class SnapshotService
             if (!string.Equals(RemoteUrlIdentity.Normalize(job.RepositoryUrl), repositoryKey, StringComparison.Ordinal))
                 continue;
             if (!string.IsNullOrWhiteSpace(filter.Branch) &&
-                !string.Equals(job.BranchName ?? "", filter.Branch, StringComparison.Ordinal))
+                !string.Equals(job.BranchName ?? defaultBranch, filter.Branch, StringComparison.Ordinal))
                 continue;
             if (filter.JobId.HasValue && job.Id != filter.JobId.Value)
                 continue;
@@ -539,23 +482,24 @@ public sealed partial class SnapshotService
                 }
                 lock (_inFlightLock)
                 {
-                    _cancelledJobIds.Add(job.Id);
                     if (_inFlight.TryGetValue(job.IdentityHash, out var production))
-                        production.Cancellation.Cancel();
+                        running.Add((job.IdentityHash, production));
+                    else
+                        continue;
                 }
                 counts["job"] = counts.GetValueOrDefault("job") + 1;
                 cancelled.Add($"job:{job.Id}");
             }
             else
             {
-                if (waiterCount <= 1 &&
+                var hasQueuedWaiters = HasQueuedIdentity(conn, job.IdentityHash);
+                if (!hasQueuedWaiters &&
                     jobs.SettleQueued(job.Id, SnapshotJobStatus.Cancelled, "cancelled by queue control"))
                 {
                     counts["job"] = counts.GetValueOrDefault("job") + 1;
                     cancelled.Add($"job:{job.Id}");
-                    lock (_inFlightLock) _cancelledJobIds.Remove(job.Id);
                 }
-                else if (waiterCount > 1)
+                else if (hasQueuedWaiters)
                 {
                     skipped.Add(new QueueCancelSkip
                     {
@@ -578,25 +522,19 @@ public sealed partial class SnapshotService
                 $"refresh={counts.GetValueOrDefault("refresh")};" +
                 $"retire={counts.GetValueOrDefault("retire")};" +
                 $"job={counts.GetValueOrDefault("job")}"));
-        SchedulePendingRefreshes();
-        return new CancellationWork(counts, cancelled, skipped);
+        if (defaultBranch is not null && (filter.Branch is null || filter.Branch == defaultBranch) && cancelled.Count > 0)
+            Log($"Warning: queue cancellation includes default branch {repositoryKey}/{defaultBranch}.");
+        return new CancellationWork(counts, cancelled, skipped, running);
     }
 
     private sealed record CancellationWork(
         IReadOnlyDictionary<string, long> Counts,
         IReadOnlyList<string> CancelledIds,
-        IReadOnlyList<QueueCancelSkip> Skipped);
+        IReadOnlyList<QueueCancelSkip> Skipped,
+        IReadOnlyList<(string Hash, InFlightProduction Production)> Running);
 
-    private bool QueuedEnsureWasCancelled(
-        long seq, string hash, EnsureSnapshotRequest request, BranchIntent? intent)
+    private bool QueuedEnsureWasCancelled(long seq, BranchIntent? intent)
     {
-        lock (_inFlightLock)
-        {
-            if (_cancelledQueuedEnsures.Contains(seq) ||
-                (intent?.AdmissionId is not null && _cancelledAdmissions.Contains(intent.AdmissionId)))
-                return true;
-        }
-
         if (ReadCatalog(conn => ReadQueuedRow(conn, seq)) is null)
             return true;
         if (intent is { State: "settled", Outcome: "cancelled" or "superseded_by_retire" })
@@ -608,49 +546,20 @@ public sealed partial class SnapshotService
         });
     }
 
-    private EnsureSnapshotResult CancelQueuedEnsureAtTurn(
-        long seq, string hash, EnsureSnapshotRequest request, BranchIntent? intent)
+    private EnsureSnapshotResult CancelledQueuedEnsureResult(string hash, BranchIntent? intent) => new()
     {
-        BeginRaw("cancel-queued-ensure-at-turn");
-        try
-        {
-            using var delete = _conn.CreateCommand();
-            delete.CommandText = "DELETE FROM queued_ensures WHERE seq = @seq;";
-            delete.Parameters.AddWithValue("@seq", seq);
-            delete.ExecuteNonQuery();
-            if (intent is not null)
-                new BranchIntentStore(_conn).Settle(intent.Id, "cancelled", _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
-            var jobs = new SnapshotJobStore(_conn);
-            var job = jobs.GetJobByIdentity(hash);
-            var waiterCount = 0;
-            lock (_inFlightLock)
-                waiterCount = _pendingEnsures.GetValueOrDefault(hash);
-            if (job is not null && waiterCount <= 1 &&
-                job.Status == SnapshotJobStatus.Queued)
-                jobs.SettleQueued(job.Id, SnapshotJobStatus.Cancelled, "cancelled by queue control");
-            ExecRaw("COMMIT;");
-            lock (_inFlightLock)
-            {
-                _cancelledQueuedEnsures.Remove(seq);
-                if (intent?.AdmissionId is not null)
-                    _cancelledAdmissions.Remove(intent.AdmissionId);
-                if (job is not null)
-                    _cancelledJobIds.Remove(job.Id);
-            }
-            SchedulePendingRefreshes();
-            return new EnsureSnapshotResult
-            {
-                JobId = job?.Id,
-                IdentityHash = hash,
-                Status = SnapshotJobStatus.Cancelled,
-                AdmissionId = intent?.AdmissionId,
-                Attached = false
-            };
-        }
-        catch
-        {
-            ExecRaw("ROLLBACK;");
-            throw;
-        }
+        JobId = ReadCatalog(conn => new SnapshotJobStore(conn).GetJobByIdentity(hash)?.Id),
+        IdentityHash = hash,
+        Status = SnapshotJobStatus.Cancelled,
+        AdmissionId = intent?.AdmissionId,
+        Attached = false
+    };
+
+    private static bool HasQueuedIdentity(SqliteConnection conn, string hash)
+    {
+        using var command = conn.CreateCommand();
+        command.CommandText = "SELECT 1 FROM queued_ensures WHERE identity_hash = @hash LIMIT 1;";
+        command.Parameters.AddWithValue("@hash", hash);
+        return command.ExecuteScalar() is not null;
     }
 }

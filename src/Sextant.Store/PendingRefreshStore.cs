@@ -103,14 +103,14 @@ public sealed class PendingRefreshStore(SqliteConnection connection)
     public RefreshAdmissionStatus? GetStatus(string admissionId)
     {
         var intent = new BranchIntentStore(connection).GetByAdmissionId(admissionId);
-        if (intent is not null && (intent.Kind != "refresh" || intent.Outcome == "coalesced"))
+        if (intent is not null && (intent.Kind != "refresh" || intent.Outcome is "coalesced" or "cancelled" or "superseded_by_retire"))
             return new RefreshAdmissionStatus(
                 admissionId, GetRepositoryUrl(intent.RepositoryId), intent.Branch,
                 intent.State switch
                 {
                     "claimed" => "claimed",
                     "pending" => intent.Attempts > 0 ? "retrying" : "queued",
-                    _ => intent.Outcome ?? "settled"
+                    _ => intent.Outcome == "superseded_by_retire" ? SnapshotJobStatus.Cancelled : intent.Outcome ?? "settled"
                 },
                 intent.Attempts, intent.State == "pending" ? intent.NextAttemptAt : null, intent.LastError,
                 null, null, intent.Kind, intent.ReplacedByAdmissionId);

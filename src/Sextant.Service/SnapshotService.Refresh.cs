@@ -269,15 +269,9 @@ public sealed partial class SnapshotService
                 var marker = ReadCatalog(conn => new PendingRefreshStore(conn).GetByAdmissionId(admissionId));
                 if (marker is null)
                 {
-                    var cancellationWasAdmitted = false;
-                    lock (_inFlightLock)
-                        cancellationWasAdmitted = _cancelledAdmissions.Contains(admissionId);
-                    if (!cancellationWasAdmitted)
-                    {
-                        cancellationWasAdmitted = ReadCatalog(conn =>
-                            new BranchIntentStore(conn).GetByAdmissionId(admissionId)
-                                is { State: "settled", Outcome: "cancelled" or "superseded_by_retire" });
-                    }
+                    var cancellationWasAdmitted = ReadCatalog(conn =>
+                        new BranchIntentStore(conn).GetByAdmissionId(admissionId)
+                            is { State: "settled", Outcome: "cancelled" or "superseded_by_retire" });
                     if (cancellationWasAdmitted)
                     {
                         var cancelled = new EnsureSnapshotResult
@@ -289,7 +283,6 @@ public sealed partial class SnapshotService
                         completion.TrySetResult(cancelled);
                         lock (_inFlightLock)
                         {
-                            _cancelledAdmissions.Remove(admissionId);
                             _refreshCompletions.Remove(admissionId);
                             _refreshRetryWakeups.Remove(admissionId);
                         }
@@ -301,21 +294,14 @@ public sealed partial class SnapshotService
                     completion.TrySetResult(settled);
                     lock (_inFlightLock)
                     {
-                        _cancelledAdmissions.Remove(admissionId);
                         _refreshCompletions.Remove(admissionId);
                     }
                     return settled;
                 }
 
-                var refreshCancelled = false;
-                lock (_inFlightLock)
-                    refreshCancelled = _cancelledAdmissions.Contains(admissionId);
-                if (!refreshCancelled)
-                {
-                    refreshCancelled = ReadCatalog(conn =>
-                        new BranchIntentStore(conn).GetByAdmissionId(admissionId)
-                            is { State: "settled", Outcome: "cancelled" or "superseded_by_retire" });
-                }
+                var refreshCancelled = ReadCatalog(conn =>
+                    new BranchIntentStore(conn).GetByAdmissionId(admissionId)
+                        is { State: "settled", Outcome: "cancelled" or "superseded_by_retire" });
                 if (refreshCancelled)
                 {
                     var cancelled = new EnsureSnapshotResult
@@ -327,7 +313,6 @@ public sealed partial class SnapshotService
                     completion.TrySetResult(cancelled);
                     lock (_inFlightLock)
                     {
-                        _cancelledAdmissions.Remove(admissionId);
                         _refreshCompletions.Remove(admissionId);
                         _refreshRetryWakeups.Remove(admissionId);
                     }
@@ -405,10 +390,18 @@ public sealed partial class SnapshotService
                         var current = ReadCatalog(conn => new PendingRefreshStore(conn).GetByAdmissionId(admissionId));
                         if (current is null)
                         {
-                            var completed = ReadCatalog(conn => new PendingRefreshStore(conn).GetCompleted(admissionId));
-                            var missingResult = completed is { } finished
-                                ? CompletedRefreshResult(finished)
-                                : new EnsureSnapshotResult { Status = "unknown", AdmissionId = admissionId };
+                            var missingResult = ReadCatalog(conn =>
+                            {
+                                if (new PendingRefreshStore(conn).GetCompleted(admissionId) is { } finished)
+                                    return CompletedRefreshResult(finished);
+                                var intent = new BranchIntentStore(conn).GetByAdmissionId(admissionId);
+                                return new EnsureSnapshotResult
+                                {
+                                    Status = intent is { Outcome: "cancelled" or "superseded_by_retire" }
+                                        ? SnapshotJobStatus.Cancelled : "unknown",
+                                    AdmissionId = admissionId
+                                };
+                            });
                             completion.TrySetResult(missingResult);
                             return missingResult;
                         }

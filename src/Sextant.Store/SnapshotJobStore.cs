@@ -203,7 +203,7 @@ public sealed class SnapshotJobStore(SqliteConnection connection)
     /// token), stamping <c>started_at</c> and incrementing <c>attempts</c>. Guarded on the job not already
     /// being terminal; returns false if it lost the race or is already done.
     /// </summary>
-    public bool MarkRunning(long jobId, string ownerToken)
+    public bool MarkRunning(long jobId, string ownerToken, long? queuedEnsureSequence = null)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         using var cmd = connection.CreateCommand();
@@ -211,8 +211,10 @@ public sealed class SnapshotJobStore(SqliteConnection connection)
             UPDATE snapshot_jobs
                SET status = @running, owner_token = @owner, started_at = @now, updated_at = @now,
                    attempts = attempts + 1
-             WHERE id = @id AND status IN (@queued, @running);
+             WHERE id = @id AND status IN (@queued, @running)
+               AND (@seq IS NULL OR EXISTS (SELECT 1 FROM queued_ensures WHERE seq = @seq));
             """;
+        cmd.Parameters.AddWithValue("@seq", (object?)queuedEnsureSequence ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@running", SnapshotJobStatus.Running);
         cmd.Parameters.AddWithValue("@queued", SnapshotJobStatus.Queued);
         cmd.Parameters.AddWithValue("@owner", ownerToken);

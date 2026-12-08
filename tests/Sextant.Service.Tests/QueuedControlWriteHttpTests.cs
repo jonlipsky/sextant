@@ -290,10 +290,11 @@ public class QueuedControlWriteHttpTests
         Assert.AreEqual("ensure", (await host.AdmissionStatusAsync(retryAdmission)).GetProperty("kind").GetString());
 
         host.ReleaseWriter();
-        Assert.IsTrue((await retire.WaitAsync(Settle)).Retired, "E created the branch before the retirement applied");
+        Assert.IsFalse((await retire.WaitAsync(Settle)).Retired, "the cancelled earlier ensure never created the branch");
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, (await host.AdmissionStatusAsync(firstAdmission)).GetProperty("status").GetString());
         await WaitUntilAsync(() => Task.FromResult(host.OpenWorkCount == 0));
         var audit = host.Service.RecentAudit(action: AuditAction.Retire, repositoryScope: Repo);
-        Assert.AreEqual("retired", audit.Single().Detail);
+        Assert.AreEqual("absent", audit.Single().Detail);
         Assert.AreEqual("refresh-head", await host.ResolveCommitAsync("feature"), "the retry recreated the branch at E's snapshot");
         Assert.AreEqual(1, host.Worker.Calls, "only the blocker ran: E and its retry attached the published snapshot");
     }
@@ -976,16 +977,218 @@ public class QueuedControlWriteHttpTests
         }).WaitAsync(Answered);
         Assert.AreEqual(HttpStatusCode.OK, cancel.StatusCode);
 
-        host.ReleaseWriter();
-        await host.QuiesceAsync();
-        var callsAfterCancel = host.Worker.Calls;
-
         using var recreated = await host.EnsureAsync(Ensure("same-identity", "feature"), wait: false);
         Assert.AreEqual(HttpStatusCode.Accepted, recreated.StatusCode);
+        host.ReleaseWriter();
         await host.QuiesceAsync();
 
-        Assert.IsGreaterThan(callsAfterCancel, host.Worker.Calls,
+        Assert.AreEqual(2, host.Worker.Calls,
             "the same commit must produce again after its cancelled admission");
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Retire_CancelsEarlierEnsuresAndRefresh_AndAllowsLaterPush(bool recreate)
+    {
+        var remote = new Harness.ConfirmingRemote();
+        await using var host = await Harness.StartAsync(remoteDefaults: remote, recordWorkerCommit: true, seedBranches: true, advanceWorkerBranch: true);
+        await host.HoldWriterAsync(suppressBranchUpdate: true);
+        for (var i = 0; i < 3; i++)
+        {
+            var request = Ensure($"dropped-{i}", "feature", "commit-B") with
+            {
+                BranchUpdate = i == 0 ? BranchUpdateMode.None : BranchUpdateMode.Advance,
+                TreeSha = $"pinned-{i}"
+            };
+            using var ensure = await host.EnsureAsync(request, wait: false);
+            Assert.AreEqual(HttpStatusCode.Accepted, ensure.StatusCode);
+        }
+        using var refresh = await host.EnsureAsync(Ensure("refresh-hint", "feature") with { Refresh = true }, wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, refresh.StatusCode);
+        Assert.IsGreaterThan(0, host.PendingRefreshCount);
+        using var retire = await host.RetireAsync("feature", expected: "commit-B").WaitAsync(Answered);
+        Assert.AreEqual(HttpStatusCode.Accepted, retire.StatusCode);
+        var queue = await host.ListQueueAsync(Repo, "feature");
+        Assert.AreEqual("retire", queue.Entries.Single().Kind);
+        using var refreshBody = JsonDocument.Parse(await refresh.Content.ReadAsStringAsync());
+        var refreshId = refreshBody.RootElement.GetProperty("admission_id").GetString()!;
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, (await host.AdmissionStatusAsync(refreshId)).GetProperty("status").GetString());
+
+        if (recreate)
+        {
+            remote.Head = "recreated";
+            using var push = await host.EnsureAsync(Ensure("recreated", "feature", expected: ""), wait: false);
+            Assert.AreEqual(HttpStatusCode.Accepted, push.StatusCode);
+        }
+
+        host.ReleaseWriter();
+        await host.QuiesceAsync();
+        await WaitUntilAsync(() => Task.FromResult(host.OpenWorkCount == 0));
+        Assert.AreEqual(recreate ? 2 : 1, host.Worker.Calls);
+        Assert.AreEqual(recreate ? "recreated" : null, await host.ResolveCommitAsync("feature"));
+    }
+
+    [TestMethod]
+    public async Task Retire_LetsRunningBranchJobFinishAndDropsItsQueuedSuccessor()
+    {
+        await using var host = await Harness.StartAsync(recordWorkerCommit: true, advanceWorkerBranch: true);
+        await host.SeedAsync();
+        var running = Ensure("running-before-retire", "feature", "commit-B");
+        using var started = await host.EnsureAsync(running, wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, started.StatusCode);
+        await WaitUntilAsync(() => Task.FromResult(host.Worker.Calls == 1));
+        var queued = Ensure("queued-before-retire", "feature");
+        using var next = await host.EnsureAsync(queued, wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, next.StatusCode);
+        using var retire = await host.RetireAsync("feature").WaitAsync(Answered);
+        Assert.AreEqual(HttpStatusCode.Accepted, retire.StatusCode);
+        Assert.AreEqual(SnapshotJobStatus.Running, host.Service.GetStatusByIdentity(running.ToIdentity().Hash)?.Job.Status);
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, host.Service.GetStatusByIdentity(queued.ToIdentity().Hash)?.Job.Status);
+
+        host.ReleaseWriter();
+        await host.QuiesceAsync();
+        Assert.AreEqual(SnapshotJobStatus.Complete, host.Service.GetStatusByIdentity(running.ToIdentity().Hash)?.Job.Status);
+        Assert.AreEqual(1, host.Worker.Calls);
+        Assert.IsNull(await host.ResolveCommitAsync("feature"));
+    }
+
+    [TestMethod]
+    public async Task QueueCancel_CancelsNamedNoAdvanceEnsureAcrossRestart()
+    {
+        await using var host = await Harness.StartAsync();
+        await host.HoldWriterAsync();
+        var request = Ensure("cancel-before-restart", "feature") with { BranchUpdate = BranchUpdateMode.None };
+        using var ensure = await host.EnsureAsync(request, wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, ensure.StatusCode);
+        using var cancel = await host.CancelAsync(new QueueCancelRequest { Repository = Repo, Branch = "feature" })
+            .WaitAsync(Answered);
+        Assert.AreEqual(HttpStatusCode.OK, cancel.StatusCode);
+        Assert.AreEqual(1, host.OpenWorkCount, "only the running blocker remains");
+
+        host.Service.Dispose();
+        Assert.IsTrue(host.Service.ProductionDrained);
+        using var restarted = SnapshotService.Start(host.Options, host.Worker, host.Db);
+        host.ReleaseWriter();
+        await WaitUntilAsync(() => Task.FromResult(restarted.GetStatus(host.BlockerJobId)?.Job.Status == SnapshotJobStatus.Complete));
+        await restarted.RetireBranchAsync(new RetireBranchRequest { Repository = Repo, Branch = "probe" }).WaitAsync(Settle);
+        Assert.AreEqual(2, host.Worker.Calls, "only the interrupted blocker is replayed");
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, restarted.GetStatusByIdentity(request.ToIdentity().Hash)?.Job.Status);
+    }
+
+    [TestMethod]
+    [DataRow("feature", "stale", "commit-B")]
+    [DataRow("main", "commit-A", "commit-A")]
+    public async Task RefusedRetire_LeavesQueuedWorkIntact(string branch, string expected, string head)
+    {
+        await using var host = await Harness.StartAsync(recordWorkerCommit: true, advanceWorkerBranch: true);
+        await host.SeedAsync();
+        await host.HoldWriterAsync();
+        using var ensure = await host.EnsureAsync(Ensure("still-needed", branch, head), wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, ensure.StatusCode);
+        using var retire = await host.RetireAsync(branch, expected).WaitAsync(Answered);
+        Assert.IsTrue(retire.StatusCode is HttpStatusCode.Accepted or HttpStatusCode.Conflict);
+        host.ReleaseWriter();
+        await host.QuiesceAsync();
+        Assert.AreEqual(2, host.Worker.Calls);
+        Assert.AreEqual("still-needed", await host.ResolveCommitAsync(branch));
+        using var refused = await host.RetireAsync(branch, expected).WaitAsync(Answered);
+        Assert.AreEqual(HttpStatusCode.Conflict, refused.StatusCode);
+    }
+
+    [TestMethod]
+    public async Task QueueCancel_SharedIdentityStillAdvancesOtherBranch()
+    {
+        await using var host = await Harness.StartAsync(recordWorkerCommit: true, advanceWorkerBranch: true);
+        await host.SeedAsync();
+        await host.HoldWriterAsync();
+        using var first = await host.EnsureAsync(Ensure("shared", "feature", "commit-B"), wait: false);
+        using var other = await host.EnsureAsync(Ensure("shared", "other", ""), wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, first.StatusCode);
+        Assert.AreEqual(HttpStatusCode.Accepted, other.StatusCode);
+        using var cancel = await host.CancelAsync(new QueueCancelRequest { Repository = Repo, Branch = "feature" })
+            .WaitAsync(Answered);
+        Assert.AreEqual(HttpStatusCode.OK, cancel.StatusCode);
+        host.ReleaseWriter();
+        await host.QuiesceAsync();
+        Assert.AreEqual(2, host.Worker.Calls);
+        Assert.AreEqual("commit-B", await host.ResolveCommitAsync("feature"));
+        Assert.AreEqual("shared", await host.ResolveCommitAsync("other"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task QueueCancel_RunningJobHonorsIncludeRunning(bool includeRunning)
+    {
+        await using var host = await Harness.StartAsync(recordWorkerCommit: true, advanceWorkerBranch: true);
+        await host.SeedAsync();
+        var request = Ensure("running-feature", "feature", "commit-B");
+        using var ensure = await host.EnsureAsync(request, wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, ensure.StatusCode);
+        await WaitUntilAsync(() => Task.FromResult(host.Worker.Calls == 1));
+        var job = host.Service.GetStatusByIdentity(request.ToIdentity().Hash)!.Job;
+        using var cancel = await host.CancelAsync(new QueueCancelRequest
+        {
+            Repository = Repo, Branch = "feature", IncludeRunning = includeRunning
+        }).WaitAsync(Answered);
+        Assert.AreEqual(HttpStatusCode.OK, cancel.StatusCode);
+        var result = JsonSerializer.Deserialize<QueueCancellationResult>(
+            await cancel.Content.ReadAsStringAsync(), ServiceJson.Options)!;
+        if (includeRunning)
+        {
+            CollectionAssert.Contains(result.CancelledIds.ToArray(), $"job:{job.Id}");
+            await WaitUntilAsync(() => Task.FromResult(
+                host.Service.GetStatus(job.Id)?.Job.Status == SnapshotJobStatus.Cancelled));
+        }
+        else
+        {
+            Assert.IsTrue(result.Skipped.Any(skip => skip.Id == $"job:{job.Id}" && skip.Reason == "running"));
+            Assert.AreEqual(SnapshotJobStatus.Running, host.Service.GetStatus(job.Id)?.Job.Status);
+        }
+        host.ReleaseWriter();
+        await host.QuiesceAsync();
+        var settled = host.Service.GetStatus(job.Id)!.Job;
+        Assert.AreEqual(includeRunning ? SnapshotJobStatus.Cancelled : SnapshotJobStatus.Complete, settled.Status);
+        Assert.AreEqual(!includeRunning, settled.SnapshotId.HasValue);
+        Assert.AreEqual(includeRunning ? "commit-B" : "running-feature", await host.ResolveCommitAsync("feature"));
+        Assert.AreEqual(1, host.Worker.Calls);
+    }
+
+    [TestMethod]
+    public async Task QueueList_CombinesDurableSourcesAndFiltersEntries()
+    {
+        await using var host = await Harness.StartAsync(remoteDefaults: new Harness.ConfirmingRemote(), seedBranches: true, seedDefaultBranch: "trunk");
+        await host.HoldWriterAsync(suppressBranchUpdate: true);
+        using var advance = await host.EnsureAsync(Ensure("listed-advance", "feature", "commit-B"), wait: false);
+        using var noAdvance = await host.EnsureAsync(
+            Ensure("listed-none", "feature") with { BranchUpdate = BranchUpdateMode.None }, wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, advance.StatusCode);
+        Assert.AreEqual(HttpStatusCode.Accepted, noAdvance.StatusCode);
+        var registered = host.RegisterUnstartedJob(Ensure("listed-job"));
+
+        var all = await host.ListQueueAsync();
+        Assert.AreEqual(1, all.Entries.Count(entry => entry.JobId == host.BlockerJobId && entry.State == "running"));
+        var repository = await host.ListQueueAsync(Repo);
+        Assert.IsTrue(repository.Entries.All(entry => entry.Repository !=
+            all.Entries.Single(item => item.JobId == host.BlockerJobId).Repository));
+        var feature = await host.ListQueueAsync(Repo, "feature");
+        Assert.IsTrue(feature.Entries.All(entry => entry.Branch == "feature"));
+        var moving = feature.Entries.Single(entry => entry.Commit == "listed-advance");
+        Assert.AreEqual("ensure", moving.Kind);
+        Assert.IsNotNull(moving.AdmissionId);
+        var stationary = feature.Entries.Single(entry => entry.Commit == "listed-none");
+        Assert.AreEqual("ensure", stationary.Kind);
+        Assert.AreEqual(BranchUpdateMode.None, stationary.BranchUpdate);
+        Assert.IsNull(stationary.AdmissionId);
+        var trunk = await host.ListQueueAsync(Repo, "trunk");
+        var job = trunk.Entries.Single();
+        Assert.AreEqual(registered.Id, job.JobId);
+        Assert.AreEqual("job", job.Kind);
+        Assert.AreEqual("expedited", job.Lane);
+        Assert.AreEqual(SnapshotJobStatus.Queued, job.State);
+        Assert.AreEqual(feature.Total + trunk.Total, repository.Total);
+        Assert.AreEqual(repository.Total + 1, all.Total);
     }
 
     private static EnsureSnapshotRequest Ensure(string commit, string? branch = null, string? expected = null) => new()
@@ -1039,7 +1242,7 @@ public class QueuedControlWriteHttpTests
 
         public static async Task<Harness> StartAsync(
             ManualClock? clock = null, IRemoteDefaultBranchResolver? remoteDefaults = null, bool recordWorkerCommit = false,
-            string? terminalStatus = null, string[]? publishedCommits = null)
+            string? terminalStatus = null, string[]? publishedCommits = null, bool seedBranches = false, bool advanceWorkerBranch = false, string seedDefaultBranch = "main")
         {
             var dbPath = ServiceTestFixtures.NewDbPath();
             var db = new IndexDatabase(dbPath);
@@ -1047,13 +1250,39 @@ public class QueuedControlWriteHttpTests
             foreach (var commit in new[] { "commit-A", "commit-B", "commit-C", "commit-D" }.Concat(publishedCommits ?? []))
                 ServiceTestFixtures.PublishComplete(db, Ensure(commit), recordCommit: true);
 
+            if (seedBranches)
+            {
+                var snapshots = new SnapshotStore(db.GetConnection());
+                var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var repository = snapshots.GetRepositoryId(Repo)!.Value;
+                foreach (var (commit, branch, isDefault) in new[] { ("commit-A", seedDefaultBranch, true), ("commit-B", "feature", false) })
+                {
+                    var id = snapshots.EnsureBranch(repository, branch, isDefault, now);
+                    snapshots.SetBranchPointer(id, snapshots.GetByIdentityHash(Ensure(commit).ToIdentity().Hash)!.Id, now);
+                }
+            }
+
             var options = ServiceTestFixtures.NewOptions(dbPath, controlToken: ControlToken) with { ControlWriteWait = Bound };
             Func<FakeSnapshotWorker, EnsureSnapshotRequest, SnapshotWorkResult>? produce = terminalStatus switch
             {
                 SnapshotJobStatus.Failed => (_, _) => SnapshotWorkResult.Failed("test failure"),
                 SnapshotJobStatus.Unsupported => (_, _) => SnapshotWorkResult.Unsupported("test unsupported"),
-                _ when recordWorkerCommit => (self, request) => SnapshotWorkResult.Complete(
-                    ServiceTestFixtures.PublishComplete(self.Database, request, recordCommit: true)),
+                _ when recordWorkerCommit => (self, request) =>
+                {
+                    var snapshot = ServiceTestFixtures.PublishComplete(self.Database, request, recordCommit: true);
+                    if (advanceWorkerBranch && !request.SuppressesBranchUpdate && request.BranchName is { } branch)
+                    {
+                        var store = new SnapshotStore(self.Database.GetConnection());
+                        var repository = store.GetRepositoryId(request.RepositoryRemoteUrl)!.Value;
+                        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        var id = store.GetBranchId(repository, branch) ?? store.EnsureBranch(repository, branch, false, now);
+                        if (request.ExpectedHeadCommit is { } expected)
+                            store.AdvanceBranchPointerIfHeadMatches(id, snapshot, expected, now);
+                        else
+                            store.SetBranchPointer(id, snapshot, now);
+                    }
+                    return SnapshotWorkResult.Complete(snapshot);
+                },
                 _ => null
             };
             var worker = new FakeSnapshotWorker(db, produce) { UseGate = true };
@@ -1086,10 +1315,15 @@ public class QueuedControlWriteHttpTests
         }
 
         // Starts a production of another repository and leaves it holding the single writer until ReleaseWriter.
-        public async Task HoldWriterAsync()
+        public async Task HoldWriterAsync(bool suppressBranchUpdate = false)
         {
             var response = await EnsureAsync(
-                new EnsureSnapshotRequest { RepositoryRemoteUrl = BlockerRepo, CommitSha = "blocker-1" }, wait: false);
+                new EnsureSnapshotRequest
+                {
+                    RepositoryRemoteUrl = BlockerRepo,
+                    CommitSha = "blocker-1",
+                    BranchUpdate = suppressBranchUpdate ? BranchUpdateMode.None : null
+                }, wait: false);
             Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode);
             using (var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
                 BlockerJobId = json.RootElement.GetProperty("job_id").GetInt64();
@@ -1204,6 +1438,27 @@ public class QueuedControlWriteHttpTests
             PostJsonAsync("/control/queue/cancel",
                 JsonSerializer.Serialize(request, ServiceJson.Options), cancellationToken);
 
+        public SnapshotJobRow RegisterUnstartedJob(EnsureSnapshotRequest request)
+        {
+            using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = DbPath,
+                Pooling = false
+            }.ToString());
+            connection.Open();
+            return new SnapshotJobStore(connection).EnsureJob(
+                request.ToIdentity().Hash, request.RepositoryRemoteUrl, request.CommitSha!, request.BranchName).job;
+        }
+
+        public async Task<QueueListResult> ListQueueAsync(string? repository = null, string? branch = null)
+        {
+            using var response = await GetAsync(
+                $"/control/queue?repository={Uri.EscapeDataString(repository ?? "")}&branch={Uri.EscapeDataString(branch ?? "")}")
+                .WaitAsync(Answered);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            return JsonSerializer.Deserialize<QueueListResult>(await response.Content.ReadAsStringAsync(), ServiceJson.Options)!;
+        }
+
         public async Task<JsonElement?> StatusAsync(long jobId)
         {
             var response = await GetAsync($"/control/status/{jobId}");
@@ -1264,6 +1519,8 @@ public class QueuedControlWriteHttpTests
 
         public sealed class ConfirmingRemote : IRemoteDefaultBranchResolver, IRemoteBranchHeadResolver
         {
+            public string Head { get; set; } = "refresh-head";
+
             public RemoteBranchHeadObservation? ObserveBranchHead(
                 string repositoryRemoteUrl, string branch, CancellationToken cancellationToken = default) =>
                 ResolveBranchHead(repositoryRemoteUrl, branch, cancellationToken) is { } observed && !string.IsNullOrWhiteSpace(observed)
@@ -1276,9 +1533,9 @@ public class QueuedControlWriteHttpTests
             public string? ResolveDefaultBranch(string repositoryRemoteUrl) => "main";
 
             public string? ResolveBranchHead(
-                string repositoryRemoteUrl, string branch, CancellationToken cancellationToken = default) => "refresh-head";
+                string repositoryRemoteUrl, string branch, CancellationToken cancellationToken = default) => Head;
             public RemoteBranchStateObservation? ObserveBranchState(
-                string repositoryRemoteUrl, string branch, CancellationToken cancellationToken = default) => new("main", "refresh-head");
+                string repositoryRemoteUrl, string branch, CancellationToken cancellationToken = default) => new("main", Head);
         }
     }
 }

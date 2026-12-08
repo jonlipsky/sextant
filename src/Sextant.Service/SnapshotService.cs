@@ -85,9 +85,6 @@ public sealed partial class SnapshotService : IDisposable
     // Replay must finish admitting the durable queue before its first turn inspects linked successors.
     private readonly TaskCompletionSource _replayAdmissions = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Dictionary<string, InFlightProduction> _inFlight = new(StringComparer.Ordinal);
-    private readonly HashSet<long> _cancelledQueuedEnsures = [];
-    private readonly HashSet<string> _cancelledAdmissions = new(StringComparer.Ordinal);
-    private readonly HashSet<long> _cancelledJobIds = [];
     private readonly HashSet<Task> _operations = [];
     private volatile bool _leaseReleased;
     private volatile bool _disposed;
@@ -780,6 +777,10 @@ public sealed partial class SnapshotService : IDisposable
         if (request.BranchGuardProblem() is { } problem)
             throw new ArgumentException($"The ensure request's branch guards are invalid ({problem}).", nameof(request));
         // The remote-default lookup (issue #199) is not part of the identity, so the hash is known before that lookup runs.
+        if (string.IsNullOrWhiteSpace(request.BranchName) && !request.SuppressesBranchUpdate &&
+            ReadCatalog(conn => CatalogDefaultBranch(conn, request.RepositoryRemoteUrl)) is { } defaultBranch)
+            request = request with { BranchName = defaultBranch };
+
         var pinned = PinEnsureRepositorySpelling(request);
         request = pinned.Request;
         var repositoryKey = pinned.RepositoryKey;
@@ -888,7 +889,7 @@ public sealed partial class SnapshotService : IDisposable
                 : () => _metrics.RecordQueuedEnsureAdmission(admittedSeq, hash, expedited, admittedAt);
             ProgressForTesting?.Invoke();
             if (!persist)
-                admission = Task.FromResult(new EnsureAdmissionOutcome(seq, candidateAdmissionId));
+                admission = Task.FromResult(new EnsureAdmissionOutcome(seq, candidateAdmissionId, HasDurableRow: replaySeq is not null));
             else if (replaySeq is not null)
                 // A replayed queued ensure is started only by its owner, after its admission committed.
                 admission = Task.FromResult(new EnsureAdmissionOutcome(seq, null));
@@ -932,7 +933,7 @@ public sealed partial class SnapshotService : IDisposable
                 }
                 try
                 {
-                    var result = await RunEnsureAsync(request, hash, principal, accepted, turn, ticket, admittedSeq).ConfigureAwait(false);
+                    var result = await RunEnsureAsync(request, hash, principal, accepted, turn, ticket, admittedSeq, admitted.HasDurableRow).ConfigureAwait(false);
                     if (!SnapshotJobStatus.IsSettled(result.Status) && !_lifetime.IsCancellationRequested && !LeaseLost)
                         DeferQueuedEnsure(admittedSeq, $"ensure_{result.Status}");
                     return result;
@@ -1151,7 +1152,9 @@ public sealed partial class SnapshotService : IDisposable
         {
             var snapshots = new SnapshotStore(conn);
             return snapshots.GetRepositoryId(request.RepositoryRemoteUrl) is long repository
-                && snapshots.GetBranch(repository, request.BranchName ?? "main") is { IsDefault: true };
+                && (string.IsNullOrWhiteSpace(request.BranchName)
+                    ? snapshots.GetDefaultBranchId(repository) is not null
+                    : snapshots.GetBranch(repository, request.BranchName) is { IsDefault: true });
         }));
 
     private static bool IsAutomaticDefaultRepair(EnsureSnapshotRequest request, AuditCaller principal) =>
@@ -1269,13 +1272,13 @@ public sealed partial class SnapshotService : IDisposable
 
     private async Task<EnsureSnapshotResult> RunEnsureAsync(
         EnsureSnapshotRequest request, string hash, AuditCaller principal,
-        TaskCompletionSource<EnsureSnapshotResult> accepted, Task? turn, AdvanceTicket? ticket, long seq)
+        TaskCompletionSource<EnsureSnapshotResult> accepted, Task? turn, AdvanceTicket? ticket, long seq, bool hasDurableRow)
     {
         using var activity = ServiceTelemetry.Source.StartActivity("ensure_snapshot");
         activity?.SetTag("sextant.repository", request.RepositoryRemoteUrl);
         activity?.SetTag("sextant.commit", request.CommitSha);
 
-        var result = await EnsureSnapshotCoreAsync(request, hash, principal, accepted, turn, ticket, seq).ConfigureAwait(false);
+        var result = await EnsureSnapshotCoreAsync(request, hash, principal, accepted, turn, ticket, seq, hasDurableRow).ConfigureAwait(false);
         if (NeedsBranchConvergence(request))
         {
             var admissionId = ReadCatalog(conn => new BranchIntentStore(conn).GetByQueuedEnsureId(seq)?.AdmissionId);
@@ -1395,7 +1398,7 @@ public sealed partial class SnapshotService : IDisposable
     // a shared, service-owned production per identity, which runs on the turn of the ensure that started it.
     private async Task<EnsureSnapshotResult> EnsureSnapshotCoreAsync(
         EnsureSnapshotRequest request, string hash, AuditCaller principal,
-        TaskCompletionSource<EnsureSnapshotResult> accepted, Task? turn, AdvanceTicket? ticket, long seq)
+        TaskCompletionSource<EnsureSnapshotResult> accepted, Task? turn, AdvanceTicket? ticket, long seq, bool hasDurableRow)
     {
         var granted = false;
         try
@@ -1470,13 +1473,11 @@ public sealed partial class SnapshotService : IDisposable
                 return CoalescedEnsureResult(replaced, hash);
 
             // Issue #448: cancellation is checked again at this writer turn, after all earlier queue state has had
-            // its chance to change it. A durable row or intent absence, or a concrete in-memory seq/admission id,
-            // cancels before job registration and before the worker is called.
-            if (QueuedEnsureWasCancelled(seq, hash, request, ensureIntent))
+            // its chance to change it. The durable row and intent determine whether to register a job.
+            if (hasDurableRow && QueuedEnsureWasCancelled(seq, ensureIntent))
             {
-                var cancelled = CancelQueuedEnsureAtTurn(seq, hash, request, ensureIntent);
+                var cancelled = CancelledQueuedEnsureResult(hash, ensureIntent);
                 accepted.TrySetResult(cancelled);
-                DeleteSettledQueuedEnsureLocked(seq, cancelled);
                 return cancelled;
             }
 
@@ -1555,7 +1556,7 @@ public sealed partial class SnapshotService : IDisposable
             // Shutdown began: the job stays durably queued for the next instance to produce.
             ThrowIfStopping();
 
-            var production = StartProduction(request, hash, job.Id, existed, principal, seq, isRefresh: false);
+            var production = StartProduction(request, hash, job.Id, existed, principal, seq, isRefresh: false, hasDurableRow);
             return await production.ConfigureAwait(false);
         }
     }
@@ -1642,7 +1643,7 @@ public sealed partial class SnapshotService : IDisposable
     // none can be in flight while the caller holds the gate.
     private Task<EnsureSnapshotResult> StartProduction(
         EnsureSnapshotRequest request, string hash, long jobId, bool existed, AuditCaller principal, long? seq,
-        bool isRefresh)
+        bool isRefresh, bool hasDurableRow = false)
     {
         lock (_inFlightLock)
         {
@@ -1651,9 +1652,9 @@ public sealed partial class SnapshotService : IDisposable
                     "An identity's production was in flight while another ensure held the write gate; productions must hold it for their whole run.");
 
             // Registered under the lock BEFORE the production can deregister itself (it takes the same lock).
-            var entry = new InFlightProduction(jobId, _lifetime.Token);
+            var entry = new InFlightProduction(jobId, _lifetime.Token, seq);
             entry.Production = Task.Run(
-                () => RunProductionAsync(request, hash, jobId, existed, principal, entry, seq, isRefresh), CancellationToken.None);
+                () => RunProductionAsync(request, hash, jobId, existed, principal, entry, seq, isRefresh, hasDurableRow), CancellationToken.None);
             _inFlight[hash] = entry;
             // After the production Task completed (not from inside its frame, which still roots the job's state) and,
             // issue #273, after the turn that started it released the writer: that ensure or refresh turn records its
@@ -1695,7 +1696,7 @@ public sealed partial class SnapshotService : IDisposable
     // needs the gate) never attaches to this already-finished production.
     private async Task<EnsureSnapshotResult> RunProductionAsync(
         EnsureSnapshotRequest request, string hash, long jobId, bool existed, AuditCaller principal, InFlightProduction entry,
-        long? seq, bool isRefresh)
+        long? seq, bool isRefresh, bool hasDurableRow)
     {
         try
         {
@@ -1703,8 +1704,10 @@ public sealed partial class SnapshotService : IDisposable
             var workRequest = IsAutomaticDefaultRepair(request, principal) || isRefresh
                 ? request with { BranchUpdate = "none" }
                 : request;
-            var produced = await ProduceLockedAsync(workRequest, hash, jobId, existed, entry.Cancellation.Token).ConfigureAwait(false);
-            var (result, refusal) = isRefresh || !NeedsBranchConvergence(request)
+            var produced = await ProduceLockedAsync(workRequest, hash, jobId, existed, entry.Cancellation.Token,
+                hasDurableRow ? seq : null).ConfigureAwait(false);
+            var (result, refusal) = isRefresh || !NeedsBranchConvergence(request) ||
+                produced.Status == SnapshotJobStatus.Cancelled
                 ? (produced, null)
                 : await RepairVerifiedDefaultHeadAsync(request, produced).ConfigureAwait(false);
             RecordEnsureAuditLocked(request, result, principal, refusal);
@@ -1718,7 +1721,6 @@ public sealed partial class SnapshotService : IDisposable
             {
                 if (_inFlight.TryGetValue(hash, out var current) && ReferenceEquals(current, entry))
                     _inFlight.Remove(hash);
-                _cancelledJobIds.Remove(jobId);
             }
             entry.Cancellation.Dispose();
         }
@@ -1743,12 +1745,14 @@ public sealed partial class SnapshotService : IDisposable
 
     // The production critical section. The caller holds the write gate (and has checked the lease).
     private async Task<EnsureSnapshotResult> ProduceLockedAsync(
-        EnsureSnapshotRequest request, string hash, long jobId, bool existed, CancellationToken productionCancellation)
+        EnsureSnapshotRequest request, string hash, long jobId, bool existed, CancellationToken productionCancellation, long? queuedSequence)
     {
         var jobs = new SnapshotJobStore(_conn);
         var snapshots = new SnapshotStore(_conn);
 
         var current = jobs.GetJob(jobId)!;
+        if (queuedSequence is long seq && ReadQueuedRow(_conn, seq) is null)
+            return CancelledQueuedEnsureResult(hash, null);
         if (SnapshotJobStatus.IsTerminal(current.Status) && TerminalResultUsable(current, hash, snapshots, jobs))
         {
             var terminalAdvanced = AdvanceOrAttachBranchPointer(request, current.SnapshotId);
@@ -1798,7 +1802,8 @@ public sealed partial class SnapshotService : IDisposable
         if (SnapshotJobStatus.IsSettled(current.Status))
             jobs.Requeue(jobId);
 
-        jobs.MarkRunning(jobId, _lease.OwnerToken);
+        if (!jobs.MarkRunning(jobId, _lease.OwnerToken, queuedSequence))
+            return CancelledQueuedEnsureResult(hash, null);
 
         // Issue #125: on the LAST attempt the bound allows, tell the worker so a clone-mode checkout degrades
         // a persistently-transient SUBMODULE failure to partial coverage instead of failing the whole job.
@@ -1820,7 +1825,7 @@ public sealed partial class SnapshotService : IDisposable
             // disconnects or times out must not throw away a long index run. Only shutdown cancels it.
             result = await ContinueOffWorkerStack(_worker.ProduceAsync(workRequest, hash, scratch, productionCancellation)).ConfigureAwait(false);
         }
-        catch (Exception ex) when (!LeaseLost && productionCancellation.IsCancellationRequested
+        catch (Exception) when (!LeaseLost && productionCancellation.IsCancellationRequested
                                    && !_lifetime.IsCancellationRequested)
         {
             jobs.MarkResult(jobId, SnapshotJobStatus.Cancelled, null, "cancelled by queue control");
@@ -2652,9 +2657,6 @@ public sealed partial class SnapshotService : IDisposable
     {
         if (reserved is null)
             return null;
-        var cancelled = false;
-        lock (_inFlightLock)
-            cancelled = _cancelledJobIds.Contains(reserved.Id);
         return new JobStatusResult
         {
             Job = new SnapshotJobRow
@@ -2664,7 +2666,7 @@ public sealed partial class SnapshotService : IDisposable
                 RepositoryUrl = reserved.RepositoryUrl,
                 CommitSha = reserved.CommitSha,
                 BranchName = reserved.BranchName,
-                Status = cancelled ? SnapshotJobStatus.Cancelled : SnapshotJobStatus.Queued,
+                Status = SnapshotJobStatus.Queued,
                 CreatedAt = reserved.CreatedAt,
                 UpdatedAt = reserved.CreatedAt
             },
@@ -2846,7 +2848,11 @@ public sealed partial class SnapshotService : IDisposable
             }
         }
         var result = await retire.ConfigureAwait(false);
-        return result with { AdmissionId = result.AdmissionId ?? entry.AdmissionId };
+        return result with
+        {
+            AdmissionId = _remoteDefaults is { HasBranchHeadResolver: true }
+                ? result.AdmissionId ?? entry.AdmissionId : null
+        };
     }
 
     // Admits one retirement as a service-owned operation on its own write-gate turn (issue #158), or coalesces it into
@@ -2858,8 +2864,8 @@ public sealed partial class SnapshotService : IDisposable
         RetireBranchRequest request, AuditCaller principal, IdleRetireGuard? idle = null) =>
         StartRetireEntry(request, principal, idle).Retire;
 
-    private bool NeedsBranchConvergenceForRetire() =>
-        _remoteDefaults is { HasBranchHeadResolver: true };
+    private bool NeedsDurableRetireAdmission(IdleRetireGuard? idle) =>
+        idle is null or { Upstream: true } || _remoteDefaults is { HasBranchHeadResolver: true };
 
     private PendingRetire StartRetireEntry(
         RetireBranchRequest request, AuditCaller principal, IdleRetireGuard? idle = null, long? existingIntentId = null)
@@ -2867,7 +2873,7 @@ public sealed partial class SnapshotService : IDisposable
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrEmpty(request.Repository);
         ArgumentException.ThrowIfNullOrEmpty(request.Branch);
-        var admissionId = existingIntentId is null && NeedsBranchConvergenceForRetire()
+        var admissionId = existingIntentId is null && NeedsDurableRetireAdmission(idle)
             ? Guid.NewGuid().ToString("N")
             : null;
         PendingRetire entry;
@@ -2886,7 +2892,7 @@ public sealed partial class SnapshotService : IDisposable
                 entry.IntentAdmission = Task.FromResult(existing);
                 _liveIntentRuns.Add(existing);
             }
-            else if (NeedsBranchConvergenceForRetire())
+            else if (NeedsDurableRetireAdmission(idle))
                 entry.IntentAdmission = Task.Run(async () =>
                 {
                     var intent = GrantWrite(conn =>
@@ -2915,7 +2921,8 @@ public sealed partial class SnapshotService : IDisposable
                         var headMatches = branch is not null
                             && (request.ExpectedHeadCommit is null
                                 || snapshotsStore.BranchHeadMatches(branch.Id, request.ExpectedHeadCommit));
-                        if (!isDefault && (branch is not null ? headMatches : request.ExpectedHeadCommit is null))
+                        if (idle is null or { Upstream: true } && !isDefault &&
+                            (branch is not null ? headMatches : request.ExpectedHeadCommit is null))
                         {
                             var filter = new QueueCancelFilter(
                                 request.Repository, request.Branch, null, null, admitted.Id, now,
@@ -2932,6 +2939,7 @@ public sealed partial class SnapshotService : IDisposable
                     if (idle is { Upstream: true })
                         AfterUpstreamDeleteIntentAdmissionForTesting?.Invoke();
                     AfterRetireAdmissionCommitForTesting?.Invoke();
+                    WakeCancelledQueueWork();
                     WakeBranchIntent(intent.RepositoryId, intent.Branch);
                     return intent.Id;
                 }, CancellationToken.None);
@@ -3113,7 +3121,7 @@ public sealed partial class SnapshotService : IDisposable
                     return new RetireBranchResult { Retired = intent.Outcome is "retired" or "deleted" };
                 }
             }
-            else if (intentId is null && NeedsBranchConvergenceForRetire())
+            else if (intentId is null && NeedsDurableRetireAdmission(idle))
             {
                 intent = intents.Admit(
                     repositoryId, request.Branch, intentKind, null, null,
@@ -3200,7 +3208,7 @@ public sealed partial class SnapshotService : IDisposable
             ExecRaw("ROLLBACK;");
             throw;
         }
-        if (intentId is > 0 || NeedsBranchConvergenceForRetire())
+        if (intentId is > 0 || NeedsDurableRetireAdmission(idle))
             WakeBranchIntent(snapshots.GetRepositoryId(request.Repository)!.Value, request.Branch);
         SchedulePendingRefreshes();
         return result with { AdmissionId = intentAdmissionId };
@@ -4449,9 +4457,10 @@ public sealed partial class SnapshotService : IDisposable
 
     // One identity's in-flight production (issue #148). Production is assigned under _inFlightLock before the
     // entry is published to the registry, so readers (who take the same lock) always see it set.
-    private sealed class InFlightProduction(long jobId, CancellationToken lifetime)
+    private sealed class InFlightProduction(long jobId, CancellationToken lifetime, long? queuedSequence)
     {
         public long JobId { get; } = jobId;
+        public long? QueuedSequence { get; } = queuedSequence;
         public CancellationTokenSource Cancellation { get; } = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         public Task<EnsureSnapshotResult> Production { get; set; } = null!;
     }

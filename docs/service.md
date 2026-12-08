@@ -2125,10 +2125,10 @@ When the retire guard passes, its admission transaction uses the same cancellati
 `POST /control/queue/cancel` to enumerate and settle concrete branch work admitted before the retire/delete. Pending
 ensure/refresh intents become `cancelled` or `superseded_by_retire`, durable queued ensures are deleted,
 unstarted snapshot jobs become `cancelled`, and `branch_update: none` ensures with no intent are included.
-The recorded ids are sequence/admission/job ids only: no repository, branch or identity-key set can affect a later
-admission. The settlement is committed durably on an independent catalog `BEGIN IMMEDIATE` connection, rather than
-waiting for the normal writer gate, and each concrete id is released when it settles or finishes. Every queued
-ensure/refresh checks its concrete seq/admission id at its own turn and never registers or produces if cancelled.
+Cancellation settles the matching sequence, admission and job IDs in a catalog `BEGIN IMMEDIATE` transaction
+independent of the writer gate. When a cancelled ensure had a reserved job ID, the transaction records its
+cancelled job row so status polling works after restart. Queued ensures and refreshes consult the catalog
+at their writer turn before producing.
 Running work is not interrupted; the retirement waits behind it and then applies. A CAS mismatch or default-branch
 refusal cancels nothing. A later push or ensure of the same branch or commit is re-admitted normally.
 
