@@ -360,21 +360,27 @@ public sealed partial class SnapshotService
                     !admittedMatches || !intentMatches)
                     continue;
 
+                matchingHashes.Add(row.Hash);
                 lock (_inFlightLock)
                 {
                     if (_inFlight.TryGetValue(row.Hash, out var active) && active.QueuedSequence == row.Seq &&
                         jobs.GetJob(active.JobId)?.Status == SnapshotJobStatus.Running)
                         continue;
                 }
-                matchingHashes.Add(row.Hash);
                 using var delete = conn.CreateCommand();
                 delete.CommandText = "DELETE FROM queued_ensures WHERE seq = @seq;";
                 delete.Parameters.AddWithValue("@seq", row.Seq);
                 delete.ExecuteNonQuery();
                 if (intent is not null)
                     intents.Settle(intent.Id, filter.Outcome, now);
-                if (intent?.AdmissionId is not null)
-                    refreshes.DeleteUnclaimed(intent.AdmissionId);
+                if (intent?.FollowingRefreshId is long followingId &&
+                    intents.Get(followingId)?.AdmissionId is { } followingAdmission &&
+                    refreshes.DeleteUnclaimed(followingAdmission) &&
+                    intents.Settle(followingId, filter.Outcome, now))
+                {
+                    counts["refresh"] = counts.GetValueOrDefault("refresh") + 1;
+                    cancelled.Add($"intent:{followingId}");
+                }
                 var job = jobs.GetJobByIdentity(row.Hash);
                 if (HasQueuedIdentity(conn, row.Hash))
                 {

@@ -871,41 +871,39 @@ public class QueuedControlWriteHttpTests
     }
 
     [TestMethod]
-    public async Task QueueCancel_ByAdmissionAndJob_FiltersAllTables()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task QueueCancel_ByAdmissionAndJob_FiltersAllTables(bool byAdmission)
     {
-        await using var host = await Harness.StartAsync();
-        await host.HoldWriterAsync();
-        using var admitted = await EnsureQueuedAsync(host, new ManualClock(), Ensure("cancel-by-id", "feature"));
+        await using var host = await Harness.StartAsync(remoteDefaults: new Harness.ConfirmingRemote(), seedBranches: true);
+        await host.HoldWriterAsync(suppressBranchUpdate: true);
+        var target = Ensure("cancel-by-id", "feature", "commit-B");
+        using var admitted = await host.EnsureAsync(target, wait: false);
         Assert.AreEqual(HttpStatusCode.Accepted, admitted.StatusCode);
-        long jobId;
-        string admissionId;
-        using (var body = JsonDocument.Parse(await admitted.Content.ReadAsStringAsync()))
-        {
-            jobId = body.RootElement.GetProperty("job_id").GetInt64();
-            admissionId = body.RootElement.TryGetProperty("admission_id", out var admission)
-                ? admission.GetString()!
-                : "";
-        }
+        using var body = JsonDocument.Parse(await admitted.Content.ReadAsStringAsync());
+        var jobId = body.RootElement.GetProperty("job_id").GetInt64();
+        var admissionId = body.RootElement.GetProperty("admission_id").GetString()!;
+        var other = Ensure("keep-this-work", "other") with { BranchUpdate = BranchUpdateMode.None };
+        using var unrelated = await host.EnsureAsync(other, wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, unrelated.StatusCode);
 
-        if (!string.IsNullOrEmpty(admissionId))
-        {
-            using var byAdmission = await host.CancelAsync(new QueueCancelRequest
-            {
-                Repository = Repo,
-                AdmissionId = admissionId
-            }).WaitAsync(Answered);
-            Assert.AreEqual(HttpStatusCode.OK, byAdmission.StatusCode);
-        }
-        using var byJob = await host.CancelAsync(new QueueCancelRequest
+        using var cancel = await host.CancelAsync(new QueueCancelRequest
         {
             Repository = Repo,
-            JobId = jobId
+            AdmissionId = byAdmission ? admissionId : null,
+            JobId = byAdmission ? null : jobId
         }).WaitAsync(Answered);
-        Assert.AreEqual(HttpStatusCode.OK, byJob.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, cancel.StatusCode);
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, host.Service.GetStatus(jobId)?.Job.Status);
+        Assert.AreEqual(SnapshotJobStatus.Cancelled,
+            (await host.AdmissionStatusAsync(admissionId)).GetProperty("status").GetString());
+        Assert.AreEqual(0L, (await host.ListQueueAsync(Repo, "feature")).Total);
+        Assert.AreEqual(1L, (await host.ListQueueAsync(Repo, "other")).Total);
 
         host.ReleaseWriter();
-        await WaitUntilAsync(() => Task.FromResult(host.OpenWorkCount == 0));
-        Assert.AreEqual(1, host.Worker.Calls);
+        await host.QuiesceAsync();
+        Assert.AreEqual(SnapshotJobStatus.Complete, host.Service.GetStatusByIdentity(other.ToIdentity().Hash)?.Job.Status);
+        Assert.AreEqual(2, host.Worker.Calls);
     }
 
     [TestMethod]
