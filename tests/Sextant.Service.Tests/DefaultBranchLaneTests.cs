@@ -6,7 +6,7 @@ namespace Sextant.Service.Tests;
 /// <summary>
 /// Issue #403: the write gate was one FIFO queue shared by every production, so a push to a default branch waited behind
 /// every feature-branch build admitted before it (hours when feature branches queue up). An ensure that claims the default
-/// branch now takes an expedited FIFO lane, including requests that omit the default-branch flag.
+/// branch now takes an expedited lane, including requests that omit the default-branch flag.
 /// </summary>
 [TestClass]
 public class DefaultBranchLaneTests
@@ -164,6 +164,65 @@ public class DefaultBranchLaneTests
         await Task.WhenAll(hold, f1, none).WaitAsync(Settle);
 
         CollectionAssert.AreEqual(new[] { "hold", "feature-1", "historical" }, _produced.ToArray());
+    }
+
+    [TestMethod]
+    public async Task DefaultEnsuresRotateAcrossRepositoriesAndKeepEachRepositoryInOrder()
+    {
+        const string quietRepo = "https://github.com/acme/quiet";
+        await _service.WriteGateForTesting.WaitAsync();
+        Task<EnsureSnapshotResult>[] runs;
+        try
+        {
+            runs =
+            [
+                _service.EnsureSnapshotAsync(Request("busy-1", "main") with { IsDefaultBranch = true }),
+                _service.EnsureSnapshotAsync(Request("busy-2", "main") with { IsDefaultBranch = true }),
+                _service.EnsureSnapshotAsync(Request("quiet-1", "main") with
+                    { IsDefaultBranch = true, RepositoryRemoteUrl = quietRepo }),
+                _service.EnsureSnapshotAsync(Request("busy-3", "main") with { IsDefaultBranch = true })
+            ];
+        }
+        finally
+        {
+            _service.WriteGateForTesting.Release();
+        }
+
+        await Task.WhenAll(runs).WaitAsync(Settle);
+        CollectionAssert.AreEqual(new[] { "busy-1", "quiet-1", "busy-2", "busy-3" }, _produced.ToArray());
+        var waits = _service.CollectMetrics().RepositoryQueueWait;
+        Assert.AreEqual(3L, waits.Single(series => series.Repository == Repo).Count);
+        Assert.AreEqual(1L, waits.Single(series => series.Repository == quietRepo).Count);
+    }
+
+    [TestMethod]
+    public async Task PriorityCanPassAWaitingRepositoryOnceIncludingRefreshesAndNewArrivals()
+    {
+        const string high = "https://github.com/acme/high";
+        const string low = "https://github.com/acme/low";
+        var priorities = ServiceOptions.ParseRepositoryQueuePriorities("""
+            {"https://github.com/Acme/High.git":10}
+            """);
+        var gate = new WriteGate(repositoryPriorities: priorities);
+        await gate.WaitAsync();
+
+        var low1 = gate.WaitAsync(expedited: true, defaultRepository: low);
+        var low2 = gate.WaitAsync(expedited: true, defaultRepository: low);
+        var high1 = gate.WaitAsync(refresh: true, defaultRepository: high);
+        gate.Release();
+        Assert.IsTrue(high1.IsCompletedSuccessfully);
+        Assert.IsFalse(low1.IsCompleted);
+
+        var high2 = gate.WaitAsync(expedited: true, defaultRepository: high);
+        gate.Release();
+        Assert.IsTrue(low1.IsCompletedSuccessfully);
+        Assert.IsFalse(high2.IsCompleted);
+        gate.Release();
+        Assert.IsTrue(high2.IsCompletedSuccessfully);
+        Assert.IsFalse(low2.IsCompleted);
+        gate.Release();
+        Assert.IsTrue(low2.IsCompletedSuccessfully);
+        gate.Release();
     }
 
     private SnapshotWorkResult Produce(FakeSnapshotWorker self, EnsureSnapshotRequest request)

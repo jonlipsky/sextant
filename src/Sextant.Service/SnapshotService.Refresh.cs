@@ -1,3 +1,4 @@
+using Sextant.Service.Grants;
 using Microsoft.Data.Sqlite;
 using Sextant.Core;
 using Sextant.Store;
@@ -224,7 +225,7 @@ public sealed partial class SnapshotService
                 Log($"refresh_turn_armed admission_id={marker.AdmissionId} due_at={marker.NextAttemptAt} " +
                     $"lane={(deferred ? "retry" : "refresh")}");
                 Task? turn = !deferred
-                    ? TakeWriteTurnLocked(out _, ensureAdmission: true, refresh: true)
+                    ? QueueRefreshTurnLocked(marker.RepositoryUrl)
                     : null;
                 var operation = Task.Run(
                     () => RunPendingRefreshAsync(marker.AdmissionId, completion, turn), CancellationToken.None);
@@ -340,7 +341,7 @@ public sealed partial class SnapshotService
                 lock (_inFlightLock)
                     _refreshRetryWakeups.Remove(admissionId);
 
-                turn ??= TakeRefreshTurn();
+                turn ??= TakeRefreshTurn(marker.RepositoryUrl);
                 var granted = false;
                 var claimed = false;
                 // Issue #273 (B1): this turn's claim token. It is live only while the turn runs, so a claim it leaves
@@ -448,7 +449,7 @@ public sealed partial class SnapshotService
                         BranchUpdate = BranchUpdateMode.None
                     };
                     request = PinEnsureRepositorySpelling(request).Request;
-                    var result = await ProduceOrAttachRefreshAsync(request, firstAttempt: marker.Attempts == 0).ConfigureAwait(false);
+                    var result = await ProduceOrAttachRefreshAsync(request, marker).ConfigureAwait(false);
                     if (result.Status is SnapshotJobStatus.Complete or SnapshotJobStatus.Partial)
                     {
                         RemoteBranchStateObservation? observation;
@@ -654,14 +655,18 @@ public sealed partial class SnapshotService
         }
     }
 
-    private Task TakeRefreshTurn()
+    private Task TakeRefreshTurn(string repositoryUrl)
     {
         lock (_inFlightLock)
         {
             ThrowIfStopping();
-            return TakeWriteTurnLocked(out _, ensureAdmission: true, refresh: true);
+            return QueueRefreshTurnLocked(repositoryUrl);
         }
     }
+
+    private Task QueueRefreshTurnLocked(string repositoryUrl) =>
+        TakeWriteTurnLocked(out _, ensureAdmission: true, refresh: true,
+            defaultRepository: RepositoryGrantKey.Of(repositoryUrl));
 
     // Admits a refresh with its own public admission id, replacing eligible pending work at the branch tail. Caller owns
     // the transaction.
@@ -905,7 +910,7 @@ public sealed partial class SnapshotService
         SchedulePendingRefreshes();
     }
 
-    private async Task<EnsureSnapshotResult> ProduceOrAttachRefreshAsync(EnsureSnapshotRequest request, bool firstAttempt)
+    private async Task<EnsureSnapshotResult> ProduceOrAttachRefreshAsync(EnsureSnapshotRequest request, PendingRefresh marker)
     {
         var hash = IdentityHashFor(request);
         var snapshots = new SnapshotStore(_conn);
@@ -944,7 +949,7 @@ public sealed partial class SnapshotService
         // interval (the ensure it follows just ran it); it attaches that result and retries on its own backoff.
         if (jobs.GetJobByIdentity(hash) is { Status: SnapshotJobStatus.Failed or SnapshotJobStatus.Unsupported or SnapshotJobStatus.Cancelled } failed)
         {
-            if (failed.Status == SnapshotJobStatus.Unsupported || (firstAttempt
+            if (failed.Status == SnapshotJobStatus.Unsupported || (marker.Attempts == 0
                 && failed.UpdatedAt > _timeProvider.GetUtcNow().ToUnixTimeMilliseconds() - IntentRetryDelayMilliseconds(0)))
                 return new EnsureSnapshotResult
                 {
@@ -960,7 +965,8 @@ public sealed partial class SnapshotService
             return attached;
         }
 
-        return await StartProduction(request, hash, job.Id, existed, RefreshPolicyCaller, seq: null, isRefresh: true)
+        return await StartProduction(request, hash, job.Id, existed, RefreshPolicyCaller, seq: null, isRefresh: true,
+                refreshAdmittedAt: marker.AdmittedAt)
             .ConfigureAwait(false);
     }
 
