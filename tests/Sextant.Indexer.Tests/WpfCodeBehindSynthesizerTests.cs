@@ -236,7 +236,11 @@ public partial class MainWindow { } }
             </configuration>
             """);
 
-        var restore = BoundedProcess.DotnetRestore(solution, TimeSpan.FromMinutes(2), _root);
+        var restoreInfo = BoundedProcess.CreateDotnetRestoreStartInfo(solution, _root);
+        var restoreLog = Path.Combine(_root, "restore.log");
+        restoreInfo.ArgumentList.Add("-v:n");
+        restoreInfo.ArgumentList.Add($"-flp:logfile={restoreLog};verbosity=normal");
+        var restore = await Task.Run(() => BoundedProcess.Run(restoreInfo, TimeSpan.FromMinutes(2)));
         if (!restore.TimedOut && !restore.Succeeded &&
             (restore.StandardOutput.Contains("NU1301", StringComparison.Ordinal) ||
              restore.StandardError.Contains("NU1301", StringComparison.Ordinal)))
@@ -244,7 +248,11 @@ public partial class MainWindow { } }
             Assert.Inconclusive("nuget.org was unreachable while restoring the Windows Desktop reference pack. " +
                 restore.Describe());
         }
-        Assert.IsTrue(restore.Succeeded, restore.Describe());
+        if (!restore.Succeeded)
+        {
+            var fileLog = File.Exists(restoreLog) ? File.ReadAllText(restoreLog) : "(MSBuild did not create the log)";
+            Assert.Fail($"{restore.Describe()}\n--- MSBuild restore log ---\n{fileLog}");
+        }
 
         var diagnostics = new List<string>();
         using var loadDeadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
