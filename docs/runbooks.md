@@ -144,13 +144,14 @@ refused, or a project shape the indexer does not model).
 4. Running work is retained by default. Add `"include_running":true` only when cooperative cancellation is
    intended; a job shared with another waiter is skipped and reported under `skipped`.
 
-Cancellation is recorded immediately in memory and durably applied on an independent catalog
-`BEGIN IMMEDIATE` connection, before the normal writer turn. It deletes durable replay rows, settles branch
-intents/jobs, and records an audit row with action `cancel`. At its writer turn, an ensure or refresh checks
-the durable/in-memory cancellation again before registering or producing. Retirements and upstream deletes
-cancel admitted-before work in the same independent admission transaction after their CAS/default guards pass;
-CAS mismatches and default-branch refusals cancel nothing. Running work is cooperatively cancelled only with
-`include_running:true`.
+At cancel time, Sextant enumerates the concrete work already admitted: pending/claimed intents by admission id,
+`queued_ensures` rows by sequence, refresh markers by admission id, and snapshot jobs by job id. Repository,
+branch, commit identity and admission/job keys are never retained as sticky cancellation keys. The concrete ids
+are settled durably in an independent catalog `BEGIN IMMEDIATE` transaction, before the normal writer turn, and
+their ids are released as each item settles or finishes. Therefore a later push or ensure of the same repository,
+branch or commit is admitted normally. Shared identities keep their job producing for other waiters. Retirements
+and upstream deletes use the same admission-time enumeration after CAS/default guards pass; CAS mismatches and
+default-branch refusals cancel nothing. Running work is cooperatively cancelled only with `include_running:true`.
 
 ---
 

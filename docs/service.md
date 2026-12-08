@@ -2122,13 +2122,15 @@ single writer:
 4. Otherwise the row is deleted: `200 {"retired":true}`.
 
 When the retire guard passes, its admission transaction uses the same cancellation core as
-`POST /control/queue/cancel` to settle branch work admitted before the retire/delete. Pending
+`POST /control/queue/cancel` to enumerate and settle concrete branch work admitted before the retire/delete. Pending
 ensure/refresh intents become `cancelled` or `superseded_by_retire`, durable queued ensures are deleted,
 unstarted snapshot jobs become `cancelled`, and `branch_update: none` ensures with no intent are included.
-The cancellation is recorded in memory at once and committed durably on an independent catalog
-`BEGIN IMMEDIATE` connection, rather than waiting for the normal writer gate. Every queued ensure/refresh
-checks again at its own turn and never registers or produces if cancelled. Running work is not interrupted;
-the retirement waits behind it and then applies. A CAS mismatch or default-branch refusal cancels nothing.
+The recorded ids are sequence/admission/job ids only: no repository, branch or identity-key set can affect a later
+admission. The settlement is committed durably on an independent catalog `BEGIN IMMEDIATE` connection, rather than
+waiting for the normal writer gate, and each concrete id is released when it settles or finishes. Every queued
+ensure/refresh checks its concrete seq/admission id at its own turn and never registers or produces if cancelled.
+Running work is not interrupted; the retirement waits behind it and then applies. A CAS mismatch or default-branch
+refusal cancels nothing. A later push or ensure of the same branch or commit is re-admitted normally.
 
 Every outcome writes a `retire` audit row in the same transaction. The detail is `retired`, `absent` or
 the refusal reason, scoped to the request's repository. Retire is a service-owned write that takes its turn on

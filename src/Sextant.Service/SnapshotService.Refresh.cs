@@ -269,12 +269,41 @@ public sealed partial class SnapshotService
                 var marker = ReadCatalog(conn => new PendingRefreshStore(conn).GetByAdmissionId(admissionId));
                 if (marker is null)
                 {
+                    var cancellationWasAdmitted = false;
+                    lock (_inFlightLock)
+                        cancellationWasAdmitted = _cancelledAdmissions.Contains(admissionId);
+                    if (!cancellationWasAdmitted)
+                    {
+                        cancellationWasAdmitted = ReadCatalog(conn =>
+                            new BranchIntentStore(conn).GetByAdmissionId(admissionId)
+                                is { State: "settled", Outcome: "cancelled" or "superseded_by_retire" });
+                    }
+                    if (cancellationWasAdmitted)
+                    {
+                        var cancelled = new EnsureSnapshotResult
+                        {
+                            Status = SnapshotJobStatus.Cancelled,
+                            AdmissionId = admissionId,
+                            IdentityHash = ""
+                        };
+                        completion.TrySetResult(cancelled);
+                        lock (_inFlightLock)
+                        {
+                            _cancelledAdmissions.Remove(admissionId);
+                            _refreshCompletions.Remove(admissionId);
+                            _refreshRetryWakeups.Remove(admissionId);
+                        }
+                        return cancelled;
+                    }
                     var finished = ReadCatalog(conn => new PendingRefreshStore(conn).GetCompleted(admissionId))
                         ?? throw new InvalidOperationException($"Pending refresh marker {admissionId} disappeared before completion.");
                     var settled = CompletedRefreshResult(finished);
                     completion.TrySetResult(settled);
                     lock (_inFlightLock)
+                    {
+                        _cancelledAdmissions.Remove(admissionId);
                         _refreshCompletions.Remove(admissionId);
+                    }
                     return settled;
                 }
 
@@ -298,6 +327,7 @@ public sealed partial class SnapshotService
                     completion.TrySetResult(cancelled);
                     lock (_inFlightLock)
                     {
+                        _cancelledAdmissions.Remove(admissionId);
                         _refreshCompletions.Remove(admissionId);
                         _refreshRetryWakeups.Remove(admissionId);
                     }

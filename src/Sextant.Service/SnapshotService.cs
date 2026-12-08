@@ -85,11 +85,8 @@ public sealed partial class SnapshotService : IDisposable
     // Replay must finish admitting the durable queue before its first turn inspects linked successors.
     private readonly TaskCompletionSource _replayAdmissions = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Dictionary<string, InFlightProduction> _inFlight = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _cancelledRepositories = new(StringComparer.Ordinal);
-    private readonly HashSet<(string Repository, string Branch)> _cancelledBranches = [];
     private readonly HashSet<long> _cancelledQueuedEnsures = [];
     private readonly HashSet<string> _cancelledAdmissions = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _cancelledIdentityHashes = new(StringComparer.Ordinal);
     private readonly HashSet<long> _cancelledJobIds = [];
     private readonly HashSet<Task> _operations = [];
     private volatile bool _leaseReleased;
@@ -1473,8 +1470,8 @@ public sealed partial class SnapshotService : IDisposable
                 return CoalescedEnsureResult(replaced, hash);
 
             // Issue #448: cancellation is checked again at this writer turn, after all earlier queue state has had
-            // its chance to change it. A durable row or intent absence, or an in-memory flag, cancels before job
-            // registration and before the worker is called.
+            // its chance to change it. A durable row or intent absence, or a concrete in-memory seq/admission id,
+            // cancels before job registration and before the worker is called.
             if (QueuedEnsureWasCancelled(seq, hash, request, ensureIntent))
             {
                 var cancelled = CancelQueuedEnsureAtTurn(seq, hash, request, ensureIntent);
@@ -1721,6 +1718,7 @@ public sealed partial class SnapshotService : IDisposable
             {
                 if (_inFlight.TryGetValue(hash, out var current) && ReferenceEquals(current, entry))
                     _inFlight.Remove(hash);
+                _cancelledJobIds.Remove(jobId);
             }
             entry.Cancellation.Dispose();
         }
@@ -2656,8 +2654,7 @@ public sealed partial class SnapshotService : IDisposable
             return null;
         var cancelled = false;
         lock (_inFlightLock)
-            cancelled = _cancelledJobIds.Contains(reserved.Id) ||
-                        _cancelledIdentityHashes.Contains(reserved.IdentityHash);
+            cancelled = _cancelledJobIds.Contains(reserved.Id);
         return new JobStatusResult
         {
             Job = new SnapshotJobRow

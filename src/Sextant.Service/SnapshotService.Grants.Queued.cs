@@ -59,6 +59,14 @@ public sealed partial class SnapshotService
             ExecRaw("ROLLBACK;");
             throw;
         }
+        lock (_inFlightLock)
+        {
+            _cancelledQueuedEnsures.Remove(seq);
+            if (result.AdmissionId is not null)
+                _cancelledAdmissions.Remove(result.AdmissionId);
+            if (result.JobId.HasValue)
+                _cancelledJobIds.Remove(result.JobId.Value);
+        }
         if (removed > 0)
         {
             WakeBranchIntentForQueuedEnsure(seq);

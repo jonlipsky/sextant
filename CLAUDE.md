@@ -65,12 +65,15 @@ queued-ensure max age with no effect. Durable intents resume in FIFO order after
 Requests queued before the upgrade are cleared by `035` (pushes are redelivered and callers retry). Replay uses the
 service's current remote-head/locate configuration and stores no mode discriminator.
 Issue `447/448` has one cancellation core for `branch_intents`, `queued_ensures`, `snapshot_jobs` and
-in-process running productions. It records in-memory cancellation immediately and durably settles rows through
-an independent catalog `BEGIN IMMEDIATE` write, so it does not wait behind the writer gate. Every queued ensure
-and refresh re-checks cancellation at its writer turn before registration or production. A retire or upstream
-delete runs the same core at admission after its CAS/default guards pass, cancelling work admitted before it;
-work admitted after it remains queued and may re-create a branch. CAS mismatches and default-branch refusals
-cancel nothing. Running work finishes unless `include_running=true`, and the retire applies after it. Operator
+in-process running productions. Cancellation is concrete-item based: at cancel time it enumerates matching
+in-memory/queued intents and refreshes by admission id/seq, queued rows by seq, and unstarted/running jobs by job
+id. It never retains repository, branch or identity-hash sets, and recorded ids are released when their item
+settles or finishes. Durable settlement uses an independent catalog `BEGIN IMMEDIATE` write, so it does not wait
+behind the writer gate and survives restart. Every queued ensure and refresh re-checks only its concrete
+seq/admission id at its writer turn before registration or production. A retire or upstream delete runs the same
+core at admission after its CAS/default guards pass, cancelling work admitted before it; work admitted after it
+remains queued and may re-create a branch. CAS mismatches and default-branch refusals cancel nothing. Running work
+finishes unless `include_running=true`, and the retire applies after it. Operator
 `GET /control/queue` / `POST /control/queue/cancel` expose and execute the same core. Running jobs require
 `include_running=true`, and a shared identity is not interrupted while another ensure still waits on it.
 

@@ -902,6 +902,92 @@ public class QueuedControlWriteHttpTests
         Assert.AreEqual(1, host.Worker.Calls);
     }
 
+    [TestMethod]
+    public async Task QueueCancel_BranchThenNewPush_IsNotSticky()
+    {
+        await using var host = await Harness.StartAsync();
+        await host.SeedAsync();
+        await host.HoldWriterAsync();
+        using var admitted = await EnsureQueuedAsync(host, new ManualClock(), Ensure("old-feature", "feature"));
+        Assert.AreEqual(HttpStatusCode.Accepted, admitted.StatusCode);
+
+        using var cancel = await host.CancelAsync(new QueueCancelRequest
+        {
+            Repository = Repo,
+            Branch = "feature"
+        }).WaitAsync(Answered);
+        Assert.AreEqual(HttpStatusCode.OK, cancel.StatusCode);
+
+        host.ReleaseWriter();
+        await host.QuiesceAsync();
+        var callsAfterCancel = host.Worker.Calls;
+
+        using var recreated = await host.EnsureAsync(Ensure("new-feature", "feature"), wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, recreated.StatusCode);
+        await host.QuiesceAsync();
+
+        Assert.IsGreaterThan(callsAfterCancel, host.Worker.Calls,
+            "a new push to the same branch must not inherit the old branch cancellation");
+    }
+
+    [TestMethod]
+    public async Task QueueCancel_RepositoryThenNewDefaultEnsure_IsNotSticky()
+    {
+        await using var host = await Harness.StartAsync();
+        await host.SeedAsync();
+        await host.HoldWriterAsync();
+        using var admitted = await EnsureQueuedAsync(host, new ManualClock(), Ensure("old-default"));
+        Assert.AreEqual(HttpStatusCode.Accepted, admitted.StatusCode);
+
+        using var cancel = await host.CancelAsync(new QueueCancelRequest
+        {
+            Repository = Repo
+        }).WaitAsync(Answered);
+        Assert.AreEqual(HttpStatusCode.OK, cancel.StatusCode);
+
+        host.ReleaseWriter();
+        await host.QuiesceAsync();
+        var callsAfterCancel = host.Worker.Calls;
+
+        using var recreated = await host.EnsureAsync(Ensure("new-default"), wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, recreated.StatusCode);
+        await host.QuiesceAsync();
+
+        Assert.IsGreaterThan(callsAfterCancel, host.Worker.Calls,
+            "a later default-branch ensure must not inherit the repository-wide cancellation");
+    }
+
+    [TestMethod]
+    public async Task QueueCancel_SameIdentityLater_IsProducedAgain()
+    {
+        await using var host = await Harness.StartAsync();
+        await host.SeedAsync();
+        await host.HoldWriterAsync();
+        using var admitted = await EnsureQueuedAsync(host, new ManualClock(), Ensure("same-identity", "feature"));
+        Assert.AreEqual(HttpStatusCode.Accepted, admitted.StatusCode);
+        long jobId;
+        using (var body = JsonDocument.Parse(await admitted.Content.ReadAsStringAsync()))
+            jobId = body.RootElement.GetProperty("job_id").GetInt64();
+
+        using var cancel = await host.CancelAsync(new QueueCancelRequest
+        {
+            Repository = Repo,
+            JobId = jobId
+        }).WaitAsync(Answered);
+        Assert.AreEqual(HttpStatusCode.OK, cancel.StatusCode);
+
+        host.ReleaseWriter();
+        await host.QuiesceAsync();
+        var callsAfterCancel = host.Worker.Calls;
+
+        using var recreated = await host.EnsureAsync(Ensure("same-identity", "feature"), wait: false);
+        Assert.AreEqual(HttpStatusCode.Accepted, recreated.StatusCode);
+        await host.QuiesceAsync();
+
+        Assert.IsGreaterThan(callsAfterCancel, host.Worker.Calls,
+            "the same commit must produce again after its cancelled admission");
+    }
+
     private static EnsureSnapshotRequest Ensure(string commit, string? branch = null, string? expected = null) => new()
     {
         RepositoryRemoteUrl = Repo,
