@@ -442,8 +442,9 @@ public static class SolutionLoader
         var ambiguousFileNames = AmbiguousFileNames(declared);
         // A diagnostic may fire before its project is in CurrentSolution, so resolve any typed ProjectId
         // to a path against the FINAL solution here rather than only at event time.
-        var resolvedFailures = ReclassifyTransitiveRestoreWarnings(
-            ResolveFailurePaths(failures, solution), declared, loaded, onDiagnostic);
+        var resolvedPaths = ResolveFailurePaths(failures, solution);
+        solution = RemovePhantomOuterBuilds(solution, loaded, resolvedPaths, onDiagnostic);
+        var resolvedFailures = ReclassifyTransitiveRestoreWarnings(resolvedPaths, declared, loaded, onDiagnostic);
         var attributed = new HashSet<LoadFailure>();
         var result = new List<SkippedProject>(knownSkipped);
         var degraded = new List<DegradedProject>();
@@ -552,6 +553,73 @@ public static class SolutionLoader
             WpfCodeBehindNotes = wpf.Notes,
             Solution = solution
         };
+    }
+
+    // MSBuildWorkspace can emit both the requested inner build and an outer build for the
+    // empty entry in a semicolon-delimited TargetFrameworks property. The outer build has
+    // shared sources but no Compile target and cannot provide a usable compilation.
+    private static Solution RemovePhantomOuterBuilds(
+        Solution solution, Dictionary<string, List<Project>> loaded,
+        List<LoadFailure> failures, Action<string>? onDiagnostic)
+    {
+        var compileFailures = failures.Where(f => f.Message.Contains(
+            "Project does not contain 'Compile' target", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (compileFailures.Length == 0)
+            return solution;
+
+        foreach (var (path, projects) in loaded)
+        {
+            if (projects.Count != 2)
+                continue;
+            var matching = compileFailures.Where(f => f.ProjectPath != null
+                ? string.Equals(f.ProjectPath, path, StringComparison.OrdinalIgnoreCase)
+                : f.ProjectId == null && MentionsName(f.Message, path)).ToArray();
+            if (matching.Length == 0 || ReadExpectedFrameworks(path) is not [var tfm]
+                || !HasBlankTargetFrameworkEntry(path))
+                continue;
+
+            var inner = projects.FirstOrDefault(p => string.Equals(
+                ProjectIdentityFactory.ExtractParentheticalSuffix(p.Name), tfm, StringComparison.OrdinalIgnoreCase)
+                && p.Documents.Any() && p.MetadataReferences.Count > 1);
+            if (inner == null)
+                continue;
+            var outer = projects.Single(p => p.Id != inner.Id);
+            if (ProjectIdentityFactory.ExtractParentheticalSuffix(outer.Name) != null
+                || matching.Any(f => f.ProjectId != null && f.ProjectId != outer.Id))
+                continue;
+
+            foreach (var dependent in solution.Projects.Where(p => p.Id != inner.Id && p.Id != outer.Id))
+            {
+                if (!dependent.ProjectReferences.Any(r => r.ProjectId == outer.Id))
+                    continue;
+                var references = dependent.ProjectReferences.Select(r => r.ProjectId == outer.Id
+                    ? new ProjectReference(inner.Id, r.Aliases, r.EmbedInteropTypes)
+                    : r).Distinct();
+                solution = solution.WithProjectReferences(dependent.Id, references);
+            }
+
+            solution = solution.RemoveProject(outer.Id);
+            projects.Remove(outer);
+            foreach (var failure in matching)
+                failures.Remove(failure);
+            onDiagnostic?.Invoke($"Discarded an empty TargetFrameworks build for '{Path.GetFileName(path)}'; retained '{tfm}'.");
+        }
+
+        return solution;
+    }
+
+    private static bool HasBlankTargetFrameworkEntry(string path)
+    {
+        try
+        {
+            var xml = System.Xml.Linq.XDocument.Load(path);
+            return xml.Descendants().Any(e => e.Name.LocalName == "TargetFrameworks"
+                && e.Value.Contains(';') && e.Value.Split(';').Any(string.IsNullOrWhiteSpace));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException)
+        {
+            return false;
+        }
     }
 
     // A loaded project the solution does not declare (reached through a project reference) replays its own
