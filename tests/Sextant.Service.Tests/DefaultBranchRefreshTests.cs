@@ -1666,7 +1666,7 @@ public sealed class DefaultBranchRefreshTests
     }
 
     [TestMethod]
-    public async Task HeldWriter_ExpeditedRefreshBeforeNormalRetire_RunInAdmissionOrder()
+    public async Task HeldWriter_RetireCancelsEarlierExpeditedRefresh()
     {
         await SeedMainAt("A");
         _remote.BranchHeads["feature"] = "B";
@@ -1679,20 +1679,19 @@ public sealed class DefaultBranchRefreshTests
         var refresh = await _service.BeginEnsureSnapshotAsync(Request("hint", "feature") with { Refresh = true });
         await WaitUntil(() => _service.WriteGateForTesting.ExpeditedWaiters == 1);
         var retire = _service.RetireBranchAsync(new RetireBranchRequest { Repository = Repo, Branch = "feature" });
-        // The retirement waits behind the earlier refresh (its branch head) before it takes a writer turn.
+        // The retirement settles the earlier refresh in its admission transaction.
         await WaitUntil(() => HasRetireIntent("feature"));
         var retireId = LatestRetireIntentId("feature");
         var refreshIntent = IntentByAdmissionId(refresh.AdmissionId!);
         Assert.IsTrue(refreshIntent.Id < retireId);
-        Assert.AreEqual("queued", _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)!.Status,
-            "a later retirement never supersedes the earlier refresh (issue #273, FIFO)");
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)!.Status);
 
         _releaseHold.TrySetResult();
         await holder.WaitAsync(TimeSpan.FromSeconds(20));
-        // The refresh runs first (C), then the retirement removes the branch.
+        // The retirement removes the branch without building C.
         Assert.IsTrue((await retire.WaitAsync(TimeSpan.FromSeconds(20))).Retired);
-        Assert.AreEqual("completed", _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)!.Status);
-        Assert.IsTrue(_built.Contains("C"));
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)!.Status);
+        Assert.IsFalse(_built.Contains("C"));
         await WaitUntil(() => HeadCommit("feature") is null);
         Assert.IsNull(HeadCommit("feature"));
     }
@@ -1711,14 +1710,14 @@ public sealed class DefaultBranchRefreshTests
         var before = await _service.BeginEnsureSnapshotAsync(Request("before", "feature") with { Refresh = true });
         await WaitUntil(() => _service.WriteGateForTesting.ExpeditedWaiters == 1);
         var retire = _service.RetireBranchAsync(new RetireBranchRequest { Repository = Repo, Branch = "feature" });
-        // The retirement waits behind the earlier refresh (its branch head) before it takes a writer turn.
+        // The retirement settles the earlier refresh in its admission transaction.
         await WaitUntil(() => HasRetireIntent("feature"));
         var retireId = LatestRetireIntentId("feature");
-        Assert.AreEqual("queued", _service.GetRefreshAdmissionStatus(before.AdmissionId!)!.Status);
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, _service.GetRefreshAdmissionStatus(before.AdmissionId!)!.Status);
 
         var after = await _service.BeginEnsureSnapshotAsync(Request("after", "feature") with { Refresh = true });
         Assert.AreNotEqual(before.AdmissionId, after.AdmissionId);
-        await WaitUntil(() => PendingRefreshCount() == 2);
+        await WaitUntil(() => PendingRefreshCount() == 1);
         Assert.IsTrue(retireId < IntentByAdmissionId(after.AdmissionId!).Id);
         Assert.AreEqual("queued", _service.GetRefreshAdmissionStatus(after.AdmissionId!)!.Status);
 
@@ -1726,8 +1725,8 @@ public sealed class DefaultBranchRefreshTests
         await holder.WaitAsync(TimeSpan.FromSeconds(20));
         Assert.IsTrue((await retire.WaitAsync(TimeSpan.FromSeconds(20))).Retired);
         await WaitUntil(() => PendingRefreshCount() == 0 && HeadCommit("feature") == "C");
-        // In admission order: the earlier refresh, the retirement, then the later refresh recreates the branch.
-        Assert.AreEqual("completed", _service.GetRefreshAdmissionStatus(before.AdmissionId!)!.Status);
+        // The later refresh recreates the retired branch.
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, _service.GetRefreshAdmissionStatus(before.AdmissionId!)!.Status);
         Assert.AreEqual("completed", _service.GetRefreshAdmissionStatus(after.AdmissionId!)!.Status);
     }
 
@@ -2384,14 +2383,14 @@ public sealed class DefaultBranchRefreshTests
         var ensures = intents.Where(i => i.Kind == "ensure").ToArray();
         var retirement = intents.Single(i => i.Kind == "retire");
         Assert.IsTrue(ensures[0].Id < retirement.Id && retirement.Id < ensures[1].Id);
-        Assert.AreNotEqual("coalesced", ensures[0].Outcome);
-        Assert.AreEqual("pending", ensures[0].State);
+        Assert.AreEqual("superseded_by_retire", ensures[0].Outcome);
+        Assert.AreEqual("settled", ensures[0].State);
 
         _releaseHold.TrySetResult();
         await Task.WhenAll(hold, beforeRetire, retire, afterRetire).WaitAsync(TimeSpan.FromSeconds(30));
         await WaitUntil(() => HeadCommit("feature") == "D" && PendingRefreshCount() == 0);
         Assert.IsTrue(retire.Result.Retired);
-        Assert.AreEqual(SnapshotJobStatus.Complete, beforeRetire.Result.Status);
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, beforeRetire.Result.Status);
         Assert.AreEqual(SnapshotJobStatus.Complete, afterRetire.Result.Status);
     }
 
@@ -3497,7 +3496,7 @@ public sealed class DefaultBranchRefreshTests
         await holder.WaitAsync(TimeSpan.FromSeconds(20));
         Assert.IsTrue((await retire.WaitAsync(TimeSpan.FromSeconds(20))).Retired);
         await WaitUntil(() => HeadCommit("feature") == "Y" || ClockStep());
-        Assert.AreEqual("completed", _service.GetRefreshAdmissionStatus(r1.AdmissionId!)!.Status, "R1 ran first");
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, _service.GetRefreshAdmissionStatus(r1.AdmissionId!)!.Status);
         await WaitUntil(() => _service.GetRefreshAdmissionStatus(push.AdmissionId!)?.Status == "completed" || ClockStep());
     }
 

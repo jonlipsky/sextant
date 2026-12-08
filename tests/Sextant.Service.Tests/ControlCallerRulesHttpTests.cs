@@ -22,6 +22,17 @@ public class ControlCallerRulesHttpTests
     private const string Retire = "/control/branches/retire";
     private const string Feature = "feature";
 
+    [TestMethod]
+    public async Task QueueRoutes_RefuseVerifiedUserCaller()
+    {
+        await using var host = await Harness.StartAsync();
+        using var list = await host.ControlAsync(HttpMethod.Get, "/control/queue", ControlToken, host.UserAssertion());
+        await AssertCallerNotAllowedAsync(list, "listing queue work");
+        using var cancel = await host.ControlAsync(HttpMethod.Post, "/control/queue/cancel", ControlToken,
+            host.UserAssertion(), JsonSerializer.Serialize(new { repository = Widgets }));
+        await AssertCallerNotAllowedAsync(cancel, "cancelling queue work");
+    }
+
     // ==== retire ===================================================================================
 
     [TestMethod]

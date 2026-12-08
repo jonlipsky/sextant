@@ -1116,6 +1116,8 @@ The host deliberately **separates control endpoints from query endpoints**, and 
 | `GET /control/status/{jobId}` | control | control token | Job status + per-project diagnostics (criterion 5) + checkout `coverage` (#119) + phase `timings` (#267, see [Job phase timings](#observability-criterion-5)). For a user caller, a job on a repository it cannot read is the same `404` as an unknown id (SVC-4). |
 | `GET /control/resolve` | control | control token | Resolve a repository branch (`?branch=`, else the default) to its current published snapshot (+ its `coverage`, #119), plus `commit_sha`, the resolved `branch` name, `is_default` and `head_sequence` (SVC-7; a null `commit_sha`/`head_sequence` is omitted), and `current_identity_hash` + `identity_current`: whether the snapshot is what an ensure of its commit would build on this node now (both omitted when there is no `commit_sha` or the head is a contribution; see [Identity currency](#branch-pointer-guards-head-cas-branch_update-none-retire-svc-67)). For a user caller, a repository it cannot read is the same bare `404` as an absent one (SVC-4). |
 | `POST /control/branches/retire` | control | control token | Delete a branch pointer (`{repository, branch, expected_head_commit?}`, SVC-6); its snapshots stay for retention. The service's idle-branch rule retires idle non-default branches through the same path (issue #299, see [Maintenance loop](#maintenance-loop-idle-branch-retirement--scheduled-retention-issue-299)). When branch-intent ordering is active, an admitted retirement returns `admission_id` on its `200` or `202` response; poll `/control/refresh-status/{admission_id}` for `kind: retire`. `200 {"retired":true}`, or `{"retired":false}` for a missing branch (idempotent). The default branch or a head-CAS mismatch is `409 {"status":"rejected","reason":"default_branch"\|"head_mismatch"}`; a refused URL or blank branch is `400`. When the retirement has not applied within `CONTROL_WRITE_WAIT_SECONDS` (a production holds the writer), the answer is `202 {"status":"accepted"}`: it applies once the writer frees, with both guards evaluated then (issue #158, see [Queued control writes](#queued-control-writes-issue-158)). A `503 {"status":"unavailable","admission_id":…}` includes the candidate id; if the admission was committed or finishes committing, it resolves via `/control/refresh-status/{admission_id}`, otherwise it is `unknown`. A refusal before admission has no id. Audited `retire`. A user caller is refused with `403 {"error":"caller_not_allowed"}` (issue #193, see [User callers on the control plane](#user-callers-on-the-control-plane-issue-193)). |
+| `GET /control/queue` | control | control token | Operator-only, paged listing (`repository`, `branch`, `offset`, `limit`) of unfinished branch intents, durable queued ensures (including `branch_update: none`), queued/running jobs and the running production. Entries include repository, branch, kind, commit, admission/job id, state, admission time, branch-update mode, lane, attempts and last error; the response also has repository/kind summary counts. |
+| `POST /control/queue/cancel` | control | control token | Operator-only cancellation (`{repository, branch?, admission_id?, job_id?, include_running?:false}`). A catalog transaction independent of the writer gate settles matching intents and unstarted jobs, removes their queued ensure and refresh rows, and preserves jobs with other waiters. Running jobs continue unless the operator requests cooperative cancellation with `include_running: true`. The response carries counts, cancelled ids and skipped ids/reasons and is audited as `cancel`. |
 | `POST /control/retention` | control | control token | Run the service-owned retention/GC pass (`?execute=true` to apply, `?seconds=N` for a longer budget up to `SEXTANT_SERVICE_RETENTION_PASS_SECONDS`; default 10 s, or 60 s for a dry run, which holds no writer). A user caller is refused (`403 caller_not_allowed`). |
 | `PUT`/`DELETE`/`GET /control/grants/self` | control | control token + `act=user` assertion | The caller's own repository grants (see [Repository grants](#repository-grants-and-visibility-svc-4)). |
 | `PUT`/`DELETE /control/grants/tenant` | control | control token + `act=application` assertion | The tenant-wide repository grants. |
@@ -1458,6 +1460,7 @@ route added later refuses user callers too unless it opts in with its own rule (
 | `/control/grants/self` | Allowed (own grants) | `403 wrong_actor` for an application; `401 caller_required` without an assertion |
 | `/control/grants/tenant`, `GET /control/grants?scope=tenant` | `403 wrong_actor` | Allowed for an application; `401 caller_required` without an assertion |
 | `POST /control/branches/retire` | `403 caller_not_allowed`, audited `retire`/`denied` | Unchanged |
+| `GET /control/queue`, `POST /control/queue/cancel` | `403 caller_not_allowed` | Unchanged |
 | `POST /control/retention` | `403 caller_not_allowed`, audited `retention`/`denied` | Unchanged |
 | `POST /control/backup` | `403 caller_not_allowed`, audited `backup`/`denied` | Unchanged |
 | `GET /control/metrics`, `GET /control/audit`, `GET /control/pilot` | `403 caller_not_allowed` (not audited, like the grant `GET`s) | Unchanged |
@@ -1649,9 +1652,10 @@ worker runs per identity while concurrent callers attach. The pluggable `ISnapsh
 snapshot under a per-job **scratch** directory; its output is validated — a worker that claims
 `complete`/`partial` but published no complete snapshot, **or** published a snapshot whose identity does not
 match the requested hash, is **downgraded to `failed`** — and published through the catalog, then a terminal
-status + per-project diagnostics are recorded. A job **cancelled** mid-run is requeued (transient; until the next
-start settles it as cancelled, see [Job lifecycle (#327)](#job-lifecycle-queued-means-admitted-in-this-run-issue-327)), never
-recorded as a permanent failure.
+status + per-project diagnostics are recorded. A job interrupted by service shutdown is requeued,
+subject to [startup reconciliation](#job-lifecycle-queued-means-admitted-in-this-run-issue-327).
+An operator cancellation through `/control/queue/cancel` with `include_running: true` settles an
+interrupted job as `cancelled`.
 
 ### Ensure lifecycle: production outlives the caller (issue #148)
 
@@ -2117,6 +2121,17 @@ single writer:
 3. When `expected_head_commit` is present and the CAS above fails, the result is `409 head_mismatch`, so a
    branch that a newer push re-created is never retired.
 4. Otherwise the row is deleted: `200 {"retired":true}`.
+
+When the retire guard passes, its admission transaction uses the same cancellation core as
+`POST /control/queue/cancel` to enumerate and settle concrete branch work admitted before the retire/delete. Pending
+ensure/refresh intents become `cancelled` or `superseded_by_retire`, durable queued ensures are deleted,
+unstarted snapshot jobs become `cancelled`, and `branch_update: none` ensures with no intent are included.
+Cancellation settles the matching sequence, admission and job IDs in a catalog `BEGIN IMMEDIATE` transaction
+independent of the writer gate. When a cancelled ensure had a reserved job ID, the transaction records its
+cancelled job row so status polling works after restart. Queued ensures and refreshes consult the catalog
+at their writer turn before producing.
+Running work is not interrupted; the retirement waits behind it and then applies. A CAS mismatch or default-branch
+refusal cancels nothing. A later push or ensure of the same branch or commit is re-admitted normally.
 
 Every outcome writes a `retire` audit row in the same transaction. The detail is `retired`, `absent` or
 the refusal reason, scoped to the request's repository. Retire is a service-owned write that takes its turn on

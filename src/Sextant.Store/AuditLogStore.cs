@@ -8,6 +8,7 @@ namespace Sextant.Store;
 public static class AuditAction
 {
     public const string Ensure = "ensure";
+    public const string Cancel = "cancel";
 
     /// <summary>A completed ensure whose guarded branch advance was not selected.</summary>
     public const string BranchAdvanceRefused = "branch_advance_refused";

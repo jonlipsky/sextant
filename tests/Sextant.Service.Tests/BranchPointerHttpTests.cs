@@ -158,6 +158,26 @@ public class BranchPointerHttpTests
     }
 
     [TestMethod]
+    public async Task QueueListAndCancel_AreOperatorRoutes()
+    {
+        await using var host = await Harness.StartAsync();
+
+        using var listRequest = new HttpRequestMessage(HttpMethod.Get,
+            "/control/queue?repository=" + Uri.EscapeDataString(Repo));
+        listRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ControlToken);
+        using var list = await host.Client.SendAsync(listRequest);
+        Assert.AreEqual(HttpStatusCode.OK, list.StatusCode);
+        using var listJson = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        Assert.AreEqual(0L, listJson.RootElement.GetProperty("total").GetInt64());
+
+        using var cancel = await host.PostJsonAsync("/control/queue/cancel",
+            JsonSerializer.Serialize(new QueueCancelRequest { Repository = Repo, Branch = "feature" }, ServiceJson.Options));
+        Assert.AreEqual(HttpStatusCode.OK, cancel.StatusCode);
+        using var cancelJson = JsonDocument.Parse(await cancel.Content.ReadAsStringAsync());
+        Assert.AreEqual(0, cancelJson.RootElement.GetProperty("cancelled_ids").GetArrayLength());
+    }
+
+    [TestMethod]
     public async Task Retire_IsIdempotent()
     {
         await using var host = await Harness.StartAsync();

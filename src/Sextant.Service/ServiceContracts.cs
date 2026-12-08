@@ -520,3 +520,57 @@ public interface ISnapshotWorker
         string scratchDir,
         CancellationToken cancellationToken);
 }
+
+public sealed record QueueListEntry
+{
+    public required string Repository { get; init; }
+    public string? Branch { get; init; }
+    public required string Kind { get; init; }
+    public string? Commit { get; init; }
+    public string? AdmissionId { get; init; }
+    public long? JobId { get; init; }
+    public required string State { get; init; }
+    public required long AdmittedAt { get; init; }
+    public string? BranchUpdate { get; init; }
+    public string? Lane { get; init; }
+    public int Attempts { get; init; }
+    public string? LastError { get; init; }
+}
+
+public sealed record QueueSummary
+{
+    public required IReadOnlyDictionary<string, long> ByRepository { get; init; }
+    public required IReadOnlyDictionary<string, long> ByKind { get; init; }
+}
+
+public sealed record QueueListResult
+{
+    public required IReadOnlyList<QueueListEntry> Entries { get; init; }
+    public required QueueSummary Summary { get; init; }
+    public required long Total { get; init; }
+    public required int Offset { get; init; }
+    public required int Limit { get; init; }
+}
+
+public sealed record QueueCancelRequest
+{
+    public required string Repository { get; init; }
+    public string? Branch { get; init; }
+    public string? AdmissionId { get; init; }
+    public long? JobId { get; init; }
+    public bool IncludeRunning { get; init; }
+}
+
+public sealed record QueueCancelSkip
+{
+    public required string Id { get; init; }
+    public required string Kind { get; init; }
+    public required string Reason { get; init; }
+}
+
+public sealed record QueueCancellationResult
+{
+    public required IReadOnlyDictionary<string, long> Counts { get; init; }
+    public required IReadOnlyList<string> CancelledIds { get; init; }
+    public required IReadOnlyList<QueueCancelSkip> Skipped { get; init; }
+}

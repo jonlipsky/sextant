@@ -70,7 +70,7 @@ public sealed partial class SnapshotService
     // The branch intent an ensure admission resolved to (issue #273, D2): its own queued sequence, or the sequence of the
     // identical earlier ensure it shares, with that intent's public admission id.
     private readonly record struct EnsureAdmissionOutcome(
-        long Seq, string? AdmissionId, IReadOnlyList<string>? CoalescedKinds = null)
+        long Seq, string? AdmissionId, IReadOnlyList<string>? CoalescedKinds = null, bool HasDurableRow = true)
     {
         public bool SharedWith(long seq) => Seq != seq;
     }
@@ -97,6 +97,7 @@ public sealed partial class SnapshotService
                 {
                     var shareIntents = new BranchIntentStore(conn);
                     if (shareIntents.GetByQueuedEnsureId(target) is { } shared
+                        && shared.Outcome is not ("cancelled" or "superseded_by_retire")
                         && shareIntents.IsNewestEnsureBefore(shared.Id))
                         return new EnsureAdmissionOutcome(target, shared.AdmissionId);
                 }
@@ -157,7 +158,7 @@ public sealed partial class SnapshotService
             if (!bestEffort || LeaseLost || _lifetime.IsCancellationRequested)
                 throw;
             onAdmitted?.Invoke();
-            return new EnsureAdmissionOutcome(seq, admissionId);
+            return new EnsureAdmissionOutcome(seq, admissionId, HasDurableRow: false);
         }
     }
 
