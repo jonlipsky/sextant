@@ -1637,7 +1637,7 @@ public sealed partial class SnapshotService : IDisposable
                     "An identity's production was in flight while another ensure held the write gate; productions must hold it for their whole run.");
 
             // Registered under the lock BEFORE the production can deregister itself (it takes the same lock).
-            var entry = new InFlightProduction(jobId);
+            var entry = new InFlightProduction(jobId, _lifetime.Token);
             entry.Production = Task.Run(
                 () => RunProductionAsync(request, hash, jobId, existed, principal, entry, seq, isRefresh), CancellationToken.None);
             _inFlight[hash] = entry;
@@ -1689,7 +1689,7 @@ public sealed partial class SnapshotService : IDisposable
             var workRequest = IsAutomaticDefaultRepair(request, principal) || isRefresh
                 ? request with { BranchUpdate = "none" }
                 : request;
-            var produced = await ProduceLockedAsync(workRequest, hash, jobId, existed).ConfigureAwait(false);
+            var produced = await ProduceLockedAsync(workRequest, hash, jobId, existed, entry.Cancellation.Token).ConfigureAwait(false);
             var (result, refusal) = isRefresh || !NeedsBranchConvergence(request)
                 ? (produced, null)
                 : await RepairVerifiedDefaultHeadAsync(request, produced).ConfigureAwait(false);
@@ -1705,6 +1705,7 @@ public sealed partial class SnapshotService : IDisposable
                 if (_inFlight.TryGetValue(hash, out var current) && ReferenceEquals(current, entry))
                     _inFlight.Remove(hash);
             }
+            entry.Cancellation.Dispose();
         }
     }
 
@@ -1727,7 +1728,7 @@ public sealed partial class SnapshotService : IDisposable
 
     // The production critical section. The caller holds the write gate (and has checked the lease).
     private async Task<EnsureSnapshotResult> ProduceLockedAsync(
-        EnsureSnapshotRequest request, string hash, long jobId, bool existed)
+        EnsureSnapshotRequest request, string hash, long jobId, bool existed, CancellationToken productionCancellation)
     {
         var jobs = new SnapshotJobStore(_conn);
         var snapshots = new SnapshotStore(_conn);
@@ -1802,7 +1803,13 @@ public sealed partial class SnapshotService : IDisposable
         {
             // Issue #148: the worker runs on the SERVICE lifetime, never a caller's token — a caller that
             // disconnects or times out must not throw away a long index run. Only shutdown cancels it.
-            result = await ContinueOffWorkerStack(_worker.ProduceAsync(workRequest, hash, scratch, _lifetime.Token)).ConfigureAwait(false);
+            result = await ContinueOffWorkerStack(_worker.ProduceAsync(workRequest, hash, scratch, productionCancellation)).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!LeaseLost && productionCancellation.IsCancellationRequested
+                                   && !_lifetime.IsCancellationRequested)
+        {
+            jobs.MarkResult(jobId, SnapshotJobStatus.Cancelled, null, "cancelled by queue control");
+            return Produced(jobs.GetJob(jobId)!);
         }
         // Every catch below writes the job row, so each is skipped once the lease is lost (issue #38): the
         // exception propagates and the job stays running for the NEW owner's startup reconcile to requeue.
@@ -1855,6 +1862,12 @@ public sealed partial class SnapshotService : IDisposable
 
         // The worker may have run for a long time: re-check the lease before recording its result.
         EnsureLeaseHeld();
+
+        if (productionCancellation.IsCancellationRequested && !_lifetime.IsCancellationRequested)
+        {
+            jobs.MarkResult(jobId, SnapshotJobStatus.Cancelled, null, "cancelled by queue control");
+            return Produced(jobs.GetJob(jobId)!);
+        }
 
         // A worker that returned after shutdown cancelled it (it ignored or swallowed the cancellation) may
         // report a failure that is only an artifact of the shutdown: requeue rather than cache it. Nothing is
@@ -3125,6 +3138,14 @@ public sealed partial class SnapshotService : IDisposable
             else
                 result = new RetireBranchResult { Retired = snapshots.DeleteBranch(branch.Id) };
 
+            if (result.Reason is null && (result.Retired || branch is null))
+                _ = CancelBranchWorkLocked(
+                    request.Repository,
+                    request.Branch,
+                    "superseded_by_retire",
+                    intent?.Id,
+                    intent?.AdmittedAt ?? admittedAt);
+
             if (intent is not null)
                 intents.Settle(
                     intent.Id,
@@ -4394,9 +4415,10 @@ public sealed partial class SnapshotService : IDisposable
 
     // One identity's in-flight production (issue #148). Production is assigned under _inFlightLock before the
     // entry is published to the registry, so readers (who take the same lock) always see it set.
-    private sealed class InFlightProduction(long jobId)
+    private sealed class InFlightProduction(long jobId, CancellationToken lifetime)
     {
         public long JobId { get; } = jobId;
+        public CancellationTokenSource Cancellation { get; } = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         public Task<EnsureSnapshotResult> Production { get; set; } = null!;
     }
 

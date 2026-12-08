@@ -129,6 +129,27 @@ refused, or a project shape the indexer does not model).
 
 ---
 
+## Runbook: Dropping unwanted queued work
+
+**Symptom.** A repository or branch has old ensures, refreshes or registered jobs that must not run.
+
+**Action.**
+
+1. Inspect `GET /control/queue?repository=<canonical-url>&branch=<name>&offset=0&limit=100`.
+   The response includes branch intents, durable `queued_ensures` rows (including `branch_update: none`),
+   and registered jobs. Running jobs are listed with `state: running`.
+2. Cancel a branch with:
+   `POST /control/queue/cancel {"repository":"https://github.com/acme/widgets","branch":"feature"}`
+3. Cancel one admission or job with `admission_id` or `job_id`.
+4. Running work is retained by default. Add `"include_running":true` only when cooperative cancellation is
+   intended; a job shared with another waiter is skipped and reported under `skipped`.
+
+The cancellation is one writer transaction, deletes durable replay rows, settles branch intents/jobs, and
+records an audit row with action `cancel`. Retirements use the same cancellation core after their CAS/default
+guards pass, but CAS mismatches and default-branch refusals cancel nothing.
+
+---
+
 ## Runbook: stuck indexing
 
 **Symptom.** A job sits in `running`/`queued`; `queue_delay` p95 climbs; no snapshot publishes.

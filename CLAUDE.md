@@ -64,6 +64,11 @@ marker is removed. A failing intent retries on its own due time (no periodic swe
 queued-ensure max age with no effect. Durable intents resume in FIFO order after a restart; see `docs/service.md`.
 Requests queued before the upgrade are cleared by `035` (pushes are redelivered and callers retry). Replay uses the
 service's current remote-head/locate configuration and stores no mode discriminator.
+Issue `447/448` adds one service cancellation core for `branch_intents`, `queued_ensures`, `snapshot_jobs` and
+in-process running productions. A retire or upstream delete cancels only branch work that has not started when
+its CAS/default guards pass; running work finishes and the retire applies after it. Operator
+`GET /control/queue` / `POST /control/queue/cancel` expose and execute the same core. Running jobs require
+`include_running=true`, and a shared identity is not interrupted while another ensure still waits on it.
 
 - **MSBuildLocator.RegisterDefaults()** must be called before any Roslyn type loads (first call in `Program.cs`).
 - **Roslyn symbols must be semantic.** Use `ISymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)` for the display FQN.

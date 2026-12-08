@@ -448,6 +448,26 @@ public static class ServiceApp
             return Results.Json(result, ServiceJson.Options, statusCode: statusCode);
         }).DecidesUserCallers();
 
+        // Issue #448: operator-only queue inspection and cancellation. These routes are intentionally not marked
+        // .DecidesUserCallers(), so verified act=user callers are refused before route binding by control middleware.
+        control.MapGet("/queue", (string? repository, string? branch, int? offset, int? limit, SnapshotService service) =>
+            Results.Json(
+                service.ListQueue(repository, branch, offset ?? 0, limit ?? 100),
+                ServiceJson.Options));
+
+        control.MapPost("/queue/cancel", async (QueueCancelRequest request, HttpRequest req, SnapshotService service, ServiceOptions options, CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(request.Repository))
+                return Results.Json(new { status = "rejected", reason = "repository_required" }, ServiceJson.Options,
+                    statusCode: StatusCodes.Status400BadRequest);
+            var decision = options.RepositoryUrlPolicy.Evaluate(request.Repository);
+            if (!decision.Ok)
+                return Results.Json(new { status = "rejected", reason = decision.Reason }, ServiceJson.Options,
+                    statusCode: StatusCodes.Status400BadRequest);
+            var result = await service.CancelQueuedWorkAsync(request, AuditActor(req), ct);
+            return Results.Json(result, ServiceJson.Options);
+        });
+
         // Status/resolve read an independent WAL read connection (issue #148), so they answer promptly while a
         // worker holds the single writer for a long index. SVC-4: a user caller sees only a job on a repository it
         // can read; any other job is the same 404 as an unknown id.

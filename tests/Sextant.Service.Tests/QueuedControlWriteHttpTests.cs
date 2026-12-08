@@ -294,7 +294,7 @@ public class QueuedControlWriteHttpTests
         await WaitUntilAsync(() => Task.FromResult(host.OpenWorkCount == 0));
         var audit = host.Service.RecentAudit(action: AuditAction.Retire, repositoryScope: Repo);
         Assert.AreEqual("retired", audit.Single().Detail);
-        Assert.AreEqual("refresh-head", await host.ResolveCommitAsync("feature"), "the retry recreated the branch at E's snapshot");
+        Assert.AreEqual("refresh-head", await host.ResolveCommitAsync("feature"), "a push admitted after the retirement recreates the branch");
         Assert.AreEqual(1, host.Worker.Calls, "only the blocker ran: E and its retry attached the published snapshot");
     }
 
