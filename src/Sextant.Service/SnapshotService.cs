@@ -85,6 +85,12 @@ public sealed partial class SnapshotService : IDisposable
     // Replay must finish admitting the durable queue before its first turn inspects linked successors.
     private readonly TaskCompletionSource _replayAdmissions = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Dictionary<string, InFlightProduction> _inFlight = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _cancelledRepositories = new(StringComparer.Ordinal);
+    private readonly HashSet<(string Repository, string Branch)> _cancelledBranches = [];
+    private readonly HashSet<long> _cancelledQueuedEnsures = [];
+    private readonly HashSet<string> _cancelledAdmissions = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _cancelledIdentityHashes = new(StringComparer.Ordinal);
+    private readonly HashSet<long> _cancelledJobIds = [];
     private readonly HashSet<Task> _operations = [];
     private volatile bool _leaseReleased;
     private volatile bool _disposed;
@@ -1466,6 +1472,17 @@ public sealed partial class SnapshotService : IDisposable
                     is { State: "settled", Outcome: "coalesced" } replaced)
                 return CoalescedEnsureResult(replaced, hash);
 
+            // Issue #448: cancellation is checked again at this writer turn, after all earlier queue state has had
+            // its chance to change it. A durable row or intent absence, or an in-memory flag, cancels before job
+            // registration and before the worker is called.
+            if (QueuedEnsureWasCancelled(seq, hash, request, ensureIntent))
+            {
+                var cancelled = CancelQueuedEnsureAtTurn(seq, hash, request, ensureIntent);
+                accepted.TrySetResult(cancelled);
+                DeleteSettledQueuedEnsureLocked(seq, cancelled);
+                return cancelled;
+            }
+
             // From its turn on, this ensure can no longer be superseded. Locate mode retains linked handovers
             // on every branch; remote mode converges through its durable refresh marker instead.
             AdvanceTicket? supersededBy = null;
@@ -2633,9 +2650,15 @@ public sealed partial class SnapshotService : IDisposable
     }
 
     // A job id handed out before its row exists (issue #158): queued, described by what the ensure submitted.
-    private static JobStatusResult? ReservedStatus(JobIdReservations.Reservation? reserved) => reserved is null
-        ? null
-        : new JobStatusResult
+    private JobStatusResult? ReservedStatus(JobIdReservations.Reservation? reserved)
+    {
+        if (reserved is null)
+            return null;
+        var cancelled = false;
+        lock (_inFlightLock)
+            cancelled = _cancelledJobIds.Contains(reserved.Id) ||
+                        _cancelledIdentityHashes.Contains(reserved.IdentityHash);
+        return new JobStatusResult
         {
             Job = new SnapshotJobRow
             {
@@ -2644,13 +2667,14 @@ public sealed partial class SnapshotService : IDisposable
                 RepositoryUrl = reserved.RepositoryUrl,
                 CommitSha = reserved.CommitSha,
                 BranchName = reserved.BranchName,
-                Status = SnapshotJobStatus.Queued,
+                Status = cancelled ? SnapshotJobStatus.Cancelled : SnapshotJobStatus.Queued,
                 CreatedAt = reserved.CreatedAt,
                 UpdatedAt = reserved.CreatedAt
             },
             Diagnostics = [],
             Coverage = null
         };
+    }
 
     // Like Attach, the reported verdict never contradicts the durable coverage.
     private static JobStatusResult StatusOf(SqliteConnection conn, SnapshotJobStore jobs, SnapshotJobRow job)
@@ -2880,6 +2904,27 @@ public sealed partial class SnapshotService : IDisposable
                         var admitted = new BranchIntentStore(conn).Admit(repositoryId, request.Branch, kind, null, admissionId,
                             System.Text.Json.JsonSerializer.Serialize(
                                 new RetireIntentPayload(request, principal, idle), ServiceJson.Options), now);
+                        // Issue #447: cancellation is admitted with the retire/delete itself, not after the branch
+                        // intent reaches the head of the branch queue. A successful CAS/default check makes the
+                        // cancellation durable in the same independent BEGIN IMMEDIATE transaction.
+                        var snapshotsStore = new SnapshotStore(conn);
+                        var branch = snapshotsStore.GetBranch(repositoryId, request.Branch);
+                        var defaultBranch = snapshotsStore.GetDefaultBranchId(repositoryId) is long defaultId
+                            ? snapshotsStore.GetBranchById(defaultId)?.Name
+                            : null;
+                        var isDefault = branch?.IsDefault == true
+                            || (defaultBranch is not null
+                                && string.Equals(defaultBranch, request.Branch, StringComparison.Ordinal));
+                        var headMatches = branch is not null
+                            && (request.ExpectedHeadCommit is null
+                                || snapshotsStore.BranchHeadMatches(branch.Id, request.ExpectedHeadCommit));
+                        if (!isDefault && (branch is not null ? headMatches : request.ExpectedHeadCommit is null))
+                        {
+                            var filter = new QueueCancelFilter(
+                                request.Repository, request.Branch, null, null, admitted.Id, now,
+                                "superseded_by_retire", false);
+                            CancelWorkLocked(conn, filter, principal);
+                        }
                         // Live before it commits, so the rescan never starts a second executor for it (issue #273, B1).
                         lock (_inFlightLock)
                             _liveIntentRuns.Add(admitted.Id);
@@ -3137,14 +3182,6 @@ public sealed partial class SnapshotService : IDisposable
             }
             else
                 result = new RetireBranchResult { Retired = snapshots.DeleteBranch(branch.Id) };
-
-            if (result.Reason is null && (result.Retired || branch is null))
-                _ = CancelBranchWorkLocked(
-                    request.Repository,
-                    request.Branch,
-                    "superseded_by_retire",
-                    intent?.Id,
-                    intent?.AdmittedAt ?? admittedAt);
 
             if (intent is not null)
                 intents.Settle(

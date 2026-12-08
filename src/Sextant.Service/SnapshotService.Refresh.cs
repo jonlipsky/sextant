@@ -278,6 +278,32 @@ public sealed partial class SnapshotService
                     return settled;
                 }
 
+                var refreshCancelled = false;
+                lock (_inFlightLock)
+                    refreshCancelled = _cancelledAdmissions.Contains(admissionId);
+                if (!refreshCancelled)
+                {
+                    refreshCancelled = ReadCatalog(conn =>
+                        new BranchIntentStore(conn).GetByAdmissionId(admissionId)
+                            is { State: "settled", Outcome: "cancelled" or "superseded_by_retire" });
+                }
+                if (refreshCancelled)
+                {
+                    var cancelled = new EnsureSnapshotResult
+                    {
+                        Status = SnapshotJobStatus.Cancelled,
+                        AdmissionId = admissionId,
+                        IdentityHash = ""
+                    };
+                    completion.TrySetResult(cancelled);
+                    lock (_inFlightLock)
+                    {
+                        _refreshCompletions.Remove(admissionId);
+                        _refreshRetryWakeups.Remove(admissionId);
+                    }
+                    return cancelled;
+                }
+
                 var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
                 if (RetryPending(marker.NextAttemptAt, now))
                 {

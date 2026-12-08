@@ -294,7 +294,7 @@ public class QueuedControlWriteHttpTests
         await WaitUntilAsync(() => Task.FromResult(host.OpenWorkCount == 0));
         var audit = host.Service.RecentAudit(action: AuditAction.Retire, repositoryScope: Repo);
         Assert.AreEqual("retired", audit.Single().Detail);
-        Assert.AreEqual("refresh-head", await host.ResolveCommitAsync("feature"), "a push admitted after the retirement recreates the branch");
+        Assert.AreEqual("refresh-head", await host.ResolveCommitAsync("feature"), "the retry recreated the branch at E's snapshot");
         Assert.AreEqual(1, host.Worker.Calls, "only the blocker ran: E and its retry attached the published snapshot");
     }
 
@@ -829,6 +829,79 @@ public class QueuedControlWriteHttpTests
         Assert.IsGreaterThanOrEqualTo(2, host.Worker.Calls);
     }
 
+    [TestMethod]
+    public async Task QueueCancel_WhileProductionBlocked_ReturnsPromptlyAndDropsQueuedEnsure()
+    {
+        await using var host = await Harness.StartAsync();
+        await host.HoldWriterAsync();
+        using var admitted = await EnsureQueuedAsync(host, new ManualClock(), Ensure("cancel-me", "feature"));
+        Assert.AreEqual(HttpStatusCode.Accepted, admitted.StatusCode);
+        long jobId;
+        string admissionId;
+        using (var body = JsonDocument.Parse(await admitted.Content.ReadAsStringAsync()))
+        {
+            jobId = body.RootElement.GetProperty("job_id").GetInt64();
+            admissionId = body.RootElement.TryGetProperty("admission_id", out var admission)
+                ? admission.GetString()!
+                : "";
+        }
+
+        var cancel = await host.CancelAsync(new QueueCancelRequest
+        {
+            Repository = Repo,
+            Branch = "feature",
+            AdmissionId = string.IsNullOrEmpty(admissionId) ? null : admissionId,
+            JobId = jobId
+        }).WaitAsync(Answered);
+        Assert.AreEqual(HttpStatusCode.OK, cancel.StatusCode, await cancel.Content.ReadAsStringAsync());
+
+        var status = await host.StatusAsync(jobId);
+        Assert.IsNotNull(status);
+        Assert.AreEqual(SnapshotJobStatus.Cancelled, status.Value.GetProperty("job").GetProperty("status").GetString());
+
+        host.ReleaseWriter();
+        await WaitUntilAsync(() => Task.FromResult(host.OpenWorkCount == 0));
+        Assert.AreEqual(1, host.Worker.Calls, "cancelled queued work never reaches the worker");
+    }
+
+    [TestMethod]
+    public async Task QueueCancel_ByAdmissionAndJob_FiltersAllTables()
+    {
+        await using var host = await Harness.StartAsync();
+        await host.HoldWriterAsync();
+        using var admitted = await EnsureQueuedAsync(host, new ManualClock(), Ensure("cancel-by-id", "feature"));
+        Assert.AreEqual(HttpStatusCode.Accepted, admitted.StatusCode);
+        long jobId;
+        string admissionId;
+        using (var body = JsonDocument.Parse(await admitted.Content.ReadAsStringAsync()))
+        {
+            jobId = body.RootElement.GetProperty("job_id").GetInt64();
+            admissionId = body.RootElement.TryGetProperty("admission_id", out var admission)
+                ? admission.GetString()!
+                : "";
+        }
+
+        if (!string.IsNullOrEmpty(admissionId))
+        {
+            using var byAdmission = await host.CancelAsync(new QueueCancelRequest
+            {
+                Repository = Repo,
+                AdmissionId = admissionId
+            }).WaitAsync(Answered);
+            Assert.AreEqual(HttpStatusCode.OK, byAdmission.StatusCode);
+        }
+        using var byJob = await host.CancelAsync(new QueueCancelRequest
+        {
+            Repository = Repo,
+            JobId = jobId
+        }).WaitAsync(Answered);
+        Assert.AreEqual(HttpStatusCode.OK, byJob.StatusCode);
+
+        host.ReleaseWriter();
+        await WaitUntilAsync(() => Task.FromResult(host.OpenWorkCount == 0));
+        Assert.AreEqual(1, host.Worker.Calls);
+    }
+
     private static EnsureSnapshotRequest Ensure(string commit, string? branch = null, string? expected = null) => new()
     {
         RepositoryRemoteUrl = Repo,
@@ -1039,6 +1112,11 @@ public class QueuedControlWriteHttpTests
             PostJsonAsync("/control/branches/retire", JsonSerializer.Serialize(
                 new RetireBranchRequest { Repository = Repo, Branch = branch, ExpectedHeadCommit = expected },
                 ServiceJson.Options), cancellationToken);
+
+        public Task<HttpResponseMessage> CancelAsync(
+            QueueCancelRequest request, CancellationToken cancellationToken = default) =>
+            PostJsonAsync("/control/queue/cancel",
+                JsonSerializer.Serialize(request, ServiceJson.Options), cancellationToken);
 
         public async Task<JsonElement?> StatusAsync(long jobId)
         {

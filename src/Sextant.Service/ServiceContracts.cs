@@ -524,7 +524,7 @@ public interface ISnapshotWorker
 public sealed record QueueListEntry
 {
     public required string Repository { get; init; }
-    public required string Branch { get; init; }
+    public string? Branch { get; init; }
     public required string Kind { get; init; }
     public string? Commit { get; init; }
     public string? AdmissionId { get; init; }

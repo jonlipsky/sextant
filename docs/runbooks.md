@@ -144,9 +144,13 @@ refused, or a project shape the indexer does not model).
 4. Running work is retained by default. Add `"include_running":true` only when cooperative cancellation is
    intended; a job shared with another waiter is skipped and reported under `skipped`.
 
-The cancellation is one writer transaction, deletes durable replay rows, settles branch intents/jobs, and
-records an audit row with action `cancel`. Retirements use the same cancellation core after their CAS/default
-guards pass, but CAS mismatches and default-branch refusals cancel nothing.
+Cancellation is recorded immediately in memory and durably applied on an independent catalog
+`BEGIN IMMEDIATE` connection, before the normal writer turn. It deletes durable replay rows, settles branch
+intents/jobs, and records an audit row with action `cancel`. At its writer turn, an ensure or refresh checks
+the durable/in-memory cancellation again before registering or producing. Retirements and upstream deletes
+cancel admitted-before work in the same independent admission transaction after their CAS/default guards pass;
+CAS mismatches and default-branch refusals cancel nothing. Running work is cooperatively cancelled only with
+`include_running:true`.
 
 ---
 
