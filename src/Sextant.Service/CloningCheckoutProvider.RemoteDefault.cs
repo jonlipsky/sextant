@@ -129,7 +129,20 @@ public sealed partial class CloningCheckoutProvider : IRemoteDefaultBranchResolv
             var refs = string.Join('\n', result.Stdout.Split('\n')
                 .Where(line => !line.StartsWith("ref: ", StringComparison.Ordinal)));
             var head = RemoteBranchHead.Parse(refs, branch);
-            return defaultBranch is null || head is null ? null : new RemoteBranchStateObservation(defaultBranch, head);
+            if (defaultBranch is null)
+                return null;
+            if (head is not null)
+                return new RemoteBranchStateObservation(defaultBranch, head);
+
+            // A valid HEAD advertisement by itself confirms the requested ref is absent. Extra or malformed
+            // output is unavailable, since the branch parser also returns null for ambiguous replies.
+            var lines = refs.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (lines.Length != 1 || !lines[0].EndsWith("\tHEAD", StringComparison.Ordinal))
+                return null;
+            var objectId = lines[0][..^5];
+            return objectId.Length is 40 or 64 && objectId.All(Uri.IsHexDigit)
+                ? new RemoteBranchStateObservation(defaultBranch, null)
+                : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TransientProvisioningException)
         {

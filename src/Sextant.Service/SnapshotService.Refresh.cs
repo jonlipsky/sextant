@@ -426,11 +426,16 @@ public sealed partial class SnapshotService
                             _refreshCompletions.Remove(admissionId);
                         return expired;
                     }
-                    var head = await ReadFreshRepairHeadAsync(marker.RepositoryUrl, marker.Branch).ConfigureAwait(false);
-                    if (string.IsNullOrWhiteSpace(head))
+                    var remoteHead = await ObserveFreshRepairHeadAsync(marker.RepositoryUrl, marker.Branch).ConfigureAwait(false);
+                    if (remoteHead is { Head: null })
                     {
-                        // Rule 1 indexes only a head GitHub reports. An unknown head (unreachable remote, or a branch
-                        // absent upstream; deleting it is out of scope) retries on its own due time (rule 7).
+                        SettleRefreshFailure(marker, claimTurn, "branch_gone", "remote_ref_missing");
+                        claimed = false;
+                        continue;
+                    }
+                    if (remoteHead?.Head is not { } head)
+                    {
+                        // Rule 1 indexes only a verified head. Lookup failures retry on their own due time.
                         RetryRefresh(marker, claimTurn, "remote_head_unknown");
                         claimed = false;
                         continue;
@@ -464,6 +469,12 @@ public sealed partial class SnapshotService
                             claimed = false;
                             continue;
                         }
+                        if (observation.Head is null)
+                        {
+                            SettleRefreshFailure(marker, claimTurn, "branch_gone", "remote_ref_missing");
+                            claimed = false;
+                            continue;
+                        }
                         var ownsDefault = string.Equals(observation.DefaultBranch, marker.Branch, StringComparison.Ordinal);
                         if (!string.Equals(observation.Head, head, StringComparison.OrdinalIgnoreCase))
                         {
@@ -482,11 +493,10 @@ public sealed partial class SnapshotService
                                 $"published_commit={AbbreviateCommit(publishDecision.PublishedCommit)}");
                             // Forward progress is not a failure: retry after the base delay (back in line behind
                             // other queued work), so a branch that never goes quiet does not drift into the one-hour
-                            // backoff between catch-ups. The attempt is still recorded.
-                            if (advanced)
-                                RetryRefresh(marker with { Attempts = 0 }, claimTurn, "remote_head_changed");
-                            else
-                                RetryRefresh(marker, claimTurn, "remote_head_changed");
+                            // backoff between catch-ups. The attempt is still recorded, but a published advance never reaches the
+                            // attempt cap (issue #451): a refresh that keeps catching up with a busy branch is not failed.
+                            RetryRefresh(marker, claimTurn, "remote_head_changed", baseDelay: advanced,
+                                capped: !advanced);
                             claimed = false;
                             continue;
                         }
@@ -504,13 +514,10 @@ public sealed partial class SnapshotService
                                 _refreshCompletions.Remove(admissionId);
                             return settled;
                         }
-                        var snapshots = new SnapshotStore(_conn);
-                        var repositoryId = snapshots.GetRepositoryId(marker.RepositoryUrl);
-                        var branchId = repositoryId is long id ? snapshots.GetBranchId(id, marker.Branch) : null;
-                        if (result.SnapshotId is not long snapshotId || branchId is not long branch
-                            || snapshots.GetBranchSnapshotId(branch) != snapshotId)
+                        if (result.SnapshotId is not long targetId
+                            || !RepairTargetIsSelected(marker, head, targetId, out var snapshotId))
                         {
-                            RetryRefresh(marker, claimTurn, "pointer_not_advanced");
+                            SettleRefreshFailure(marker, claimTurn, SnapshotJobStatus.Failed, "pointer_not_advanced");
                             claimed = false;
                             continue;
                         }
@@ -533,6 +540,17 @@ public sealed partial class SnapshotService
                             ExecRaw("ROLLBACK;");
                             throw;
                         }
+                        if (snapshotId != targetId)
+                        {
+                            var coverage = CoverageOn(_conn, snapshotId);
+                            result = result with
+                            {
+                                SnapshotId = snapshotId,
+                                Coverage = coverage,
+                                Status = coverage is { IsPartial: true } ? SnapshotJobStatus.Partial : SnapshotJobStatus.Complete,
+                                Reason = coverage is { IsPartial: true } ? PartialCoverageReason(coverage) : null
+                            };
+                        }
                         var completed = result with { JobId = null, IdentityHash = null, AdmissionId = admissionId };
                         completion.TrySetResult(completed);
                         lock (_inFlightLock)
@@ -542,7 +560,10 @@ public sealed partial class SnapshotService
                         return completed;
                     }
 
-                    RetryRefresh(marker, claimTurn, $"index_{result.Status}");
+                    if (result.Status == SnapshotJobStatus.Unsupported)
+                        SettleRefreshFailure(marker, claimTurn, SnapshotJobStatus.Unsupported, "index_unsupported");
+                    else
+                        RetryRefresh(marker, claimTurn, $"index_{result.Status}");
                     claimed = false;
                 }
                 catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
@@ -749,6 +770,22 @@ public sealed partial class SnapshotService
             previousHead);
     }
 
+    private bool RepairTargetIsSelected(PendingRefresh marker, string head, long targetId, out long snapshotId)
+    {
+        var snapshots = new SnapshotStore(_conn);
+        snapshotId = snapshots.GetBranch(marker.RepositoryId, marker.Branch)?.SnapshotId ?? 0;
+        if (snapshotId == targetId)
+            return true;
+
+        var target = snapshots.GetById(targetId);
+        return target is not null && snapshots.GetById(snapshotId) is
+            { Status: SnapshotStatus.Complete, PublishedAt: not null,
+                IsOverlay: false, IsProvider: false, WorkingTreeDelta: null } selected
+            && (selected.IdentityHash == target.IdentityHash
+                || CoverageOn(_conn, selected.Id)?.Rebuild?.OriginalIdentityHash == target.IdentityHash)
+            && string.Equals(snapshots.GetCommitSha(selected.CommitId), head, StringComparison.OrdinalIgnoreCase);
+    }
+
     private bool RepairRefreshPointer(PendingRefresh marker, string verifiedHead, long target, bool ownsDefault)
     {
         EnsureLeaseHeld();
@@ -803,10 +840,17 @@ public sealed partial class SnapshotService
     }
 
     private void RetryRefresh(
-        PendingRefresh marker, string claimTurn, string error, bool immediate = false, bool countAttempt = true)
+        PendingRefresh marker, string claimTurn, string error, bool immediate = false, bool countAttempt = true,
+        bool baseDelay = false, bool capped = true)
     {
         var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
-        var next = immediate ? now : now + IntentRetryDelayMilliseconds(marker.Attempts);
+        if (capped && countAttempt && marker.Attempts >= _options.RefreshMaxAttempts - 1)
+        {
+            SettleRefreshFailure(marker, claimTurn, SnapshotJobStatus.Failed, error, exhausted: true);
+            return;
+        }
+
+        var next = immediate ? now : now + IntentRetryDelayMilliseconds(baseDelay ? 0 : marker.Attempts);
         BeginRaw("retry-refresh");
         try
         {
@@ -830,6 +874,35 @@ public sealed partial class SnapshotService
             Log($"refresh_turn_armed admission_id={marker.AdmissionId} due_at={next} lane=retry");
             ScheduleIntentRetryAt(next);
         }
+    }
+
+    private void SettleRefreshFailure(
+        PendingRefresh marker, string claimTurn, string outcome, string error, bool exhausted = false)
+    {
+        var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+        BeginRaw("settle-refresh");
+        try
+        {
+            if (!new PendingRefreshStore(_conn).DeleteClaimed(marker.AdmissionId, _refreshTurnId)
+                || !new BranchIntentStore(_conn).SettleClaimedRefresh(marker.AdmissionId, claimTurn, outcome, error, now))
+                throw new InvalidOperationException($"Pending refresh marker {marker.AdmissionId} lost its claim.");
+            if (exhausted)
+                new AuditLogStore(_conn).Append(AuditAction.Reconcile, AuditOutcome.Failed,
+                    actor: RefreshPolicyCaller.Actor, repositoryScope: marker.RepositoryUrl,
+                    detail: $"refresh_attempts_exhausted;admission_id={marker.AdmissionId};last_error={error}");
+            ExecRaw("COMMIT;");
+        }
+        catch
+        {
+            ExecRaw("ROLLBACK;");
+            throw;
+        }
+
+        if (exhausted)
+            _metrics.RecordRefreshAttemptsExhausted();
+        ProgressForTesting?.Invoke();
+        WakeBranchIntent(marker.RepositoryId, marker.Branch);
+        SchedulePendingRefreshes();
     }
 
     private async Task<EnsureSnapshotResult> ProduceOrAttachRefreshAsync(EnsureSnapshotRequest request, bool firstAttempt)
@@ -871,8 +944,8 @@ public sealed partial class SnapshotService
         // interval (the ensure it follows just ran it); it attaches that result and retries on its own backoff.
         if (jobs.GetJobByIdentity(hash) is { Status: SnapshotJobStatus.Failed or SnapshotJobStatus.Unsupported or SnapshotJobStatus.Cancelled } failed)
         {
-            if (firstAttempt
-                && failed.UpdatedAt > _timeProvider.GetUtcNow().ToUnixTimeMilliseconds() - IntentRetryDelayMilliseconds(0))
+            if (failed.Status == SnapshotJobStatus.Unsupported || (firstAttempt
+                && failed.UpdatedAt > _timeProvider.GetUtcNow().ToUnixTimeMilliseconds() - IntentRetryDelayMilliseconds(0)))
                 return new EnsureSnapshotResult
                 {
                     JobId = failed.Id, IdentityHash = hash, Status = failed.Status, Attached = true
@@ -897,14 +970,14 @@ public sealed partial class SnapshotService
         CompletedRefreshAdmission completed, SnapshotCoverage? coverage = null) =>
         new()
         {
-            Status = completed.Status == "expired"
-                ? "expired"
+            Status = completed.Status != "completed"
+                ? completed.Status
                 : coverage is { IsPartial: true } ? SnapshotJobStatus.Partial : SnapshotJobStatus.Complete,
             SnapshotId = completed.SnapshotId,
             AdmissionId = completed.AdmissionId,
             Reason = completed.Status == "expired"
                 ? "refresh_expired"
-                : coverage is { IsPartial: true } ? PartialCoverageReason(coverage) : null,
+                : completed.LastError ?? (coverage is { IsPartial: true } ? PartialCoverageReason(coverage) : null),
             Coverage = coverage
         };
 }

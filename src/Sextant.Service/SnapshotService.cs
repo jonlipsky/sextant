@@ -207,6 +207,7 @@ public sealed partial class SnapshotService : IDisposable
         ContributionPolicy? contributionPolicy = null, IRemoteDefaultBranchResolver? remoteDefaults = null,
         TimeProvider? timeProvider = null, IRemoteBranchLister? remoteBranches = null)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.RefreshMaxAttempts, nameof(options.RefreshMaxAttempts));
         var effectivePolicy = contributionPolicy ?? options.Contribution;
         var effectiveAuthorizer = authorizer ?? OpenContributionAuthorizer.Instance;
         var effectiveGitContent = gitContent ?? UnavailableGitContentProvider.Instance;

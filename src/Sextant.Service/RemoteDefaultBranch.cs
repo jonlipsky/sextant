@@ -84,15 +84,14 @@ public interface IRemoteBranchHeadResolver
 
     /// <summary>
     /// Observes the default branch and the requested head in one remote advertisement, or <c>null</c> when the remote could
-    /// not be observed. A null answer is never final: the refresh that asked releases its intent with a bounded retry time,
-    /// and any later intent of the branch supersedes it, so the branch is never stranded behind it.
+    /// not be observed. An observation with a null head confirms the requested branch is absent.
     /// </summary>
     RemoteBranchStateObservation? ObserveBranchState(
         string repositoryRemoteUrl, string branch, CancellationToken cancellationToken = default);
 }
 
 public sealed record RemoteBranchHeadObservation(string? Head);
-public sealed record RemoteBranchStateObservation(string DefaultBranch, string Head);
+public sealed record RemoteBranchStateObservation(string DefaultBranch, string? Head);
 
 /// <summary>
 /// Decides whether a commit is reachable from a <c>refs/heads/*</c> branch of a repository as the REMOTE holds it

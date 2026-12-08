@@ -116,6 +116,7 @@ control token (or the explicit dev opt-out below) to start.
 | `SEXTANT_SERVICE_RETENTION_SCHEDULE_HOUR_UTC` | The UTC hour (`0`–`23`) from which the day's scheduled retention runs: the first tick at or after it runs the pass, once per UTC day. Any other value uses the default | `3` |
 | `SEXTANT_SERVICE_RETENTION_UNIT_MAX_SECONDS` | Hard cap on one retention deletion unit (a snapshot project cascade). A unit over it is rolled back, reported as oversized and retried on a later pass (issue #303). `0` or less and invalid values use the default; larger values are capped at `600` | `60` |
 | `SEXTANT_SERVICE_BRANCH_IDLE_PASS_SECONDS` | Time budget of one idle-branch retirement pass (issue #407): the pass waits for the writer at most this long, and retirements it did not apply stay queued for the next tick. Clamped to `3600`; a non-numeric or non-positive value uses the default | `120` |
+| `SEXTANT_SERVICE_REFRESH_MAX_ATTEMPTS` | Maximum attempts per refresh admission. Must be a positive integer. | `10` |
 | `SEXTANT_SERVICE_QUEUED_ENSURE_MAX_AGE_HOURS` | Age bound of a durable queued ensure (issue #406): a row admitted longer ago is dropped at startup replay. Clamped to `8760`; a non-numeric or non-positive value uses the default | `168` |
 | `SEXTANT_SERVICE_RETENTION_PASS_SECONDS` | Work budget of the scheduled retention pass, and the ceiling for `?seconds=` on `POST /control/retention` (issue #303). The scheduled pass spends it only while it holds the writer (issue #333). Clamped to `3600`; a non-numeric or non-positive value uses the default | `600` |
 | `SEXTANT_SERVICE_RETENTION_BURST_SECONDS` | How long the scheduled retention pass keeps the writer in one priority turn, running batches back to back (issue #333). A waiting production is delayed by at most this plus one batch. `0` releases after every batch. Clamped to `3600`; a non-numeric or negative value uses the default | `120` |
@@ -1887,7 +1888,12 @@ resolver; only a known head is indexed or attached. An unknown, busy, or timed-o
 leaves the pointer untouched. The marker is retried with exponential backoff (30 seconds, doubling per failure
 up to one hour); a worker failure also returns the marker to retry. A refresh waiting out its retry deadline is not
 absorbable and is not woken by a new push: the push queues its own refresh behind it, which runs after that retry.
-Past the max age a refresh that never finished ends `expired`.
+Past the max age a refresh that never finished ends `expired`. A confirmed missing ref settles as `branch_gone`.
+An unsupported commit settles as `unsupported`; a later refresh at the same index identity reuses that verdict.
+A verified head whose snapshot fails the pointer repair checks settles as `failed` with `pointer_not_advanced`.
+After `SEXTANT_SERVICE_REFRESH_MAX_ATTEMPTS` attempts a refresh that still requires a retry settles as `failed`.
+The admission status retains the last error, which is also written to the audit log for exhausted retries.
+`sextant_refresh_attempts_exhausted_total` counts exhausted refreshes.
 After production, one fresh `git ls-remote --symref` advertisement observes both the default and branch head
 immediately before deciding the pointer, without another asynchronous lookup between observation and decision.
 Every branch, including the default, follows that verified head, even for a rewind or non-ancestor force-push.

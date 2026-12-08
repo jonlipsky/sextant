@@ -117,12 +117,20 @@ internal sealed class RemoteDefaultBranchLookup(
                 tenant, TimeSpan.Zero,
                 ct => heads.ResolveBranchHead(repositoryRemoteUrl, branch, ct), cancellationToken, throwWhenBusy: true);
 
+    public async Task<RemoteBranchHeadObservation?> ObserveFreshBranchHeadAsync(
+        string repositoryRemoteUrl, string branch, string? tenant, CancellationToken cancellationToken)
+    {
+        var answer = await ObserveBranchHeadForIntakeAsync(repositoryRemoteUrl, branch, tenant, cancellationToken, forRepair: true)
+            .ConfigureAwait(false);
+        return answer is null ? null : new RemoteBranchHeadObservation(answer.Length == 0 ? null : answer);
+    }
+
     // Empty string denotes a successful observation of an absent branch; null means unavailable.
     public Task<string?> ObserveBranchHeadForIntakeAsync(
-        string repositoryRemoteUrl, string branch, string? tenant, CancellationToken cancellationToken) =>
+        string repositoryRemoteUrl, string branch, string? tenant, CancellationToken cancellationToken, bool forRepair = false) =>
         heads is null
             ? Task.FromResult<string?>(null)
-            : Start($"\u0001intake\n{RepositoryGrantKey.Of(repositoryRemoteUrl)}\n{branch}",
+            : Start($"{(forRepair ? "\u0001refresh\n" + Guid.NewGuid().ToString("N") + "\n" : "\u0001intake\n")}{RepositoryGrantKey.Of(repositoryRemoteUrl)}\n{branch}",
                 tenant, TimeSpan.Zero,
                 ct => heads.ObserveBranchHead(repositoryRemoteUrl, branch, ct) is { } observed
                     ? observed.Head is null ? string.Empty
@@ -142,7 +150,8 @@ internal sealed class RemoteDefaultBranchLookup(
         if (answer is null)
             return null;
         var separator = answer.IndexOf('\n');
-        return separator < 0 ? null : new RemoteBranchStateObservation(answer[..separator], answer[(separator + 1)..]);
+        return separator < 0 ? null : new RemoteBranchStateObservation(answer[..separator],
+            separator == answer.Length - 1 ? null : answer[(separator + 1)..]);
     }
 
     private Task<string?> Start(

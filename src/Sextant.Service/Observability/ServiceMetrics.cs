@@ -41,6 +41,12 @@ public sealed class ServiceMetrics
     private long _pageCacheHits;
     private long _pageCacheMisses;
     private long _queryErrors;
+    private long _refreshAttemptsExhausted;
+
+    public long RefreshAttemptsExhausted => Interlocked.Read(ref _refreshAttemptsExhausted);
+
+    public void RecordRefreshAttemptsExhausted() => Interlocked.Increment(ref _refreshAttemptsExhausted);
+
     private readonly Lock _branchIntentCoalescedLock = new();
     private readonly Dictionary<string, long> _branchIntentCoalesced = new(StringComparer.Ordinal)
     {
