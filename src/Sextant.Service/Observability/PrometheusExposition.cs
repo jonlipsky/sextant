@@ -83,6 +83,7 @@ public static class PrometheusExposition
         Gauge(sb, "sextant_page_cache_hit_rate", "Snapshot-page federation cache hit rate.",
             s.CacheReuse.PageCacheHitRate);
         Gauge(sb, "sextant_query_errors", "Query-plane 5xx count.", s.QueryErrors);
+        Counter(sb, "sextant_refresh_attempts_exhausted_total", "Refreshes settled after reaching the attempt limit.", s.RefreshAttemptsExhausted);
         sb.Append("# HELP sextant_branch_intents_coalesced_total Branch intents replaced by a newer request, by kind.\n");
         sb.Append("# TYPE sextant_branch_intents_coalesced_total counter\n");
         foreach (var kind in new[] { "ensure", "refresh" })

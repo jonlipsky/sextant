@@ -432,6 +432,23 @@ public sealed class BranchIntentStore(SqliteConnection connection)
         return command.ExecuteNonQuery() == 1;
     }
 
+    public bool SettleClaimedRefresh(string admissionId, string claimTurn, string outcome, string error, long now)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE branch_intents
+            SET state = 'settled', outcome = @outcome, settled_at = @at, claimed_by_turn = NULL,
+                attempts = attempts + 1, last_error = @error, next_attempt_at = NULL
+            WHERE admission_id = @admission AND kind = 'refresh' AND state = 'claimed' AND claimed_by_turn = @turn;
+            """;
+        command.Parameters.AddWithValue("@outcome", outcome);
+        command.Parameters.AddWithValue("@at", now);
+        command.Parameters.AddWithValue("@error", error);
+        command.Parameters.AddWithValue("@admission", admissionId);
+        command.Parameters.AddWithValue("@turn", claimTurn);
+        return command.ExecuteNonQuery() == 1;
+    }
+
     public bool Unclaim(long id)
     {
         using var command = connection.CreateCommand();

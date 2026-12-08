@@ -22,7 +22,9 @@ public sealed record CompletedRefreshAdmission(
     long CompletedAt,
     long? SnapshotId,
     string? CommitSha,
-    string Status);
+    string Status,
+    int Attempts,
+    string? LastError);
 
 /// <summary>
 /// The status of any branch intent by its public admission id (issue #273, B3). <see cref="Kind"/> is
@@ -78,14 +80,14 @@ public sealed class PendingRefreshStore(SqliteConnection connection)
     {
         using var command = connection.CreateCommand();
         command.CommandText = """
-            -- A refresh that expired (rule 7) without effect.
+            -- Refreshes settled without publishing a snapshot.
             SELECT i.admission_id, repositories.remote_url, i.branch, COALESCE(i.settled_at, i.admitted_at),
-                   NULL, NULL, i.outcome
+                   NULL, NULL, i.outcome, i.attempts, i.last_error
             FROM branch_intents i
             JOIN repositories ON repositories.id = i.repository_id
-            WHERE i.admission_id = @admission AND i.state = 'settled' AND i.kind = 'refresh' AND i.outcome = 'expired'
+            WHERE i.admission_id = @admission AND i.state = 'settled' AND i.kind = 'refresh' AND i.outcome IN ('expired', 'branch_gone', 'unsupported', 'failed')
             UNION ALL
-            SELECT c.admission_id, repositories.remote_url, c.branch, c.completed_at, c.snapshot_id, c.commit_sha, 'completed'
+            SELECT c.admission_id, repositories.remote_url, c.branch, c.completed_at, c.snapshot_id, c.commit_sha, 'completed', 0, NULL
             FROM completed_refresh_admissions c
             JOIN repositories ON repositories.id = c.repository_id
             WHERE c.admission_id = @admission
@@ -96,7 +98,8 @@ public sealed class PendingRefreshStore(SqliteConnection connection)
         return reader.Read()
             ? new CompletedRefreshAdmission(reader.GetString(0), reader.GetString(1), reader.GetString(2),
                 reader.GetInt64(3), reader.IsDBNull(4) ? null : reader.GetInt64(4),
-                reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetString(6))
+                reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetString(6),
+                reader.GetInt32(7), reader.IsDBNull(8) ? null : reader.GetString(8))
             : null;
     }
 
@@ -125,7 +128,7 @@ public sealed class PendingRefreshStore(SqliteConnection connection)
         return completed is null
             ? null
             : new RefreshAdmissionStatus(completed.AdmissionId, completed.RepositoryUrl, completed.Branch,
-                completed.Status, 0, null, null, completed.SnapshotId, completed.CommitSha);
+                completed.Status, completed.Attempts, null, completed.LastError, completed.SnapshotId, completed.CommitSha);
     }
 
     private string GetRepositoryUrl(long repositoryId)

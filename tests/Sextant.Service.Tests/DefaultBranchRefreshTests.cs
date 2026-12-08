@@ -49,6 +49,128 @@ public sealed class DefaultBranchRefreshTests
     }
 
     [TestMethod]
+    public async Task ConfirmedMissingRefreshSettlesAndQueuedRetireRuns()
+    {
+        await SeedMainAt("A");
+        await CreateFeatureAt("X");
+        _service.Dispose();
+
+        var conn = _db.GetConnection();
+        var repositoryId = new SnapshotStore(conn).GetRepositoryId(Repo)!.Value;
+        var intents = new BranchIntentStore(conn);
+        var now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
+        var refreshId = BranchIntentStore.NewAdmissionId();
+        intents.Admit(repositoryId, "feature", "refresh", null, refreshId, null, now);
+        new PendingRefreshStore(conn).Admit(repositoryId, "feature", refreshId, now);
+        var payload = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            request = new RetireBranchRequest { Repository = Repo, Branch = "feature" },
+            principal = default(AuditCaller),
+            idle = (object?)null
+        }, ServiceJson.Options);
+        var retire = intents.Admit(repositoryId, "feature", "retire", null, null, payload, now);
+        _remote.MissingBranches.Add("feature");
+
+        _service = StartService();
+        await WaitUntil(() => IntentById(retire.Id).State == "settled");
+        var status = _service.GetRefreshAdmissionStatus(refreshId)!;
+        Assert.AreEqual("branch_gone", status.Status);
+        Assert.AreEqual(1, status.Attempts);
+        Assert.AreEqual("retired", IntentById(retire.Id).Outcome);
+        Assert.IsNull(HeadCommit("feature"));
+    }
+
+    [TestMethod]
+    public async Task UnsupportedRefreshSettlesAndReusesVerdictUntilHeadChanges()
+    {
+        await SeedMainAt("A");
+        _remote.Head = "B";
+        _unsupportedCommits["B"] = true;
+
+        var first = await AdmitPush("hint", "A");
+        await WaitUntil(() => _service.GetRefreshAdmissionStatus(first.AdmissionId!)?.Status == "unsupported");
+        _clock.Advance(TimeSpan.FromMinutes(2));
+        var second = await AdmitPush("hint", "A");
+        await WaitUntil(() => _service.GetRefreshAdmissionStatus(second.AdmissionId!)?.Status == "unsupported");
+        Assert.AreEqual(1, _built.Count(commit => commit == "B"));
+        Assert.AreEqual("A", HeadCommit("main"));
+
+        _remote.Head = "C";
+        var third = await AdmitPush("hint", "A");
+        await WaitUntil(() => _service.GetRefreshAdmissionStatus(third.AdmissionId!)?.Status == "completed");
+        Assert.AreEqual("C", HeadCommit("main"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RefreshLookupFailureRetriesWithinConfiguredCap(bool recovers)
+    {
+        await SeedMainAt("A");
+        _service.Dispose();
+        _service = StartService(refreshMaxAttempts: 2);
+        _remote.Head = "B";
+        var previousObservations = _remote.RefreshHeadObservations;
+        _remote.TimeoutHeadReads = recovers ? 1 : 2;
+
+        var refresh = await AdmitPush("hint", "A");
+        await WaitUntil(() => _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)?.Attempts == 1);
+        _clock.Advance(TimeSpan.FromSeconds(30));
+        var expected = recovers ? "completed" : "failed";
+        await WaitUntil(() => _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)?.Status == expected);
+        Assert.AreEqual(recovers ? "B" : "A", HeadCommit("main"));
+        Assert.AreEqual(2, _remote.RefreshHeadObservations - previousObservations);
+        if (!recovers)
+        {
+            var status = _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)!;
+            Assert.AreEqual(2, status.Attempts);
+            Assert.AreEqual("remote_head_unknown", status.LastError);
+            await WaitUntil(() => _service.Metrics.RefreshAttemptsExhausted == 1);
+            Assert.IsTrue(_service.RecentAudit(action: AuditAction.Reconcile).Any(row =>
+                row.Outcome == AuditOutcome.Failed && row.Detail ==
+                    $"refresh_attempts_exhausted;admission_id={refresh.AdmissionId};last_error=remote_head_unknown"));
+        }
+    }
+
+    [TestMethod]
+    public async Task RefreshAttachingHistoricalCommitlessSnapshotSettlesWithoutMovingPointer()
+    {
+        await SeedMainAt("A");
+        _service.Dispose();
+        var historical = Request("B", "main") with { BranchUpdate = BranchUpdateMode.None };
+        ServiceTestFixtures.PublishComplete(_db, historical, recordCommit: false);
+        _service = StartService();
+        _remote.Head = "B";
+
+        var refresh = await AdmitPush("hint", "A");
+        await WaitUntil(() => _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)?.Status == "failed");
+        var status = _service.GetRefreshAdmissionStatus(refresh.AdmissionId!)!;
+        Assert.AreEqual("pointer_not_advanced", status.LastError);
+        Assert.AreEqual(1, status.Attempts);
+        Assert.AreEqual("A", HeadCommit("main"));
+        Assert.IsFalse(_built.Contains("B"));
+    }
+
+    [TestMethod]
+    [DataRow(null, 10)]
+    [DataRow("3", 3)]
+    public void RefreshMaxAttemptsParsesPositiveValues(string? value, int expected)
+    {
+        Assert.AreEqual(expected, ServiceOptions.ParseRefreshMaxAttempts(value));
+    }
+
+    [TestMethod]
+    [DataRow("")]
+    [DataRow("0")]
+    [DataRow("-1")]
+    [DataRow("invalid")]
+    [DataRow("2147483648")]
+    public void RefreshMaxAttemptsRejectsInvalidValues(string value)
+    {
+        Assert.ThrowsExactly<InvalidOperationException>(() => ServiceOptions.ParseRefreshMaxAttempts(value));
+    }
+
+    [TestMethod]
     public async Task QueuedSameSnapshotAttachDoesNotRepairToAnOlderRemoteHead()
     {
         await SeedMainAt("A");
@@ -3622,12 +3744,13 @@ public sealed class DefaultBranchRefreshTests
         return cmd.ExecuteScalar() is long id ? new BranchIntentStore(conn).Get(id) : null;
     }
 
-    private SnapshotService StartService(bool useRemote = true, TimeSpan? queuedEnsureMaxAge = null)
+    private SnapshotService StartService(bool useRemote = true, TimeSpan? queuedEnsureMaxAge = null, int refreshMaxAttempts = 10)
     {
         var options = ServiceTestFixtures.NewOptions(_dbPath) with
         {
             FreshnessCheckInterval = TimeSpan.Zero,
-            Maintenance = new MaintenancePolicy { Interval = TimeSpan.Zero }
+            Maintenance = new MaintenancePolicy { Interval = TimeSpan.Zero },
+            RefreshMaxAttempts = refreshMaxAttempts
         };
         if (queuedEnsureMaxAge is { } maxAge)
             options = options with { QueuedEnsureMaxAge = maxAge };
@@ -3920,6 +4043,8 @@ public sealed class DefaultBranchRefreshTests
             ResolveDefaultBranch(repositoryRemoteUrl);
 
         private int _timeoutHeadReads;
+        private int _refreshHeadObservations;
+        public int RefreshHeadObservations => Volatile.Read(ref _refreshHeadObservations);
         private HeadReadBlock? _headReadBlock;
         private HeadReadBlock? _listingBlock;
         private HeadReadBlock? _defaultReadBlock;
@@ -3979,6 +4104,7 @@ public sealed class DefaultBranchRefreshTests
         public RemoteBranchHeadObservation? ObserveBranchHead(
             string repositoryRemoteUrl, string branch, CancellationToken cancellationToken = default)
         {
+            Interlocked.Increment(ref _refreshHeadObservations);
             var head = ResolveBranchHead(repositoryRemoteUrl, branch, cancellationToken);
             return head is not null || MissingBranches.Contains(branch) ? new RemoteBranchHeadObservation(head) : null;
         }

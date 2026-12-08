@@ -74,6 +74,7 @@ public sealed class MetricsCollector(
                 PageCacheMisses = metrics.PageCacheMisses
             },
             QueryErrors = metrics.QueryErrors,
+            RefreshAttemptsExhausted = metrics.RefreshAttemptsExhausted,
             BranchIntentsCoalesced = metrics.BranchIntentsCoalesced,
             Maintenance = metrics.Maintenance,
             Crash = CollectCrash(),

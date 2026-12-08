@@ -268,6 +268,17 @@ public sealed record ServiceOptions
     /// </summary>
     public TimeSpan QueuedEnsureMaxAge { get; init; } = TimeSpan.FromHours(DefaultQueuedEnsureMaxAgeHours);
 
+    public int RefreshMaxAttempts { get; init; } = 10;
+
+    internal static int ParseRefreshMaxAttempts(string? value)
+    {
+        if (value is null)
+            return 10;
+        if (int.TryParse(value, out var attempts) && attempts > 0)
+            return attempts;
+        throw new InvalidOperationException("SEXTANT_SERVICE_REFRESH_MAX_ATTEMPTS must be a positive integer.");
+    }
+
     internal const int DefaultQueuedEnsureMaxAgeHours = 168;
     /// <summary>
     /// How long a control write waits before it answers without the single writer (issue #158): a
@@ -697,6 +708,7 @@ public sealed record ServiceOptions
             AncestryCacheMaxBytes = ParseAncestryCacheMaxBytes(Env("ANCESTRY_CACHE_MAX_MB")),
             AncestryBuildTimeout = ParsePositiveSeconds("ANCESTRY_BUILD_TIMEOUT_SECONDS", Env("ANCESTRY_BUILD_TIMEOUT_SECONDS"), 900),
             ExpeditedStreakLimit = ParseExpeditedStreakLimit(Env("EXPEDITED_STREAK_LIMIT")),
+            RefreshMaxAttempts = ParseRefreshMaxAttempts(Environment.GetEnvironmentVariable(EnvPrefix + "REFRESH_MAX_ATTEMPTS")),
             QueuedEnsureMaxAge = TimeSpan.FromHours(EnvInt("QUEUED_ENSURE_MAX_AGE_HOURS") is int ageHours && ageHours > 0
                 ? Math.Min(ageHours, 8760) : DefaultQueuedEnsureMaxAgeHours),
             BuildGeneratorProjects = EnvBool("BUILD_GENERATOR_PROJECTS") ?? true,

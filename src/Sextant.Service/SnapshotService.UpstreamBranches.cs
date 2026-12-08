@@ -491,7 +491,8 @@ public sealed partial class SnapshotService
 
     // Both paths start a dedicated read on their writer turn, after any listing, intake check or publication.
     // The network wait is bounded and outside the SQLite transaction.
-    private async Task<string?> ReadFreshRepairHeadAsync(string repository, string branch, string? tenant = null)
+    private async Task<RemoteBranchHeadObservation?> ObserveFreshRepairHeadAsync(
+        string repository, string branch, string? tenant = null)
     {
         if (_remoteDefaults is not { HasBranchHeadResolver: true } lookup)
             return null;
@@ -499,11 +500,11 @@ public sealed partial class SnapshotService
         using var wait = CancellationTokenSource.CreateLinkedTokenSource(bound.Token, _lifetime.Token);
         try
         {
-            var head = await lookup.ResolveBranchHeadAsync(repository, branch, tenant, wait.Token, forRepair: true)
+            var observation = await lookup.ObserveFreshBranchHeadAsync(repository, branch, tenant, wait.Token)
                 .WaitAsync(wait.Token).ConfigureAwait(false);
             wait.Token.ThrowIfCancellationRequested();
             EnsureLeaseHeld();
-            return head;
+            return observation;
         }
         catch (Exception ex) when (ex is RemoteLookupBusyException || (ex is OperationCanceledException && bound.IsCancellationRequested))
         {
@@ -532,8 +533,8 @@ public sealed partial class SnapshotService
             || !string.Equals(snapshots.GetCommitSha(published.CommitId), request.CommitSha, StringComparison.OrdinalIgnoreCase))
             return (result, null);
 
-        var freshHead = await ReadFreshRepairHeadAsync(request.RepositoryRemoteUrl, candidate.Name, request.LookupTenant)
-            .ConfigureAwait(false);
+        var freshHead = (await ObserveFreshRepairHeadAsync(request.RepositoryRemoteUrl, candidate.Name, request.LookupTenant)
+            .ConfigureAwait(false))?.Head;
         if (freshHead is not null && !string.Equals(request.CommitSha, freshHead, StringComparison.OrdinalIgnoreCase))
             return (result, new DefaultRepairRefusal(request.CommitSha, freshHead, "not_verified_head", null));
         using var bound = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);

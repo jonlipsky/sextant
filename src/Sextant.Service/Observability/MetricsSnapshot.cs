@@ -305,6 +305,8 @@ public sealed record MetricsSnapshot
     public required StorageMetrics Storage { get; init; }
     public required CacheReuseMetrics CacheReuse { get; init; }
     public long QueryErrors { get; init; }
+    public long RefreshAttemptsExhausted { get; init; }
+
     public IReadOnlyDictionary<string, long> BranchIntentsCoalesced { get; init; } =
         new Dictionary<string, long>(StringComparer.Ordinal);
 
