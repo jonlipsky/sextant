@@ -475,7 +475,8 @@ feeds, sandbox and per-job package cache as other projects. Projects are bound a
 (issue #295: pack from the SDK workload manifests, found in `dotnet/packs`, the package folder or a nuget.org-only
 download), whether the properties allow them to load or they remain degraded. The `platform_reference_pack` diagnostic
 does not also report the project as excluded. A clean restore means the reference-pack binding alone is not partial;
-incomplete package restore remains a coverage gap.
+incomplete package restore remains a coverage gap. Versionless .NET 10 Android projects use API 36 and
+bind against `Microsoft.Android.Ref.36` when the Android workload is missing (issue #467).
 See [docs/indexing.md](indexing.md#workspace-loading). Local CLI/daemon users on Linux can run
 `dotnet workload install macos` for `net*-macos` projects; the Apple reference-pack fallback remains opt-in there.
 Version 9 covered #293 and version 11 covers #295. What restore could not do is recorded: per-project

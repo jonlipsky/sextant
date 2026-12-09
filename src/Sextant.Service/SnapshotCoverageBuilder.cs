@@ -266,7 +266,7 @@ public static class SnapshotCoverageBuilder
             packageRestoreClean = !RestoreGapRemains(restore, excluded, versionIndex);
         if (packBindings.Count > 0 && !packageRestoreClean)
             reasons.Add(
-                $"{packBindings.Count} Apple-platform project version(s) were compiled against the platform " +
+                $"{packBindings.Count} project version(s) were compiled against the platform " +
                 $"reference pack without the workload ({NameSample(packBindings.Select(b => VersionName(ReasonPath(checkoutDir, b.ProjectPath), b.TargetFramework)).ToList())}); " +
                 "their package references may still be missing; see the `platform_reference_pack` diagnostics.");
         // A pack-bound project is indexed, not excluded. A clean restore makes the diagnostic informational.
@@ -646,7 +646,7 @@ public static class SnapshotCoverageBuilder
                     $"({NameSample(degradedGaps.Select(p => VersionName(Rel(Path.GetFullPath(p.ProjectPath)), p.TargetFramework)).ToList())}); their references may be incomplete.");
             if (packBound.Count > 0 && !packageRestoreClean)
                 reasons.Add(
-                    $"{packBound.Count} Apple-platform project version(s) were compiled against the platform reference pack " +
+                    $"{packBound.Count} project version(s) were compiled against the platform reference pack " +
                     $"without the workload ({NameSample(packBound.Select(b => VersionName(Rel(Path.GetFullPath(b.ProjectPath)), b.TargetFramework)).ToList())}); their package references may still be missing.");
             if (load.UnattributedFailureCount > 0)
                 reasons.Add($"{load.UnattributedFailureCount} load failure(s) could not be attributed; healthy evaluation of this repository cannot be proven.");
