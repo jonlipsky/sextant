@@ -89,7 +89,8 @@ public static class SnapshotCoverageBuilder
     public static Result Build(
         string checkoutDir, CheckoutResolution resolution, MultiSolutionLoadResult load, Inventory inventory,
         IReadOnlyList<SdkPinOverride>? sdkPinOverrides = null, IReadOnlyList<PlatformRepair>? platformRepairs = null,
-        IReadOnlyList<PackageRestoreProjectIssue>? restoreIssues = null, bool packageRestoreClean = false)
+        IReadOnlyList<PackageRestoreProjectIssue>? restoreIssues = null, bool packageRestoreClean = false,
+        PackageRestoreOutcome? restore = null)
     {
         var comparer = CheckoutInventory.PathComparer;
         var reasons = new List<string>();
@@ -149,7 +150,7 @@ public static class SnapshotCoverageBuilder
         // Issue #352: a project that failed to restore, that the load never saw (an unselected project another one
         // references), and whose file is provably not on disk. Only a project file that fails to load (MSB4025) or is
         // missing (MSB3202) is judged, by the same file evidence as a loaded version; no evidence leaves it a gap.
-        foreach (var issue in restoreIssues ?? [])
+        foreach (var issue in restore?.Projects ?? restoreIssues ?? [])
         {
             if (versionIndex.VersionsOf(issue.Project).Count > 0 || issue.Codes.Count == 0
                 || !issue.Codes.All(c => c is "MSB4025" or "MSB3202")
@@ -261,6 +262,8 @@ public static class SnapshotCoverageBuilder
             }, "project_evaluation_degraded", "project versions failed evaluation");
         }
 
+        if (restore is { Enabled: true })
+            packageRestoreClean = !RestoreGapRemains(restore, excluded, versionIndex);
         if (packBindings.Count > 0 && !packageRestoreClean)
             reasons.Add(
                 $"{packBindings.Count} Apple-platform project version(s) were compiled against the platform " +
@@ -463,8 +466,8 @@ public static class SnapshotCoverageBuilder
 
     /// <summary>
     /// True when the restore left a gap beyond the project exclusions. A restore failure is excluded only when every
-    /// version of the project is excluded and every error code is explained by the exclusion (<c>NU1012</c> and
-    /// <c>NETSDK1084</c> for platform exclusions, <c>MSB3202</c> for a missing project file, <c>MSB4025</c> for a missing or
+    /// version of the project is excluded and every error code is explained by the exclusion (missing platform versions
+    /// and workload errors for platform exclusions, <c>MSB3202</c> for a missing project file, <c>MSB4025</c> for a missing or
     /// legacy-format one and <c>MSB4019</c> for a legacy-format one). A timeout, a restore
     /// that could not start, errors that name no project, a failed solution that reported no project error, or any
     /// other code keeps the gap.
@@ -497,7 +500,8 @@ public static class SnapshotCoverageBuilder
                 .FirstOrDefault(e => ProjectExclusionClassifier.SameFramework(e.TargetFramework, tfm))?.Reason;
             return code switch
             {
-                "NU1012" or "NETSDK1084" => reason == ProjectExclusionReason.PlatformUnavailable,
+                "NU1012" or "NETSDK1084" or "NETSDK1147" or "NETSDK1178" or "NETSDK1139"
+                    => reason == ProjectExclusionReason.PlatformUnavailable,
                 "MSB3202" => reason == ProjectExclusionReason.ProjectFileMissing,
                 // The project file could not be loaded (a missing file, or legacy content this worker cannot evaluate).
                 "MSB4025" => reason is ProjectExclusionReason.ProjectFileMissing or ProjectExclusionReason.LegacyProjectFormat,

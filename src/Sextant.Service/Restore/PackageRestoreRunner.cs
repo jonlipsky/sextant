@@ -82,8 +82,8 @@ public sealed class PackageRestoreRunner(
     // RunProjectUnionAsync/RunTraversalAsync, the retry/partial-skip logic, the static-graph fallback, which projects a
     // partial replay leaves to the traversals) must bump RunnerPolicy so no older output is replayed. "2": a not-clean
     // restore saves its clean projects (#349). "3": Apple restore target versions and app-host suppression are injected
-    // only for versionless Apple TFMs (#438).
-    internal const string RunnerPolicy = "3";
+    // only for versionless Apple TFMs (#438). "4": adds the Android .NET 10 default (#464).
+    internal const string RunnerPolicy = "4";
 
     /// <summary>
     /// Global properties only the restore passes (never the workspace load, whose <see cref="EvaluationGlobalProperties"/>

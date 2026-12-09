@@ -385,12 +385,12 @@ public sealed class LocalIndexerSnapshotWorker(
                 var inventory = SnapshotCoverageBuilder.Inventory.Scan(checkoutDir);
                 pinOverrides = pins.Where(p => p.OverrideApplied).Select(p => p.ToCoverageOverride()).ToList();
                 coverage = SnapshotCoverageBuilder.Build(
-                    checkoutDir, resolution, load, inventory, pinOverrides, restore.PlatformRepairs, restore.Projects,
-                    restore.Enabled && restore.Clean);
+                    checkoutDir, resolution, load, inventory, pinOverrides, restore.PlatformRepairs,
+                    restore: restore);
                 coverage = coverage with { Coverage = SnapshotCoverageBuilder.WithRestoreOutcome(coverage.Coverage, restore, coverage.Exclusions, coverage.Versions) };
                 providerCoverage = SnapshotCoverageBuilder.BuildProviders(
                         checkoutDir, resolution, load, inventory, pinOverrides, plan?.Budget, restore.PlatformRepairs,
-                        restore.Enabled && restore.Clean)
+                        restore.Enabled && !SnapshotCoverageBuilder.RestoreGapRemains(restore, coverage.Exclusions ?? [], coverage.Versions))
                     .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
             }
             AddProviderRestoreGaps(providerCoverage, restore, coverage.Exclusions ?? [], coverage.Versions);
@@ -636,30 +636,7 @@ public sealed class LocalIndexerSnapshotWorker(
         }
 
         if (restore is { Clean: false })
-        {
-            var exclusions = coverage.Exclusions ?? [];
-            var gap = SnapshotCoverageBuilder.RestoreGapRemains(restore, exclusions, coverage.Versions);
-            // Package ids and codes only: a raw restore message can name a package source URL.
-            foreach (var issue in restore.Projects.Where(p => !SnapshotCoverageBuilder.IsRestoreFailureExcluded(p, exclusions, coverage.Versions)))
-            {
-                diagnostics.Add(new ProjectOutcome
-                {
-                    Severity = JobDiagnosticSeverity.Warning,
-                    Code = PackageRestoreIncompleteCode,
-                    ProjectPath = issue.Project,
-                    Message = $"Project '{issue.Project}' did not restore fully ({issue.Describe()}); code that uses the missing packages may not bind."
-                });
-            }
-            foreach (var note in restore.Notes())
-            {
-                diagnostics.Add(new ProjectOutcome
-                {
-                    Severity = gap ? JobDiagnosticSeverity.Warning : JobDiagnosticSeverity.Info,
-                    Code = PackageRestoreIncompleteCode,
-                    Message = note
-                });
-            }
-        }
+            diagnostics.AddRange(BuildRestoreDiagnostics(checkoutDir, restore, coverage.Exclusions ?? [], coverage.Versions));
 
         if (coverage.Coverage.TimeBudget is { Exhausted: true } budget)
         {
@@ -698,6 +675,53 @@ public sealed class LocalIndexerSnapshotWorker(
     /// skipped configured solution, so the failed job records WHY the operator's scoping intent could not be
     /// honored rather than silently falling back to the default selection (issue #109).
     /// </summary>
+    internal static IEnumerable<ProjectOutcome> BuildRestoreDiagnostics(
+        string checkoutDir, PackageRestoreOutcome restore, IReadOnlyList<ProjectExclusion> exclusions, ProjectVersionIndex? versions)
+    {
+        const int maxProjects = 20;
+        var gap = SnapshotCoverageBuilder.RestoreGapRemains(restore, exclusions, versions);
+        // Raw restore messages can contain package source URLs.
+        foreach (var issue in restore.Projects.Take(maxProjects))
+        {
+            var excluded = SnapshotCoverageBuilder.IsRestoreFailureExcluded(issue, exclusions, versions);
+            var frameworks = (versions?.VersionsOf(issue.Project) ?? []).OfType<string>().ToList();
+            if (frameworks.Count == 0)
+                frameworks = ProjectIdentityFactory.ReadDeclaredTargetFrameworks(Path.Combine(checkoutDir, issue.Project)).ToList();
+            var names = frameworks.Where(tfm => tfm.Length is > 0 and <= 64
+                    && tfm.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-'))
+                .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToList();
+            var targets = names.Count > 0
+                ? $" [{PackageRestoreOutcome.JoinCapped(names, 5)}]"
+                : string.Empty;
+            yield return new ProjectOutcome
+            {
+                Severity = excluded ? JobDiagnosticSeverity.Info : JobDiagnosticSeverity.Warning,
+                Code = PackageRestoreIncompleteCode,
+                ProjectPath = issue.Project,
+                Message = $"Project '{issue.Project}'{targets} reported {issue.Describe()}. " +
+                    (excluded ? "The affected project versions were excluded." : "Package references may be incomplete.")
+            };
+        }
+        if (restore.Projects.Count > maxProjects)
+        {
+            yield return new ProjectOutcome
+            {
+                Severity = gap ? JobDiagnosticSeverity.Warning : JobDiagnosticSeverity.Info,
+                Code = PackageRestoreIncompleteCode,
+                Message = $"{restore.Projects.Count - maxProjects} more project(s) reported restore errors."
+            };
+        }
+        foreach (var note in restore.Notes())
+        {
+            yield return new ProjectOutcome
+            {
+                Severity = gap ? JobDiagnosticSeverity.Warning : JobDiagnosticSeverity.Info,
+                Code = PackageRestoreIncompleteCode,
+                Message = note
+            };
+        }
+    }
+
     internal static List<ProjectOutcome> BuildConfigErrorDiagnostics(
         string checkoutDir, CheckoutResolution resolution)
     {

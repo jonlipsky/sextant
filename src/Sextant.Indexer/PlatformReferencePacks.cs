@@ -176,12 +176,15 @@ public static partial class PlatformReferencePacks
     }
 
     internal static bool IsWorkloadInstalled(string dotnetRoot, ApplePlatform platform)
+        => IsWorkloadInstalled(dotnetRoot, platform.Tfm);
+
+    internal static bool IsWorkloadInstalled(string dotnetRoot, string workload)
     {
         var metadata = Path.Combine(dotnetRoot, "metadata", "workloads");
         if (!Directory.Exists(metadata))
             return false;
         return Directory.EnumerateDirectories(metadata)
-            .Any(band => File.Exists(Path.Combine(band, "InstalledWorkloads", platform.Tfm)));
+            .Any(band => File.Exists(Path.Combine(band, "InstalledWorkloads", workload)));
     }
 
     internal static IReadOnlyList<DegradedProject> FindCandidates(
@@ -232,6 +235,8 @@ public static partial class PlatformReferencePacks
 
     private static IEnumerable<string> EnumerateManifests(string manifestsRoot, ApplePlatform platform)
     {
+        if (!Directory.Exists(manifestsRoot))
+            yield break;
         foreach (var band in Directory.EnumerateDirectories(manifestsRoot).OrderByDescending(d => ParseVersion(Path.GetFileName(d)))
                      .ThenByDescending(d => d, StringComparer.Ordinal))
         {

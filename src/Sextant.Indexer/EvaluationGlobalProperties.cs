@@ -36,6 +36,10 @@ public static class EvaluationGlobalProperties
         @"(?:\bnet\d+(?:\.\d+)?-(?:ios|maccatalyst|tvos)(?:\d+(?:\.\d+){0,2})?\b|<\s*UseMaui\b[^>]*>\s*true\s*<)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
 
+    private static readonly Regex AndroidMarker = new(
+        @"(?:\bnet10(?:\.0)?|\))-android\b|<\s*UseMaui\b[^>]*>\s*true\s*<",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
+
     private static readonly Regex XmlComment = new(
         "<!--.*?-->", RegexOptions.Singleline | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
 
@@ -44,8 +48,8 @@ public static class EvaluationGlobalProperties
     /// <summary>
     /// The properties for evaluating <paramref name="projectPaths"/> (absolute project files): empty, or
     /// <c>EnableWindowsTargeting=true</c> when <see cref="TargetsWindows"/> finds a Windows target among them, plus
-    /// a conditional props import when a selected Apple target lacks its workload and
-    /// <paramref name="enableAppleRestoreTargeting"/> is true.
+    /// a conditional props import for versionless Android targets without the workload. The import also supplies
+    /// Apple reference pack defaults when <paramref name="enableAppleRestoreTargeting"/> is true.
     /// </summary>
     public static IReadOnlyList<KeyValuePair<string, string>> For(IEnumerable<string> projectPaths)
         => For(projectPaths, PlatformReferencePacks.DefaultDotnetRoot(), enableAppleRestoreTargeting: true);
@@ -58,8 +62,9 @@ public static class EvaluationGlobalProperties
         var properties = new List<KeyValuePair<string, string>>();
         if (TargetsWindows(paths))
             properties.AddRange(WindowsTargeting);
-        if (enableAppleRestoreTargeting && TargetsApplePlatforms(paths))
-            properties.AddRange(ApplePlatformRestoreTargeting.PropertiesFor(dotnetRoot));
+        properties.AddRange(PlatformRestoreTargeting.PropertiesFor(dotnetRoot,
+            apple: enableAppleRestoreTargeting && TargetsApplePlatforms(paths),
+            android: TargetsMarker(paths, AndroidMarker)));
         return properties;
     }
 

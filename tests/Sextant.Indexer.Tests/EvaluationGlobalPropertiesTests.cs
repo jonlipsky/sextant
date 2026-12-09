@@ -61,6 +61,28 @@ public sealed class EvaluationGlobalPropertiesTests
     }
 
     [TestMethod]
+    public void AndroidRestoreProps_DefaultVersionlessNet10TargetsOnlyWithoutTheWorkload()
+    {
+        var dotnetRoot = Path.Combine(_dir, "dotnet");
+        Directory.CreateDirectory(dotnetRoot);
+        var project = Project("Android",
+            "<TargetFrameworks>net10.0;net10.0-android;net10.0-android36.1;net9.0-android</TargetFrameworks>");
+
+        var import = EvaluationGlobalProperties.For([project], dotnetRoot).Single();
+        Assert.AreEqual("BeforeTargetFrameworkInferenceTargets", import.Key);
+        var contents = File.ReadAllText(import.Value);
+        StringAssert.Contains(contents, "'$(TargetFramework)' == 'net10.0-android'");
+        StringAssert.Contains(contents, "<TargetPlatformVersion Condition=\"'$(TargetPlatformVersion)' == ''\">36.0</TargetPlatformVersion>");
+        Assert.IsFalse(contents.Contains("net10.0-android36.1", StringComparison.Ordinal));
+        Assert.IsFalse(contents.Contains("net9.0-android", StringComparison.Ordinal));
+
+        var installed = Path.Combine(dotnetRoot, "metadata", "workloads", "10.0.400", "InstalledWorkloads", "android");
+        Directory.CreateDirectory(Path.GetDirectoryName(installed)!);
+        File.WriteAllText(installed, string.Empty);
+        Assert.AreEqual(0, EvaluationGlobalProperties.For([project], dotnetRoot).Count);
+    }
+
+    [TestMethod]
     public void AppleRestoreProps_CanBeDisabledForLoadsWithoutTheReferencePackOptIn()
     {
         var dotnetRoot = Path.Combine(_dir, "dotnet");

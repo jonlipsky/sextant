@@ -243,6 +243,28 @@ public class PackageRestoreRepairTests
         finally { Directory.Delete(root, true); }
     }
 
+    [TestMethod]
+    public async Task VersionlessAndroidTarget_RestoresPackagesWithoutTheWorkload()
+    {
+        var root = NewRoot();
+        try
+        {
+            var package = $"Sextant.Android.{Guid.NewGuid():N}";
+            WritePackage(Path.Combine(root, "empty-feed"), package, "1.0.0");
+            var project = AddProject(root, "Android",
+                "<PropertyGroup><TargetFramework>net10.0-android</TargetFramework></PropertyGroup>" +
+                $"<ItemGroup><PackageReference Include=\"{package}\" Version=\"1.0.0\" /></ItemGroup>");
+
+            var outcome = await new PackageRestoreRunner(timeout: TimeSpan.FromMinutes(2))
+                .RunAsync(root, [WriteSolution(root, project)], limit: null, CancellationToken.None, Path.Combine(root, "scratch"));
+
+            Assert.IsTrue(outcome.Clean, string.Join(" | ", outcome.Notes()));
+            using var assets = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "Android", "obj", "project.assets.json")));
+            Assert.IsTrue(assets.RootElement.GetProperty("libraries").TryGetProperty($"{package}/1.0.0", out _));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     private static void WritePackage(string feed, string id, string version, string? dependsOn = null, string? dependsVersion = null)
     {
         var deps = dependsOn is null
