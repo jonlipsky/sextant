@@ -144,7 +144,8 @@ public static class ProjectIdentityFactory
         => suffix.Any(char.IsDigit)
            && KnownTfmPrefixes.Any(p => suffix.StartsWith(p, StringComparison.OrdinalIgnoreCase));
 
-    internal static IReadOnlyList<string> ReadDeclaredTargetFrameworks(string? projectFilePath)
+    /// <summary>Reads literal target frameworks from the project file for use when evaluation is unavailable.</summary>
+    public static IReadOnlyList<string> ReadDeclaredTargetFrameworks(string? projectFilePath)
     {
         if (projectFilePath == null || !File.Exists(projectFilePath)) return Array.Empty<string>();
         try

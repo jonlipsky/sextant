@@ -82,8 +82,9 @@ public class ProjectExclusionCoverageTests
             ],
             packs: [new PlatformPackBinding(ios, "net10.0-ios", "Microsoft.iOS.Ref", "17.0", "packs", 10)]);
 
+        var restore = Restore(false, 1, 1, ("src/Droid/Droid.csproj", ["NU1012"]));
         var result = SnapshotCoverageBuilder.Build(_root, Resolution(), load,
-            new SnapshotCoverageBuilder.Inventory([ios, droid, win, mac], []), packageRestoreClean: true);
+            new SnapshotCoverageBuilder.Inventory([ios, droid, win, mac], []), restore: restore);
 
         Assert.AreEqual(SnapshotCoverageVerdict.Complete, result.Coverage.Verdict, string.Join(" | ", result.Coverage.Reasons));
         Assert.AreEqual(0, result.Coverage.Reasons.Count);
@@ -319,6 +320,34 @@ public class ProjectExclusionCoverageTests
         Assert.AreEqual(SnapshotCoverageVerdict.Complete, coverage.Verdict, string.Join(" | ", coverage.Reasons));
         Assert.AreEqual(0, coverage.Reasons.Count);
         Assert.IsTrue(coverage.Notes!.Count > 0, "the restore notes are kept");
+    }
+
+    [TestMethod]
+    public void RestoreDiagnostics_NameExcludedProjectsAndFrameworks_AndCapTheList()
+    {
+        const string project = "src/Droid/Droid.csproj";
+        var versions = Versions((project, "net10.0-android"));
+        var exclusions = new ProjectExclusion[]
+        {
+            new(project, "net10.0-android", ProjectExclusionReason.PlatformUnavailable, "android; workload_missing")
+        };
+        var restore = Restore(false, 1, 1, (project, ["NU1012", "NETSDK1147"]));
+        Assert.IsFalse(SnapshotCoverageBuilder.RestoreGapRemains(restore, exclusions, versions));
+
+        var diagnostics = LocalIndexerSnapshotWorker.BuildRestoreDiagnostics(_root, restore, exclusions, versions).ToList();
+        var diagnostic = diagnostics.Single(d => d.ProjectPath == project);
+        Assert.AreEqual(JobDiagnosticSeverity.Info, diagnostic.Severity);
+        StringAssert.Contains(diagnostic.Message, "net10.0-android");
+        StringAssert.Contains(diagnostic.Message, "NU1012");
+
+        var more = restore with
+        {
+            Projects = [.. restore.Projects, .. Enumerable.Range(0, 25).Select(i =>
+                new PackageRestoreProjectIssue { Project = $"Other{i}.csproj", Codes = ["NU1012"] })]
+        };
+        diagnostics = LocalIndexerSnapshotWorker.BuildRestoreDiagnostics(_root, more, exclusions, versions).ToList();
+        Assert.AreEqual(20, diagnostics.Count(d => d.ProjectPath is not null));
+        Assert.IsTrue(diagnostics.Any(d => d.Message.Contains("6 more project(s)", StringComparison.Ordinal)));
     }
 
     [TestMethod]

@@ -119,7 +119,7 @@ public static class IndexConfigurationHash
     /// and binding coverage reports the most frequent unbound names with sample locations.
     /// </para>
     /// </remarks>
-    public const string AnalyzerVersion = "17";
+    public const string AnalyzerVersion = "18";
 
     /// <summary>
     /// Computes the configuration hash for a resolved profile. The canonical pre-image is a fixed,
