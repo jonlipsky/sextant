@@ -7,23 +7,25 @@ using Sextant.Core;
 
 namespace Sextant.Indexer;
 
-/// <summary>An Apple platform a project can target (<c>net10.0-ios</c>, ...), with its workload manifest and pack names.</summary>
-public sealed record ApplePlatform(string Tfm, string ManifestId, string PackPrefix)
+/// <summary>A platform a project can target (<c>net10.0-ios</c>, ...), with its workload manifest and pack names.</summary>
+public sealed record ReferencePackPlatform(string Tfm, string ManifestId, string PackPrefix)
 {
-    public static readonly ApplePlatform IOS = new("ios", "microsoft.net.sdk.ios", "Microsoft.iOS.Ref");
-    public static readonly ApplePlatform MacCatalyst = new("maccatalyst", "microsoft.net.sdk.maccatalyst", "Microsoft.MacCatalyst.Ref");
-    public static readonly ApplePlatform TvOS = new("tvos", "microsoft.net.sdk.tvos", "Microsoft.tvOS.Ref");
+    public static readonly ReferencePackPlatform IOS = new("ios", "microsoft.net.sdk.ios", "Microsoft.iOS.Ref");
+    public static readonly ReferencePackPlatform MacCatalyst = new("maccatalyst", "microsoft.net.sdk.maccatalyst", "Microsoft.MacCatalyst.Ref");
+    public static readonly ReferencePackPlatform TvOS = new("tvos", "microsoft.net.sdk.tvos", "Microsoft.tvOS.Ref");
 
-    public static IReadOnlyList<ApplePlatform> All { get; } = [IOS, MacCatalyst, TvOS];
+    public static readonly ReferencePackPlatform Android = new("android", "microsoft.net.sdk.android", "Microsoft.Android.Ref.36");
+
+    public static IReadOnlyList<ReferencePackPlatform> Apple { get; } = [IOS, MacCatalyst, TvOS];
 }
 
-/// <summary>A target framework split into its .NET version and Apple platform (<c>net10.0-ios26.0</c>).</summary>
-public sealed record PlatformTarget(int DotnetMajor, ApplePlatform Platform, Version? PlatformVersion);
+/// <summary>A target framework split into its .NET version and platform (<c>net10.0-ios26.0</c>).</summary>
+public sealed record PlatformTarget(int DotnetMajor, ReferencePackPlatform Platform, Version? PlatformVersion);
 
 /// <summary>A reference pack named by a workload manifest.</summary>
 public sealed record PlatformPackId(string Id, string Version);
 
-internal sealed record PlatformPackDefaultTarget(int DotnetMajor, ApplePlatform Platform, string PlatformVersion);
+internal sealed record PlatformPackDefaultTarget(int DotnetMajor, ReferencePackPlatform Platform, string PlatformVersion);
 
 /// <summary>How a project was bound against a platform reference pack (issue #295).</summary>
 public sealed record PlatformPackBinding(
@@ -76,11 +78,10 @@ public interface IPlatformPackDownloader
 }
 
 /// <summary>
-/// Binds iOS, Mac Catalyst and tvOS projects against their platform reference pack when the workload is missing
-/// (issue #295). The .NET SDK refuses those workloads on Linux, so such a project may fail evaluation or load without the
+/// Binds iOS, Mac Catalyst, tvOS and .NET 10 Android API 36 projects against their platform reference pack when the workload is missing
+/// (issue #295). A project targeting a missing workload may fail evaluation or load without the
 /// platform API references. The reference pack (<c>Microsoft.iOS.Ref.net10.0_27.0</c>) is an ordinary NuGet package that
-/// holds the C# API surface, so its assemblies are added to the project's compilation as metadata references. Only Apple
-/// projects whose target platform is one of the three and whose workload is missing are touched.
+/// holds the C# API surface, so its assemblies are added to the project's compilation as metadata references.
 /// </summary>
 public static partial class PlatformReferencePacks
 {
@@ -91,7 +92,7 @@ public static partial class PlatformReferencePacks
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    [GeneratedRegex(@"^net(?<major>\d+)(?:\.\d+)?-(?<platform>ios|maccatalyst|tvos)(?<version>\d+(?:\.\d+){0,2})?$",
+    [GeneratedRegex(@"^net(?<major>\d+)(?:\.\d+)?-(?<platform>ios|maccatalyst|tvos|android)(?<version>\d+(?:\.\d+){0,2})?$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex TfmPattern();
 
@@ -99,7 +100,7 @@ public static partial class PlatformReferencePacks
         RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex PackNamePattern();
 
-    /// <summary>Splits <paramref name="tfm"/> into .NET version and Apple platform; null for any other framework.</summary>
+    /// <summary>Splits <paramref name="tfm"/> into .NET version and supported platform; null for any other framework.</summary>
     public static PlatformTarget? ParseTarget(string? tfm)
     {
         if (string.IsNullOrWhiteSpace(tfm))
@@ -107,7 +108,13 @@ public static partial class PlatformReferencePacks
         var match = TfmPattern().Match(tfm.Trim());
         if (!match.Success)
             return null;
-        var platform = ApplePlatform.All.First(p => p.Tfm.Equals(match.Groups["platform"].Value, StringComparison.OrdinalIgnoreCase));
+        var platformName = match.Groups["platform"].Value;
+        var major = int.Parse(match.Groups["major"].Value, System.Globalization.CultureInfo.InvariantCulture);
+        if (platformName.Equals("android", StringComparison.OrdinalIgnoreCase))
+            return major == 10 && (!match.Groups["version"].Success || match.Groups["version"].Value is "36" or "36.0")
+                ? new PlatformTarget(major, ReferencePackPlatform.Android, new Version(36, 0))
+                : null;
+        var platform = ReferencePackPlatform.Apple.First(p => p.Tfm.Equals(platformName, StringComparison.OrdinalIgnoreCase));
         Version? version = null;
         if (match.Groups["version"].Success)
         {
@@ -116,11 +123,11 @@ public static partial class PlatformReferencePacks
                 text += ".0";
             Version.TryParse(text, out version);
         }
-        return new PlatformTarget(int.Parse(match.Groups["major"].Value, System.Globalization.CultureInfo.InvariantCulture), platform, version);
+        return new PlatformTarget(major, platform, version);
     }
 
-    /// <summary>True when the pack id is one of the Apple reference packs this feature may download.</summary>
-    public static bool IsAllowedPackId(string? id) => id is not null && PackNamePattern().IsMatch(id);
+    /// <summary>True when the pack id is one of the reference packs this feature may download.</summary>
+    public static bool IsAllowedPackId(string? id) => id == ReferencePackPlatform.Android.PackPrefix || (id is not null && PackNamePattern().IsMatch(id));
 
     /// <summary>True when an evaluation failure message is the missing-workload failure.</summary>
     public static bool IsWorkloadFailure(string? reason) => ProjectExclusionClassifier.IsWorkloadFailure(reason);
@@ -157,7 +164,7 @@ public static partial class PlatformReferencePacks
     internal static IReadOnlyList<PlatformPackDefaultTarget> ResolveDefaultTargets(string dotnetRoot)
     {
         var defaults = new List<PlatformPackDefaultTarget>();
-        foreach (var platform in ApplePlatform.All)
+        foreach (var platform in ReferencePackPlatform.Apple)
         {
             var majors = EnumerateManifests(Path.Combine(dotnetRoot, "sdk-manifests"), platform)
                 .SelectMany(manifest => ReadDotnetMajors(manifest, platform))
@@ -175,7 +182,7 @@ public static partial class PlatformReferencePacks
         return defaults;
     }
 
-    internal static bool IsWorkloadInstalled(string dotnetRoot, ApplePlatform platform)
+    internal static bool IsWorkloadInstalled(string dotnetRoot, ReferencePackPlatform platform)
         => IsWorkloadInstalled(dotnetRoot, platform.Tfm);
 
     internal static bool IsWorkloadInstalled(string dotnetRoot, string workload)
@@ -201,10 +208,16 @@ public static partial class PlatformReferencePacks
                 continue;
             var tfm = ProjectIdentityFactory.ResolveEvaluatedTargetFramework(project);
             var target = ParseTarget(tfm);
-            if (target is null || IsWorkloadInstalled(dotnetRoot, target.Platform)
-                || candidates.Any(candidate => candidate.ProjectId == project.Id))
+            if (target is null || IsWorkloadInstalled(dotnetRoot, target.Platform))
                 continue;
-            candidates.Add(new DegradedProject(path, tfm, "The Apple workload is not installed.")
+            var existing = candidates.FindIndex(candidate => candidate.ProjectId == project.Id);
+            if (existing >= 0)
+            {
+                if (target.Platform == ReferencePackPlatform.Android)
+                    candidates[existing] = candidates[existing] with { TargetFramework = tfm, MissingWorkload = true };
+                continue;
+            }
+            candidates.Add(new DegradedProject(path, tfm, $"The {target.Platform.Tfm} workload is not installed.")
             {
                 ProjectId = project.Id,
                 MissingWorkload = true
@@ -213,7 +226,7 @@ public static partial class PlatformReferencePacks
         return candidates;
     }
 
-    private static IEnumerable<int> ReadDotnetMajors(string manifest, ApplePlatform platform)
+    private static IEnumerable<int> ReadDotnetMajors(string manifest, ReferencePackPlatform platform)
     {
         using var document = JsonDocument.Parse(File.ReadAllText(manifest), new JsonDocumentOptions
         {
@@ -233,7 +246,7 @@ public static partial class PlatformReferencePacks
         }
     }
 
-    private static IEnumerable<string> EnumerateManifests(string manifestsRoot, ApplePlatform platform)
+    private static IEnumerable<string> EnumerateManifests(string manifestsRoot, ReferencePackPlatform platform)
     {
         if (!Directory.Exists(manifestsRoot))
             yield break;
@@ -273,6 +286,17 @@ public static partial class PlatformReferencePacks
             });
             if (!document.RootElement.TryGetProperty("packs", out var packs) || packs.ValueKind != JsonValueKind.Object)
                 return null;
+
+            if (target.Platform == ReferencePackPlatform.Android)
+            {
+                var id = target.Platform.PackPrefix;
+                return packs.TryGetProperty(id, out var androidPack) && androidPack.ValueKind == JsonValueKind.Object
+                    && androidPack.TryGetProperty("version", out var androidVersion)
+                    && androidVersion.ValueKind == JsonValueKind.String
+                    && androidVersion.GetString() is { Length: > 0 } value
+                    ? new PlatformPackId(id, value)
+                    : null;
+            }
 
             var candidates = new List<(PlatformPackId Pack, Version PlatformVersion)>();
             foreach (var pack in packs.EnumerateObject())
@@ -391,7 +415,7 @@ public static partial class PlatformReferencePacks
     }
 
     /// <summary>
-    /// Adds the platform reference pack to every degraded project of <paramref name="degraded"/> that targets an Apple
+    /// Adds the platform reference pack to every degraded project of <paramref name="degraded"/> that targets a supported
     /// platform and failed because its workload is missing. A pack that cannot be obtained leaves the project as it was.
     /// </summary>
     public static async Task<(Solution Solution, IReadOnlyList<PlatformPackBinding> Bindings)> ApplyAsync(
@@ -415,7 +439,7 @@ public static partial class PlatformReferencePacks
             {
                 onDiagnostic?.Invoke(
                     $"Platform reference pack: '{Path.GetFileName(project.ProjectPath)}' ({project.TargetFramework ?? "no TFM"}) not bound: " +
-                    $"apple_target={(target is null ? "no" : "yes")}, workload_failure={(workloadFailure ? "yes" : "no")}, " +
+                    $"platform_target={(target is null ? "no" : "yes")}, workload_failure={(workloadFailure ? "yes" : "no")}, " +
                     $"workspace_project={(roslynProject is null ? "no" : "yes")}; reason: {Excerpt(project.Reason)}");
                 continue;
             }

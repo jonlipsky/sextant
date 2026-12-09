@@ -22,6 +22,7 @@ public sealed class PlatformReferencePacksTests
 
     [DataTestMethod]
     [DataRow("net10.0-ios", "ios", 10, null)]
+    [DataRow("net10.0-android", "android", 10, "36.0")]
     [DataRow("net10.0-maccatalyst", "maccatalyst", 10, null)]
     [DataRow("net9.0-tvos", "tvos", 9, null)]
     [DataRow("net10.0-ios26.0", "ios", 10, "26.0")]
@@ -36,7 +37,7 @@ public sealed class PlatformReferencePacksTests
 
     [DataTestMethod]
     [DataRow("net10.0")]
-    [DataRow("net10.0-android")]
+    [DataRow("net9.0-android")]
     [DataRow("net10.0-windows10.0.19041")]
     [DataRow("netstandard2.0")]
     [DataRow(null)]
@@ -48,10 +49,11 @@ public sealed class PlatformReferencePacksTests
     [DataRow("Microsoft.MacCatalyst.Ref.net10.0_27.0", true)]
     [DataRow("Microsoft.tvOS.Ref.net10.0_27.0", true)]
     [DataRow("Microsoft.Android.Ref.net10.0", false)]
+    [DataRow("Microsoft.Android.Ref.36", true)]
     [DataRow("Newtonsoft.Json", false)]
     [DataRow("Microsoft.iOS.Ref.net10.0_27.0/../x", false)]
     [DataRow("", false)]
-    public void IsAllowedPackId_AllowsOnlyTheAppleReferencePacks(string id, bool allowed) =>
+    public void IsAllowedPackId_AllowsOnlySupportedReferencePacks(string id, bool allowed) =>
         Assert.AreEqual(allowed, PlatformReferencePacks.IsAllowedPackId(id));
 
     [TestMethod]
@@ -64,6 +66,7 @@ public sealed class PlatformReferencePacksTests
     }
 
     [DataTestMethod]
+    [DataRow("net10.0-android", "microsoft.net.sdk.android", "Microsoft.Android.Ref.36", "36.1.69")]
     [DataRow("net10.0-ios", "microsoft.net.sdk.ios", "Microsoft.iOS.Ref.net10.0_27.0", "27.0.10722")]
     [DataRow("net10.0-maccatalyst", "microsoft.net.sdk.maccatalyst", "Microsoft.MacCatalyst.Ref.net10.0_27.0", "27.0.10722")]
     [DataRow("net10.0-tvos", "microsoft.net.sdk.tvos", "Microsoft.tvOS.Ref.net10.0_27.0", "27.0.10722")]
@@ -227,12 +230,15 @@ public sealed class PlatformReferencePacksTests
     }
 
     [TestMethod]
-    public async Task Apply_AddsThePackReferences_SkipsDuplicatesByName_AndAddsTheBaseOnlyWhenMissing()
+    [DataRow("ios", "Microsoft.iOS.Ref.net10.0_27.0", "27.0.10722", "Microsoft.iOS.dll")]
+    [DataRow("android", "Microsoft.Android.Ref.36", "36.1.69", "Mono.Android.dll")]
+    public async Task Apply_AddsThePackReferences_SkipsDuplicatesByName_AndAddsTheBaseOnlyWhenMissing(
+        string platform, string packId, string version, string assembly)
     {
-        WriteManifest("microsoft.net.sdk.ios", ("Microsoft.iOS.Ref.net10.0_27.0", "27.0.10722"));
-        var pack = Path.Combine(_dir, "packs", "Microsoft.iOS.Ref.net10.0_27.0", "27.0.10722", "ref", "net10.0");
+        WriteManifest($"microsoft.net.sdk.{platform}", (packId, version));
+        var pack = Path.Combine(_dir, "packs", packId, version, "ref", "net10.0");
         Directory.CreateDirectory(pack);
-        File.WriteAllBytes(Path.Combine(pack, "Microsoft.iOS.dll"), []);
+        File.WriteAllBytes(Path.Combine(pack, assembly), []);
         File.WriteAllBytes(Path.Combine(pack, "Dup.dll"), []);
         var baseRef = Path.Combine(_dir, "packs", "Microsoft.NETCore.App.Ref", "10.0.1", "ref", "net10.0");
         Directory.CreateDirectory(baseRef);
@@ -250,14 +256,14 @@ public sealed class PlatformReferencePacksTests
         var options = new PlatformPackOptions { DotnetRoot = _dir, ScratchDirectory = _dir, Downloader = downloader };
         var degraded = new[]
         {
-            new DegradedProject("/r/App.csproj", "net10.0-ios", "NETSDK1147: workload ios is not installed") { ProjectId = project.Id }
+            new DegradedProject("/r/App.csproj", $"net10.0-{platform}", "NETSDK1147") { ProjectId = project.Id }
         };
 
         var (solution, bindings) = await PlatformReferencePacks.ApplyAsync(withRef, degraded, options, null, CancellationToken.None);
 
         var names = solution.GetProject(project.Id)!.MetadataReferences
             .OfType<Microsoft.CodeAnalysis.PortableExecutableReference>().Select(r => Path.GetFileName(r.FilePath)).ToList();
-        CollectionAssert.AreEquivalent(new[] { "Dup.dll", "Microsoft.iOS.dll", "System.Runtime.dll" }, names);
+        CollectionAssert.AreEquivalent(new[] { "Dup.dll", assembly, "System.Runtime.dll" }, names);
         Assert.AreEqual(1, bindings.Count);
         Assert.AreEqual("packs", bindings[0].Source);
         Assert.AreEqual(2, bindings[0].ReferenceCount);
@@ -267,7 +273,7 @@ public sealed class PlatformReferencePacksTests
         var again = workspace.AddProject("Q", Microsoft.CodeAnalysis.LanguageNames.CSharp)
             .AddMetadataReference(Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(Path.Combine(baseRef, "System.Runtime.dll")));
         var (solution2, bindings2) = await PlatformReferencePacks.ApplyAsync(again.Solution,
-            [new DegradedProject("/r/Q.csproj", "net10.0-ios", "NETSDK1147") { ProjectId = again.Id }], options, null, CancellationToken.None);
+            [new DegradedProject("/r/Q.csproj", $"net10.0-{platform}", "NETSDK1147") { ProjectId = again.Id }], options, null, CancellationToken.None);
         Assert.AreEqual(2, bindings2.Single().ReferenceCount);
         Assert.AreEqual(3, solution2.GetProject(again.Id)!.MetadataReferences.Count);
     }
