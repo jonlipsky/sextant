@@ -2714,10 +2714,13 @@ their snapshots forever. A service-owned loop cleans them up.
   `SEXTANT_SERVICE_RETENTION_SCHEDULE=false` turns it off. Like a manual pass, it never runs `VACUUM` (#252).
   Compaction stays an offline operator action.
 - **Writer gate: priority and expedited lanes (#333, #403).** The single-writer gate has maintenance-priority,
-  refresh, default-branch expedited and normal lanes. A repository with default-branch work waiting gets a turn
-  before another repository can take a second default-branch turn during that wait. Among eligible repositories,
+  refresh, default-branch expedited and normal lanes. A repository with default-branch work waiting gets a production
+  slot before another repository can start a second default-branch production during that wait. A turn that releases
+  without starting a worker preserves the repository’s place. Among eligible repositories,
   higher configured priority goes first, followed by due refreshes and FIFO order. Durable branch intents still
-  govern per-branch execution order. Refreshes count toward the expedited streak. The control-plane Prometheus
+  govern per-branch execution order. Refreshes count toward the expedited streak. The `default_write_granted` and
+  `default_write_released` logs identify the turn kind and intent, with the job ID or unused reason on release.
+  The control-plane Prometheus
   histogram `sextant_repository_queue_wait_seconds` tracks elapsed time from durable or live admission to each
   actual production start, including replay and refreshes, with a repository label. Maintenance writes (the
   idle-branch retire, the retired-head prune, repository reclaim's
