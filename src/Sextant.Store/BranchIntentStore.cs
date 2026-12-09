@@ -89,6 +89,20 @@ public sealed class BranchIntentStore(SqliteConnection connection)
         return result;
     }
 
+    public bool IsFollowingRefresh(BranchIntent refresh)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT EXISTS(
+                SELECT 1 FROM branch_intents
+                WHERE repository_id = @repository AND branch = @branch AND following_refresh_id = @id);
+            """;
+        command.Parameters.AddWithValue("@repository", refresh.RepositoryId);
+        command.Parameters.AddWithValue("@branch", refresh.Branch);
+        command.Parameters.AddWithValue("@id", refresh.Id);
+        return Convert.ToInt64(command.ExecuteScalar()) != 0;
+    }
+
     /// <summary>Records <paramref name="refreshId"/> as ensure <paramref name="ensureId"/>'s own following refresh.</summary>
     public void SetFollowingRefresh(long ensureId, long refreshId)
     {

@@ -213,10 +213,12 @@ public class DefaultBranchLaneTests
         Assert.IsTrue(high1.IsCompletedSuccessfully);
         Assert.IsFalse(low1.IsCompleted);
 
+        gate.RecordProduction(high1, jobId: 1);
         var high2 = gate.WaitAsync(expedited: true, defaultRepository: high);
         gate.Release();
         Assert.IsTrue(low1.IsCompletedSuccessfully);
         Assert.IsFalse(high2.IsCompleted);
+        gate.RecordProduction(low1, jobId: 2);
         gate.Release();
         Assert.IsTrue(high2.IsCompletedSuccessfully);
         Assert.IsFalse(low2.IsCompleted);

@@ -49,6 +49,55 @@ public sealed class DefaultBranchRefreshTests
     }
 
     [TestMethod]
+    public async Task CoalescedPriorityEnsureDoesNotSendItsReplacementBehindWaitingRefreshes()
+    {
+        _service.Dispose();
+        _service = StartService(repositoryPriorities: new Dictionary<string, int> { [Repo] = 10 });
+        await SeedMainAt("A");
+        var hold = HoldWriter();
+        await _holdStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        _remote.Head = "B";
+
+        try
+        {
+            var baseline = MaxIntentId();
+            var stale = _service.EnsureSnapshotAsync(
+                Request("superseded", "main") with { IsDefaultBranch = true, ExpectedHeadCommit = "A" });
+            await WaitUntil(() => IntentsAfter(baseline, "main").Any(intent => intent.Kind == "ensure"));
+            var ready = _service.EnsureSnapshotAsync(
+                Request("B", "main") with { IsDefaultBranch = true, ExpectedHeadCommit = "A" });
+            for (var i = 0; i < 3; i++)
+            {
+                var refresh = await _service.BeginEnsureSnapshotAsync(Request("B", "main") with
+                {
+                    RepositoryRemoteUrl = $"https://github.com/acme/low-{i}",
+                    IsDefaultBranch = true,
+                    Refresh = true
+                });
+                Assert.AreEqual(SnapshotJobStatus.Queued, refresh.Status);
+            }
+            await WaitUntil(() => _service.WriteGateForTesting.ExpeditedWaiters >= 5
+                && IntentsAfter(baseline, "main").Any(intent => intent.Outcome == "coalesced"));
+
+            var next = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _onProduce = request =>
+            {
+                if (request.CommitSha != "hold")
+                    next.TrySetResult(request.RepositoryRemoteUrl);
+            };
+            _releaseHold.TrySetResult();
+            Assert.AreEqual(Repo, await next.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.AreEqual(SnapshotJobStatus.Coalesced, (await stale.WaitAsync(TimeSpan.FromSeconds(10))).Status);
+            Assert.AreEqual(SnapshotJobStatus.Complete, (await ready.WaitAsync(TimeSpan.FromSeconds(10))).Status);
+        }
+        finally
+        {
+            _releaseHold.TrySetResult();
+            await hold.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [TestMethod]
     public async Task ConfirmedMissingRefreshSettlesAndQueuedRetireRuns()
     {
         await SeedMainAt("A");
@@ -3766,13 +3815,15 @@ public sealed class DefaultBranchRefreshTests
         return cmd.ExecuteScalar() is long id ? new BranchIntentStore(conn).Get(id) : null;
     }
 
-    private SnapshotService StartService(bool useRemote = true, TimeSpan? queuedEnsureMaxAge = null, int refreshMaxAttempts = 10)
+    private SnapshotService StartService(bool useRemote = true, TimeSpan? queuedEnsureMaxAge = null, int refreshMaxAttempts = 10,
+        IReadOnlyDictionary<string, int>? repositoryPriorities = null)
     {
         var options = ServiceTestFixtures.NewOptions(_dbPath) with
         {
             FreshnessCheckInterval = TimeSpan.Zero,
             Maintenance = new MaintenancePolicy { Interval = TimeSpan.Zero },
-            RefreshMaxAttempts = refreshMaxAttempts
+            RefreshMaxAttempts = refreshMaxAttempts,
+            RepositoryQueuePriorities = repositoryPriorities ?? new Dictionary<string, int>()
         };
         if (queuedEnsureMaxAge is { } maxAge)
             options = options with { QueuedEnsureMaxAge = maxAge };

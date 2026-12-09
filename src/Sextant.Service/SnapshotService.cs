@@ -866,11 +866,18 @@ public sealed partial class SnapshotService : IDisposable
             // Replay arrives here after the row owner's admission transaction has committed. Queue ready
             // heads synchronously so the gate can rank them together, and leave blocked heads off the gate.
             var replayIntent = replaySeq is not null && convergence;
-            var turn = needsDefaultLookup || (replayIntent && !ReadCatalog(conn =>
-                new BranchIntentStore(conn).GetByQueuedEnsureId(replaySeq!.Value) is { } intent
-                && IsReadyEnsureIntent(conn, intent)))
+            var readyReplay = replayIntent ? ReadCatalog(conn =>
+            {
+                var intent = new BranchIntentStore(conn).GetByQueuedEnsureId(replaySeq!.Value);
+                return intent is not null && IsReadyEnsureIntent(conn, intent) ? intent : null;
+            }) : null;
+            var defaultTurn = expedited
+                ? new DefaultWriteTurn(convergence && !replayIntent ? "admission" : "ensure",
+                    readyReplay?.Id, readyReplay?.AdmissionId ?? candidateAdmissionId)
+                : null;
+            var turn = needsDefaultLookup || (replayIntent && readyReplay is null)
                 ? null
-                : TakeEnsureWriteTurnLocked(request, expedited);
+                : TakeEnsureWriteTurnLocked(request, expedited, defaultTurn);
             if (turn is not null && !replayIntent)
                 ticket = AdmitAdvanceLocked(request, hash, expedited: expedited);
             if (!request.SuppressesBranchUpdate)
@@ -924,6 +931,8 @@ public sealed partial class SnapshotService : IDisposable
                 }
                 catch
                 {
+                    if (defaultTurn is not null)
+                        defaultTurn.UnusedReason = "admission_failed";
                     if (turn is not null)
                         ReleaseTurn(turn, granted: false);
                     throw;
@@ -932,6 +941,8 @@ public sealed partial class SnapshotService : IDisposable
                 {
                     // The admission transaction found the identical ensure still the branch's newest intent: this
                     // request shares its operation and result, with no intent, worker run or writer turn of its own.
+                    if (defaultTurn is not null)
+                        defaultTurn.UnusedReason = "shared_admission";
                     if (turn is not null)
                         ReleaseTurn(turn, granted: false);
                     Interlocked.Increment(ref _duplicateEnsureAdmissions);
@@ -941,7 +952,7 @@ public sealed partial class SnapshotService : IDisposable
                 }
                 try
                 {
-                    var result = await RunEnsureAsync(request, hash, principal, accepted, turn, ticket, admittedSeq, admitted.HasDurableRow).ConfigureAwait(false);
+                    var result = await RunEnsureAsync(request, hash, principal, accepted, turn, ticket, admittedSeq, admitted.HasDurableRow, defaultTurn).ConfigureAwait(false);
                     if (!SnapshotJobStatus.IsSettled(result.Status) && !_lifetime.IsCancellationRequested && !LeaseLost)
                         DeferQueuedEnsure(admittedSeq, $"ensure_{result.Status}");
                     return result;
@@ -1143,18 +1154,18 @@ public sealed partial class SnapshotService : IDisposable
     // writer stalls for good (ReleaseTurn covers a turn abandoned before it was granted).
     private Task TakeWriteTurnLocked() => TakeWriteTurnLocked(out _);
 
-    private Task TakeEnsureWriteTurnLocked(EnsureSnapshotRequest request, bool expedited) =>
+    private Task TakeEnsureWriteTurnLocked(EnsureSnapshotRequest request, bool expedited, DefaultWriteTurn? defaultTurn) =>
         TakeWriteTurnLocked(out _, expedited: expedited, ensureAdmission: true,
-            defaultRepository: expedited ? RepositoryGrantKey.Of(request.RepositoryRemoteUrl) : null);
+            defaultRepository: expedited ? RepositoryGrantKey.Of(request.RepositoryRemoteUrl) : null, defaultTurn: defaultTurn);
 
     private Task TakeWriteTurnLocked(
         out long admission, bool priority = false, bool expedited = false, bool ensureAdmission = false, bool refresh = false,
-        string? defaultRepository = null)
+        string? defaultRepository = null, DefaultWriteTurn? defaultTurn = null)
     {
         if (!ensureAdmission)
             Interlocked.Increment(ref _ensureAdmissionBarrier);
         admission = Interlocked.Increment(ref _writeAdmissions);
-        var turn = _writeGate.WaitAsync(CancellationToken.None, priority, expedited, refresh, defaultRepository);
+        var turn = _writeGate.WaitAsync(CancellationToken.None, priority, expedited, refresh, defaultRepository, defaultTurn);
         ProgressForTesting?.Invoke();
         return turn;
     }
@@ -1294,13 +1305,14 @@ public sealed partial class SnapshotService : IDisposable
 
     private async Task<EnsureSnapshotResult> RunEnsureAsync(
         EnsureSnapshotRequest request, string hash, AuditCaller principal,
-        TaskCompletionSource<EnsureSnapshotResult> accepted, Task? turn, AdvanceTicket? ticket, long seq, bool hasDurableRow)
+        TaskCompletionSource<EnsureSnapshotResult> accepted, Task? turn, AdvanceTicket? ticket, long seq, bool hasDurableRow,
+        DefaultWriteTurn? defaultTurn)
     {
         using var activity = ServiceTelemetry.Source.StartActivity("ensure_snapshot");
         activity?.SetTag("sextant.repository", request.RepositoryRemoteUrl);
         activity?.SetTag("sextant.commit", request.CommitSha);
 
-        var result = await EnsureSnapshotCoreAsync(request, hash, principal, accepted, turn, ticket, seq, hasDurableRow).ConfigureAwait(false);
+        var result = await EnsureSnapshotCoreAsync(request, hash, principal, accepted, turn, ticket, seq, hasDurableRow, defaultTurn).ConfigureAwait(false);
         if (NeedsBranchConvergence(request))
         {
             var admissionId = ReadCatalog(conn => new BranchIntentStore(conn).GetByQueuedEnsureId(seq)?.AdmissionId);
@@ -1420,12 +1432,22 @@ public sealed partial class SnapshotService : IDisposable
     // a shared, service-owned production per identity, which runs on the turn of the ensure that started it.
     private async Task<EnsureSnapshotResult> EnsureSnapshotCoreAsync(
         EnsureSnapshotRequest request, string hash, AuditCaller principal,
-        TaskCompletionSource<EnsureSnapshotResult> accepted, Task? turn, AdvanceTicket? ticket, long seq, bool hasDurableRow)
+        TaskCompletionSource<EnsureSnapshotResult> accepted, Task? turn, AdvanceTicket? ticket, long seq, bool hasDurableRow,
+        DefaultWriteTurn? defaultTurn)
     {
         var granted = false;
         try
         {
-            return await ExecuteAsync().ConfigureAwait(false);
+            var result = await ExecuteAsync().ConfigureAwait(false);
+            if (defaultTurn is not null && turn is not null)
+                defaultTurn.UnusedReason = result.Attached ? $"attached_{result.Status}" : result.Status;
+            return result;
+        }
+        catch (Exception ex)
+        {
+            if (defaultTurn is not null && turn is not null)
+                defaultTurn.UnusedReason = ex.GetType().Name;
+            throw;
         }
         finally
         {
@@ -1441,10 +1463,14 @@ public sealed partial class SnapshotService : IDisposable
             var ensureIntent = NeedsBranchConvergence(request)
                 ? ReadCatalog(conn => new BranchIntentStore(conn).GetByQueuedEnsureId(seq))
                 : null;
+            if (ensureIntent is not null)
+                defaultTurn?.SetIntent(ensureIntent.Id);
             if (ensureIntent is not null && !ReadCatalog(conn => IsReadyEnsureIntent(conn, ensureIntent)))
             {
                 if (turn is not null)
                 {
+                    if (defaultTurn is not null)
+                        defaultTurn.UnusedReason = ensureIntent.Outcome ?? "intent_not_ready";
                     ReleaseTurn(turn, granted: false);
                     turn = null;
                 }
@@ -1454,7 +1480,11 @@ public sealed partial class SnapshotService : IDisposable
             if (turn is null)
             {
                 lock (_inFlightLock)
-                    turn = TakeEnsureWriteTurnLocked(request, IsDefaultBranchWork(request));
+                {
+                    var expedited = IsDefaultBranchWork(request);
+                    defaultTurn = expedited ? new DefaultWriteTurn("ensure", ensureIntent?.Id, ensureIntent?.AdmissionId) : null;
+                    turn = TakeEnsureWriteTurnLocked(request, expedited, defaultTurn);
+                }
             }
 
             // The identity is already producing: report its job at once, so a re-ensure — e.g. the retry of a
@@ -1838,6 +1868,7 @@ public sealed partial class SnapshotService : IDisposable
         {
             // Issue #148: the worker runs on the SERVICE lifetime, never a caller's token — a caller that
             // disconnects or times out must not throw away a long index run. Only shutdown cancels it.
+            _writeGate.RecordProduction(_writerTurn.Value, jobId);
             result = await ContinueOffWorkerStack(_worker.ProduceAsync(workRequest, hash, scratch, productionCancellation)).ConfigureAwait(false);
         }
         catch (Exception) when (!LeaseLost && productionCancellation.IsCancellationRequested

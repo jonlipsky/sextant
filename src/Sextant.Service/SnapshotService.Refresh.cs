@@ -193,7 +193,12 @@ public sealed partial class SnapshotService
         var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
         foreach (var marker in pending)
         {
-            var head = ReadCatalog(conn => new BranchIntentStore(conn).Head(marker.RepositoryId, marker.Branch));
+            var (head, convergence) = ReadCatalog(conn =>
+            {
+                var intents = new BranchIntentStore(conn);
+                var head = intents.Head(marker.RepositoryId, marker.Branch);
+                return (head, head is { Kind: "refresh" } && intents.IsFollowingRefresh(head));
+            });
             if (head is not { Kind: "refresh", AdmissionId: var headAdmission }
                 || !string.Equals(headAdmission, marker.AdmissionId, StringComparison.Ordinal))
                 continue;
@@ -224,11 +229,12 @@ public sealed partial class SnapshotService
                 var deferred = RetryPending(marker.NextAttemptAt, now);
                 Log($"refresh_turn_armed admission_id={marker.AdmissionId} due_at={marker.NextAttemptAt} " +
                     $"lane={(deferred ? "retry" : "refresh")}");
+                var defaultTurn = new DefaultWriteTurn(convergence ? "convergence" : "refresh", head.Id, marker.AdmissionId);
                 Task? turn = !deferred
-                    ? QueueRefreshTurnLocked(marker.RepositoryUrl)
+                    ? QueueRefreshTurnLocked(marker.RepositoryUrl, defaultTurn)
                     : null;
                 var operation = Task.Run(
-                    () => RunPendingRefreshAsync(marker.AdmissionId, completion, turn), CancellationToken.None);
+                    () => RunPendingRefreshAsync(marker.AdmissionId, completion, turn, defaultTurn), CancellationToken.None);
                 _refreshTurns.Add(marker.AdmissionId, operation);
                 _operations.Add(operation);
                 _ = operation.ContinueWith(
@@ -254,7 +260,8 @@ public sealed partial class SnapshotService
     }
 
     private async Task<EnsureSnapshotResult> RunPendingRefreshAsync(
-        string admissionId, TaskCompletionSource<EnsureSnapshotResult> completion, Task? firstTurn)
+        string admissionId, TaskCompletionSource<EnsureSnapshotResult> completion, Task? firstTurn,
+        DefaultWriteTurn defaultTurn)
     {
         var lifetime = _lifetime.Token;
         var turn = firstTurn;
@@ -341,7 +348,11 @@ public sealed partial class SnapshotService
                 lock (_inFlightLock)
                     _refreshRetryWakeups.Remove(admissionId);
 
-                turn ??= TakeRefreshTurn(marker.RepositoryUrl);
+                if (turn is null)
+                {
+                    defaultTurn.UnusedReason = "not_started";
+                    turn = TakeRefreshTurn(marker.RepositoryUrl, defaultTurn);
+                }
                 var granted = false;
                 var claimed = false;
                 // Issue #273 (B1): this turn's claim token. It is live only while the turn runs, so a claim it leaves
@@ -388,6 +399,7 @@ public sealed partial class SnapshotService
                     }
                     if (!claimed)
                     {
+                        defaultTurn.UnusedReason = "claim_failed";
                         var current = ReadCatalog(conn => new PendingRefreshStore(conn).GetByAdmissionId(admissionId));
                         if (current is null)
                         {
@@ -420,6 +432,7 @@ public sealed partial class SnapshotService
                         ?.AdmittedAt ?? marker.AdmittedAt;
                     if (latestAdmission < (_timeProvider.GetUtcNow() - _options.QueuedEnsureMaxAge).ToUnixTimeMilliseconds())
                     {
+                        defaultTurn.UnusedReason = "expired";
                         var expired = ExpireRefresh(marker, claimTurn);
                         claimed = false;
                         completion.TrySetResult(expired);
@@ -430,6 +443,7 @@ public sealed partial class SnapshotService
                     var remoteHead = await ObserveFreshRepairHeadAsync(marker.RepositoryUrl, marker.Branch).ConfigureAwait(false);
                     if (remoteHead is { Head: null })
                     {
+                        defaultTurn.UnusedReason = "remote_ref_missing";
                         SettleRefreshFailure(marker, claimTurn, "branch_gone", "remote_ref_missing");
                         claimed = false;
                         continue;
@@ -437,6 +451,7 @@ public sealed partial class SnapshotService
                     if (remoteHead?.Head is not { } head)
                     {
                         // Rule 1 indexes only a verified head. Lookup failures retry on their own due time.
+                        defaultTurn.UnusedReason = "remote_head_unknown";
                         RetryRefresh(marker, claimTurn, "remote_head_unknown");
                         claimed = false;
                         continue;
@@ -450,6 +465,7 @@ public sealed partial class SnapshotService
                     };
                     request = PinEnsureRepositorySpelling(request).Request;
                     var result = await ProduceOrAttachRefreshAsync(request, marker).ConfigureAwait(false);
+                    defaultTurn.UnusedReason = result.Attached ? $"attached_{result.Status}" : result.Status;
                     if (result.Status is SnapshotJobStatus.Complete or SnapshotJobStatus.Partial)
                     {
                         RemoteBranchStateObservation? observation;
@@ -575,6 +591,7 @@ public sealed partial class SnapshotService
                 catch (Exception ex)
                 {
                     failure = ex;
+                    defaultTurn.UnusedReason = ex.GetType().Name;
                     failedWhileClaimed = claimed;
                     Log($"pending_refresh_failed admission_id={admissionId} error={ex.GetType().Name}");
                 }
@@ -655,18 +672,18 @@ public sealed partial class SnapshotService
         }
     }
 
-    private Task TakeRefreshTurn(string repositoryUrl)
+    private Task TakeRefreshTurn(string repositoryUrl, DefaultWriteTurn defaultTurn)
     {
         lock (_inFlightLock)
         {
             ThrowIfStopping();
-            return QueueRefreshTurnLocked(repositoryUrl);
+            return QueueRefreshTurnLocked(repositoryUrl, defaultTurn);
         }
     }
 
-    private Task QueueRefreshTurnLocked(string repositoryUrl) =>
+    private Task QueueRefreshTurnLocked(string repositoryUrl, DefaultWriteTurn defaultTurn) =>
         TakeWriteTurnLocked(out _, ensureAdmission: true, refresh: true,
-            defaultRepository: RepositoryGrantKey.Of(repositoryUrl));
+            defaultRepository: RepositoryGrantKey.Of(repositoryUrl), defaultTurn: defaultTurn);
 
     // Admits a refresh with its own public admission id, replacing eligible pending work at the branch tail. Caller owns
     // the transaction.

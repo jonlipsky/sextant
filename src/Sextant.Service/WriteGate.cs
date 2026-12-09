@@ -36,6 +36,9 @@ internal sealed class WriteGate
     private static TaskCompletionSource NewHoldSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task? _holderTurn;
     private bool _holderIsPriority;
+    private string? _holderRepository;
+    private DefaultWriteTurn? _holderDefault;
+    private long? _holderJobId;
     private bool _holderIsExpedited;
     private DateTimeOffset _holderSince;
     private TimeSpan _priorityBurst;
@@ -100,7 +103,7 @@ internal sealed class WriteGate
     /// </summary>
     public Task WaitAsync(
         CancellationToken cancellationToken = default, bool priority = false, bool expedited = false, bool refresh = false,
-        string? defaultRepository = null)
+        string? defaultRepository = null, DefaultWriteTurn? defaultTurn = null)
     {
         if (cancellationToken.IsCancellationRequested)
             return Task.FromCanceled(cancellationToken);
@@ -111,11 +114,11 @@ internal sealed class WriteGate
             if (!_held)
             {
                 var granted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                Take(priority, expedited || refresh, granted.Task, defaultRepository);
+                Take(priority, expedited || refresh, granted.Task, defaultRepository, defaultTurn);
                 granted.SetResult();
                 return granted.Task;
             }
-            waiter = new Waiter(priority, expedited || refresh, defaultRepository, _defaultGrants);
+            waiter = new Waiter(priority, expedited || refresh, defaultRepository, _defaultGrants, defaultTurn);
             waiter.Node = (priority ? _priority : refresh ? _refresh : expedited ? _expedited : _normal).AddLast(waiter);
             // Registered under the lock, so a grant (Release disposes it after taking the lock) can never run before it
             // is assigned. A token cancelled in the meantime runs Cancel inline (the lock is re-entrant).
@@ -153,10 +156,19 @@ internal sealed class WriteGate
             else if (_holderIsExpedited)
                 _expeditedStreak++;
 
+            if (_holderDefault is { } work)
+            {
+                var outcome = _holderJobId is long jobId ? $"produced job_id={jobId}" : $"unused reason={work.UnusedReason}";
+                _log?.Invoke($"default_write_released repository={_holderRepository} {work.Describe()} outcome={outcome}");
+            }
+
             next = PickNext();
             if (next is null)
             {
                 _held = false;
+                _holderDefault = null;
+                _holderRepository = null;
+                _holderJobId = null;
                 _holderIsPriority = false;
                 _holderIsExpedited = false;
                 _priorityBurst = TimeSpan.Zero;
@@ -166,7 +178,7 @@ internal sealed class WriteGate
             {
                 next.Node!.List!.Remove(next.Node);
                 next.Node = null;
-                Take(next.Priority, next.Expedited, next.Turn.Task, next.Repository);
+                Take(next.Priority, next.Expedited, next.Turn.Task, next.Repository, next.DefaultTurn);
             }
         }
         released.TrySetResult();
@@ -221,7 +233,7 @@ internal sealed class WriteGate
                     Math.Max(waiter.QueuedAfterGrant, _lastDefaultGrant.GetValueOrDefault(repository)));
         }
 
-        // A grant restarts the waiting interval for that repository's next turn. A repository
+        // A production restarts the waiting interval for that repository's next turn. A repository
         // that already went during any other repository's interval cannot go again yet.
         // Rank eligible repositories by priority, then by existing refresh/FIFO order.
         Waiter? best = null;
@@ -245,22 +257,23 @@ internal sealed class WriteGate
     }
 
     // Caller holds _lock.
-    private void Take(bool priority, bool expedited, Task turn, string? repository)
+    private void Take(bool priority, bool expedited, Task turn, string? repository, DefaultWriteTurn? defaultTurn)
     {
         if (_refresh.Count == 0 && _expedited.Count == 0)
             _lastDefaultGrant.Clear();
         if (!priority && expedited)
         {
-            if (repository is not null)
-                _lastDefaultGrant[repository] = ++_defaultGrants;
             var repositoryPriority = repository is null ? 0 : _repositoryPriorities.GetValueOrDefault(repository);
-            _log?.Invoke($"default_write_granted repository={repository ?? "(unknown)"} priority={repositoryPriority}");
+            _log?.Invoke($"default_write_granted repository={repository ?? "(unknown)"} priority={repositoryPriority} {defaultTurn?.Describe() ?? "kind=unspecified intent_id=none"}");
         }
         _held = true;
         if (_holdReleased.Task.IsCompleted)
             _holdReleased = NewHoldSignal();
         _holderTurn = turn;
         _holderIsPriority = priority;
+        _holderRepository = repository;
+        _holderDefault = defaultTurn;
+        _holderJobId = null;
         _holderIsExpedited = !priority && expedited;
         _holderSince = _time.GetUtcNow();
         if (priority)
@@ -268,6 +281,19 @@ internal sealed class WriteGate
         _priorityBurst = TimeSpan.Zero;
         if (!expedited)
             _expeditedStreak = 0;
+    }
+
+    internal void RecordProduction(Task? turn, long jobId)
+    {
+        lock (_lock)
+        {
+            if (!_held || !_holderIsExpedited || !ReferenceEquals(turn, _holderTurn) || _holderJobId is not null)
+                return;
+            // A stale or attach-only turn did not give the repository a production slot.
+            _holderJobId = jobId;
+            if (_holderRepository is { } repository)
+                _lastDefaultGrant[repository] = ++_defaultGrants;
+        }
     }
 
     internal bool Owns(Task? turn)
@@ -289,14 +315,30 @@ internal sealed class WriteGate
         waiter.Turn.TrySetCanceled();
     }
 
-    private sealed class Waiter(bool priority, bool expedited, string? repository, long queuedAfterGrant)
+    private sealed class Waiter(bool priority, bool expedited, string? repository, long queuedAfterGrant, DefaultWriteTurn? defaultTurn)
     {
         public string? Repository { get; } = repository;
+        public DefaultWriteTurn? DefaultTurn { get; } = defaultTurn;
         public long QueuedAfterGrant { get; } = queuedAfterGrant;
         public bool Priority { get; } = priority;
         public bool Expedited { get; } = expedited;
         public TaskCompletionSource Turn { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public LinkedListNode<Waiter>? Node { get; set; }
         public CancellationTokenRegistration Registration { get; set; }
+    }
+}
+
+internal sealed class DefaultWriteTurn(string kind, long? intentId = null, string? admissionId = null)
+{
+    private long _intentId = intentId ?? 0;
+
+    public string UnusedReason { get; set; } = "not_started";
+
+    public void SetIntent(long id) => Interlocked.Exchange(ref _intentId, id);
+
+    public string Describe()
+    {
+        var id = Interlocked.Read(ref _intentId);
+        return $"kind={kind} intent_id={(id == 0 ? "none" : id.ToString())} admission_id={admissionId ?? "none"}";
     }
 }
