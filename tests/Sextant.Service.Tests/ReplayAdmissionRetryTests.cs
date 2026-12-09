@@ -10,6 +10,58 @@ public sealed class ReplayAdmissionRetryTests
     private const string Repository = "https://github.com/acme/replay-retry";
 
     [TestMethod]
+    public async Task StartupReplay_RanksReadyDefaultBranchIntentsAcrossRepositories()
+    {
+        var dbPath = ServiceTestFixtures.NewDbPath();
+        const string preferred = "https://github.com/acme/monorepo";
+        var options = ServiceTestFixtures.NewOptions(dbPath) with
+        {
+            RepositoryQueuePriorities = ServiceOptions.ParseRepositoryQueuePriorities(
+                """{"https://github.com/acme/monorepo":10}""")
+        };
+        try
+        {
+            using (var previous = new IndexDatabase(dbPath))
+            {
+                previous.RunMigrations();
+                var now = DateTimeOffset.UtcNow;
+                long seq = 0;
+                foreach (var (repository, branch, commit) in new[]
+                {
+                    (Repository, "main", "A"),
+                    ("https://github.com/acme/editor", "main", "A"),
+                    (preferred, "main", "A"),
+                    (preferred, "next", "B")
+                })
+                {
+                    var request = new EnsureSnapshotRequest
+                    {
+                        RepositoryRemoteUrl = repository, CommitSha = commit, BranchName = branch, IsDefaultBranch = true
+                    };
+                    InsertQueued(previous, options, ++seq, request, now);
+                    AdmitIntent(previous, seq, request, now);
+                }
+            }
+
+            using var db = new IndexDatabase(dbPath);
+            var starts = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var worker = new FakeSnapshotWorker(db, (self, request) =>
+            {
+                starts.Enqueue($"{request.RepositoryRemoteUrl}@{request.BranchName}");
+                return SnapshotWorkResult.Complete(ServiceTestFixtures.PublishComplete(self.Database, request));
+            });
+            using var service = SnapshotService.Start(options, worker, db, remoteDefaults: new Remote());
+            await WaitUntil(() => starts.Count == 4);
+            var expected = new[] { $"{preferred}@main", $"{Repository}@main", "https://github.com/acme/editor@main", $"{preferred}@next" };
+            Assert.AreEqual(string.Join(", ", expected), string.Join(", ", starts));
+        }
+        finally
+        {
+            SqliteTestDatabase.Delete(dbPath);
+        }
+    }
+
+    [TestMethod]
     public async Task FailedAdmission_RetriesOnClock_ThenSurvivesRestart()
     {
         await ExerciseRetry(stopBeforeRetry: false);

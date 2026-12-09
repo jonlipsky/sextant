@@ -25,6 +25,7 @@ internal sealed class WriteGate
     private readonly LinkedList<Waiter> _refresh = new();
     private readonly LinkedList<Waiter> _expedited = new();
     private readonly TimeProvider _time;
+    private readonly Action<string>? _log;
     private readonly IReadOnlyDictionary<string, int> _repositoryPriorities;
     private readonly Dictionary<string, long> _lastDefaultGrant = new(StringComparer.Ordinal);
     private long _defaultGrants;
@@ -41,10 +42,11 @@ internal sealed class WriteGate
     private int _expeditedStreak;
 
     public WriteGate(TimeProvider? time = null, TimeSpan? priorityBurstBudget = null, int? expeditedStreakLimit = null,
-        IReadOnlyDictionary<string, int>? repositoryPriorities = null)
+        IReadOnlyDictionary<string, int>? repositoryPriorities = null, Action<string>? log = null)
     {
         _repositoryPriorities = repositoryPriorities ?? new Dictionary<string, int>();
         _time = time ?? TimeProvider.System;
+        _log = log;
         PriorityBurstBudget = priorityBurstBudget ?? DefaultPriorityBurstBudget;
         ExpeditedStreakLimit = Math.Max(1, expeditedStreakLimit ?? DefaultExpeditedStreakLimit);
     }
@@ -247,8 +249,13 @@ internal sealed class WriteGate
     {
         if (_refresh.Count == 0 && _expedited.Count == 0)
             _lastDefaultGrant.Clear();
-        if (!priority && expedited && repository is not null)
-            _lastDefaultGrant[repository] = ++_defaultGrants;
+        if (!priority && expedited)
+        {
+            if (repository is not null)
+                _lastDefaultGrant[repository] = ++_defaultGrants;
+            var repositoryPriority = repository is null ? 0 : _repositoryPriorities.GetValueOrDefault(repository);
+            _log?.Invoke($"default_write_granted repository={repository ?? "(unknown)"} priority={repositoryPriority}");
+        }
         _held = true;
         if (_holdReleased.Task.IsCompleted)
             _holdReleased = NewHoldSignal();

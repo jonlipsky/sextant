@@ -151,7 +151,7 @@ public sealed partial class SnapshotService : IDisposable
         _freshness = new DefaultBranchFreshnessTracker(
             _timeProvider, 3 * _options.FreshnessCheckInterval + TimeSpan.FromMinutes(1));
         _writeGate = new WriteGate(_timeProvider, expeditedStreakLimit: options.ExpeditedStreakLimit,
-            repositoryPriorities: options.RepositoryQueuePriorities);
+            repositoryPriorities: options.RepositoryQueuePriorities, log: Log);
         _jobIds = new JobIdReservations(
             JobIdReservations.FloorPathFor(options.CatalogDbPath),
             () => ReadCatalog(conn => new SnapshotJobStore(conn).MaxJobId()));
@@ -262,15 +262,18 @@ public sealed partial class SnapshotService : IDisposable
                 service._jobIds.Load();
                 service.LogTenantGrantLease();
                 service.ReconcileOnStartup();
+                // Queue the ready durable heads as a batch before selecting the first writer.
+                service._writeGate.Wait();
                 try
                 {
                     service.ReplayDurableAdmissions();
+                    service.StartIntentScheduling();
                 }
                 finally
                 {
                     service._replayAdmissions.TrySetResult();
+                    service._writeGate.Release();
                 }
-                service.StartIntentScheduling();
                 service.StartMaintenanceLoop();
                 service.StartObservabilityLoops();
                 return service;
@@ -860,13 +863,15 @@ public sealed partial class SnapshotService : IDisposable
             var expedited = IsDefaultBranchWork(request);
             var needsDefaultLookup = request.RestrictsImplicitDefault && !request.SuppressesBranchUpdate
                 && !RepositoryHasDefaultBranch(request.RepositoryRemoteUrl);
-            // Issue #273: a replayed intent-backed ensure reserves no turn at admission. Its order is its branch intent,
-            // and its admission may retry indefinitely, which must never hold a granted writer turn; it takes its turn
-            // once admitted (as the #199 lookup path does).
-            var turn = needsDefaultLookup || (replaySeq is not null && persist)
+            // Replay arrives here after the row owner's admission transaction has committed. Queue ready
+            // heads synchronously so the gate can rank them together, and leave blocked heads off the gate.
+            var replayIntent = replaySeq is not null && convergence;
+            var turn = needsDefaultLookup || (replayIntent && !ReadCatalog(conn =>
+                new BranchIntentStore(conn).GetByQueuedEnsureId(replaySeq!.Value) is { } intent
+                && IsReadyEnsureIntent(conn, intent)))
                 ? null
                 : TakeEnsureWriteTurnLocked(request, expedited);
-            if (turn is not null)
+            if (turn is not null && !replayIntent)
                 ticket = AdmitAdvanceLocked(request, hash, expedited: expedited);
             if (!request.SuppressesBranchUpdate)
             {
@@ -1155,7 +1160,10 @@ public sealed partial class SnapshotService : IDisposable
     }
 
     private bool IsDefaultBranchWork(EnsureSnapshotRequest request) =>
-        !request.SuppressesBranchUpdate && (request.IsDefaultBranch == true || ReadCatalog(conn =>
+        !request.SuppressesBranchUpdate && (request.IsDefaultBranch == true
+            || (request.VerifiedRemoteDefaultBranch is { } verified
+                && string.Equals(verified, request.BranchName ?? "main", StringComparison.Ordinal))
+            || ReadCatalog(conn =>
         {
             var snapshots = new SnapshotStore(conn);
             return snapshots.GetRepositoryId(request.RepositoryRemoteUrl) is long repository
@@ -1180,6 +1188,13 @@ public sealed partial class SnapshotService : IDisposable
                         _writeGate.Release();
                 },
                 CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    private bool IsReadyEnsureIntent(SqliteConnection conn, BranchIntent intent)
+    {
+        var intents = new BranchIntentStore(conn);
+        return intents.Head(intent.RepositoryId, intent.Branch) is { } head && head.Id == intent.Id
+            && !RetryPending(head.NextAttemptAt, _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
     }
 
     private async Task WaitForBranchIntentHeadAsync(
@@ -1421,36 +1436,25 @@ public sealed partial class SnapshotService : IDisposable
         async Task<EnsureSnapshotResult> ExecuteAsync()
         {
             if (turn is null)
-            {
                 request = await WithVerifiedRemoteDefaultAsync(request).ConfigureAwait(false);
-                lock (_inFlightLock)
-                {
-                    var expedited = IsDefaultBranchWork(request);
-                    turn = TakeEnsureWriteTurnLocked(request, expedited);
-                }
-            }
 
             var ensureIntent = NeedsBranchConvergence(request)
                 ? ReadCatalog(conn => new BranchIntentStore(conn).GetByQueuedEnsureId(seq))
                 : null;
-            if (ensureIntent is not null)
+            if (ensureIntent is not null && !ReadCatalog(conn => IsReadyEnsureIntent(conn, ensureIntent)))
             {
-                var atHead = ReadCatalog(conn =>
-                {
-                    var intents = new BranchIntentStore(conn);
-                    return intents.Head(ensureIntent.RepositoryId, ensureIntent.Branch)?.Id == ensureIntent.Id
-                        && !RetryPending(intents.Get(ensureIntent.Id)?.NextAttemptAt,
-                            _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
-                });
-                if (!atHead)
+                if (turn is not null)
                 {
                     ReleaseTurn(turn, granted: false);
                     turn = null;
-                    await WaitForBranchIntentHeadAsync(
-                        ensureIntent.RepositoryId, ensureIntent.Branch, ensureIntent.Id, _lifetime.Token).ConfigureAwait(false);
-                    lock (_inFlightLock)
-                        turn = TakeEnsureWriteTurnLocked(request, IsDefaultBranchWork(request));
                 }
+                await WaitForBranchIntentHeadAsync(
+                    ensureIntent.RepositoryId, ensureIntent.Branch, ensureIntent.Id, _lifetime.Token).ConfigureAwait(false);
+            }
+            if (turn is null)
+            {
+                lock (_inFlightLock)
+                    turn = TakeEnsureWriteTurnLocked(request, IsDefaultBranchWork(request));
             }
 
             // The identity is already producing: report its job at once, so a re-ensure — e.g. the retry of a
