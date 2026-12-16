@@ -1190,7 +1190,13 @@ public sealed partial class SnapshotService : IDisposable
     private void ReleaseTurn(Task turn, bool granted)
     {
         if (granted)
-            _writeGate.Release();
+        {
+            try
+            {
+                if (_writeGate.Produced(turn)) InterleaveRetention(turn);
+            }
+            finally { _writeGate.Release(); }
+        }
         else
             turn.ContinueWith(
                 t =>
@@ -3418,6 +3424,7 @@ public sealed partial class SnapshotService : IDisposable
     // (issue #333). Batches still commit one by one inside the hold; only the gate is kept.
     internal sealed class RetentionPassTimer
     {
+        public RetentionPlan? WaitingPlan;
         public double PlanMs, WriterWaitMs, DeleteMs, TailMs, VacuumMs, AuditMs;
 
         private readonly long _startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -3502,6 +3509,7 @@ public sealed partial class SnapshotService : IDisposable
                 var asked = System.Diagnostics.Stopwatch.GetTimestamp();
                 try
                 {
+                    service.OfferPlan(WaitingPlan);
                     var turn = service._writeGate.WaitAsync(ct, priority: true);
                     await turn.ConfigureAwait(false);
                     // Set before anything that could throw, so EndTurn always releases a granted turn.
@@ -3511,6 +3519,7 @@ public sealed partial class SnapshotService : IDisposable
                 }
                 finally
                 {
+                    if (WaitingPlan != null) service.TakePlan();
                     var waitMs = System.Diagnostics.Stopwatch.GetElapsedTime(asked).TotalMilliseconds;
                     WriterWaitMs += waitMs;
                     service._metrics.RecordMaintenanceWriterWait(waitMs);
@@ -3659,8 +3668,10 @@ public sealed partial class SnapshotService : IDisposable
         }
         finally
         {
+            timer.WaitingPlan = null;
             if (timer.Priority && execute && scope.Plan is { FileSweepCompleted: true })
                 NoteScheduledSweepDone(files: true, texts: false);
+            if (timer.Priority && execute) OfferPlan(scope.Plan);
         }
     }
 
@@ -3705,12 +3716,20 @@ public sealed partial class SnapshotService : IDisposable
             var planStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
-                using var reader = OpenReadConnection();
-                var planner = new RetentionService(reader, _options.Retention, fileSweep: timer.Priority ? _scheduledFileCursor : _fileSweepCursor,
-                    sweepFileVersions: !scheduledDay.FilesDone);
-                if (RetentionSweepSpansPerPass is { } spans) planner.SweepSpansPerPass = spans;
-                planner.PlanStageHook = stage => RetentionPlanStageHook?.Invoke(planner, stage);
-                plan = planner.CreatePlan(pass.Token, limit);
+                if (timer.Priority && TakePlan() is { RemainingSnapshots: > 0 } cached)
+                {
+                    plan = cached;
+                    plan.ResumeSweep();
+                }
+                else
+                {
+                    using var reader = OpenReadConnection();
+                    var planner = new RetentionService(reader, _options.Retention, fileSweep: timer.Priority ? _scheduledFileCursor : _fileSweepCursor,
+                        sweepFileVersions: !scheduledDay.FilesDone);
+                    if (RetentionSweepSpansPerPass is { } spans) planner.SweepSpansPerPass = spans;
+                    planner.PlanStageHook = stage => RetentionPlanStageHook?.Invoke(planner, stage);
+                    plan = planner.CreatePlan(pass.Token, limit);
+                }
             }
             finally
             {
@@ -3725,12 +3744,20 @@ public sealed partial class SnapshotService : IDisposable
             var deferredNow = deferred.Count == 0 ? [] : plan.ExcludeSnapshots(deferred);
             report = plan.Report with { OversizedDeferredSnapshotIds = deferredNow };
 
+            var backlog = plan.RemainingSnapshots > 0;
+            var tailFirst = backlog && plan.HasEarlyTail;
+            if (timer.Priority && backlog) timer.WaitingPlan = plan;
             var batchPassBound = false;
             do
             {
                 var batch = await timer.WriteAsync(this, () =>
                 {
                     pass.Token.ThrowIfCancellationRequested();
+                    if (timer.Priority && backlog)
+                    {
+                        SweepBacklogTexts(new RetentionService(_conn, _options.Retention), pass.Token, limit, ref report);
+                        backlog = false;
+                    }
                     var remaining = limit - timer.BudgetElapsed();
                     batchPassBound = remaining < RetentionService.BatchTimeLimit;
                     var batchLimit = batchPassBound ? remaining : RetentionService.BatchTimeLimit;
@@ -3745,8 +3772,9 @@ public sealed partial class SnapshotService : IDisposable
                                 actor: principal.Actor, detail: principal.Detail("execute_batch"));
                     }, passRemaining: remaining, passLimit: limit,
                     // Until the pass has deleted something its first unit always starts, however long planning took.
-                    enforceUnitStart: MadeRetentionProgress(report) || report.Oversized > 0));
+                    enforceUnitStart: MadeRetentionProgress(report) || report.Oversized > 0, tailOnly: tailFirst));
                 }, ms => timer.DeleteMs += ms, pass.Token).ConfigureAwait(false);
+                tailFirst = false;
                 // A batch cut at its own cap while the pass still had time is not "the budget was spent" (issue #329).
                 if (batch.StopReason == "time_budget" && !batchPassBound)
                     batch = batch with { StopReason = "batch_budget" };
@@ -3767,7 +3795,7 @@ public sealed partial class SnapshotService : IDisposable
             } while (report.MoreRemaining);
 
             var sweepPassBound = false;
-            var sweep = scheduledDay.TextsDone ? new RetentionReport { DryRun = false, SourceTextsDeleted = 0 }
+            var sweep = scheduledDay.TextsDone || report.SourceTextCycleCompleted ? new RetentionReport { DryRun = false, SourceTextsDeleted = 0 }
                 : await timer.WriteAsync(this, () =>
             {
                 pass.Token.ThrowIfCancellationRequested();
@@ -3787,9 +3815,9 @@ public sealed partial class SnapshotService : IDisposable
             // A scheduled day stays open until the file-version sweep's one cycle is done, even when this pass used up its span allowance.
             var fileSweepOpen = timer.Priority && plan.FileSweepOpen;
             var sweepReason = sweep.StopReason == "time_budget" && !sweepPassBound ? "sweep_budget" : sweep.StopReason;
-            report = report with { SourceTextsDeleted = sweep.SourceTextsDeleted,
-                SourceTextSweepAdvanced = sweep.SourceTextSweepAdvanced,
-                SourceTextCycleCompleted = sweep.SourceTextCycleCompleted,
+            report = report with { SourceTextsDeleted = (report.SourceTextsDeleted ?? 0) + sweep.SourceTextsDeleted,
+                SourceTextSweepAdvanced = report.SourceTextSweepAdvanced || sweep.SourceTextSweepAdvanced,
+                SourceTextCycleCompleted = report.SourceTextCycleCompleted || sweep.SourceTextCycleCompleted,
                 MoreRemaining = sweep.MoreRemaining || plan.ApiDeferred || fileSweepOpen,
                 StopReason = sweepReason ?? (plan.ApiDeferred ? "api_deferred" : fileSweepOpen ? "sweep_budget" : null),
                 LeftWork = plan.DescribeLeft() + (sweep.MoreRemaining ? " texts=more" : " texts=0") };

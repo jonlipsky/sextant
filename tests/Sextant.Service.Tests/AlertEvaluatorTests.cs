@@ -6,6 +6,17 @@ namespace Sextant.Service.Tests;
 public class AlertEvaluatorTests
 {
     [TestMethod]
+    [DataRow(0.15, -1)]
+    [DataRow(0.08, (int)AlertLevel.Warning)]
+    [DataRow(0.079, (int)AlertLevel.Critical)]
+    public void DataVolumeUsesAvailableFraction(double ratio, int expected)
+    {
+        var snapshot = Snapshot(new JobMetrics()) with { Storage = new StorageMetrics { DataVolumeFreeRatio = ratio } };
+        var alert = AlertEvaluator.Evaluate(snapshot).SingleOrDefault(a => a.Id == "data_volume_low");
+        Assert.AreEqual(expected, alert == null ? -1 : (int)alert.Level);
+    }
+
+    [TestMethod]
     [DataRow(10, 0, -1)]
     [DataRow(9, 1, -1)]
     [DataRow(8, 2, (int)AlertLevel.Warning)]

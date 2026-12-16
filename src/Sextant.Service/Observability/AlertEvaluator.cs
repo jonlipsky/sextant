@@ -42,6 +42,14 @@ public static class AlertEvaluator
         var t = thresholds ?? AlertThresholds.Default;
         var alerts = new List<Alert>();
 
+        if (snapshot.Storage.DataVolumeFreeRatio is double free && free < 0.15)
+            alerts.Add(new Alert
+            {
+                Id = "data_volume_low",
+                Level = free < 0.08 ? AlertLevel.Critical : AlertLevel.Warning,
+                Message = $"Catalog volume has {free:P1} available."
+            });
+
         // Queue backup: work is waiting far too long before a worker picks it up.
         var queueP95 = snapshot.QueueDelay.P95Ms;
         if (snapshot.QueueDelay.Count > 0)
