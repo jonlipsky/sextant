@@ -11,13 +11,39 @@ namespace Sextant.Indexer;
 /// <summary>One pass per loaded solution. Missing inputs propagate to all consumers in dependency order.</summary>
 internal sealed class ProjectInputs(string configuration, SnapshotContext context, IReadOnlyList<SubmoduleInfo> submodules, string? root)
 {
-    private readonly Dictionary<string, string> _files = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Path, bool Binary), string> _files = new();
 
-    private string Digest(string path)
+    private readonly RevisionNormalizer _revision = new(context.CommitSha);
+
+    private string Digest(string path, bool binary)
     {
-        if (_files.TryGetValue(path, out var digest)) return digest;
-        using var stream = File.OpenRead(path);
-        return _files[path] = Convert.ToHexString(SHA256.HashData(stream));
+        if (_files.TryGetValue((path, binary), out var digest)) return digest;
+        if (binary)
+        {
+            using var stream = File.OpenRead(path);
+            return _files[(path, binary)] = Convert.ToHexString(SHA256.HashData(stream));
+        }
+
+        var bytes = File.ReadAllBytes(path);
+        using var reader = new StreamReader(new MemoryStream(bytes), new UTF8Encoding(false, true));
+        string original;
+        try { original = reader.ReadToEnd(); }
+        catch (DecoderFallbackException)
+        {
+            // Not UTF-8 (e.g. a legacy code page): hash the bytes as they are rather than losing reuse.
+            return _files[(path, binary)] = Convert.ToHexString(SHA256.HashData(bytes));
+        }
+        var normalized = _revision.Normalize(original);
+        if (Path.GetFileName(path) == "project.assets.json")
+            normalized = RevisionNormalizer.NormalizeAssets(normalized);
+        if (normalized != original)
+        {
+            var encoding = reader.CurrentEncoding;
+            var preamble = encoding.GetPreamble();
+            var hasPreamble = bytes.AsSpan().StartsWith(preamble);
+            bytes = hasPreamble ? [.. preamble, .. encoding.GetBytes(normalized)] : encoding.GetBytes(normalized);
+        }
+        return _files[(path, binary)] = Convert.ToHexString(SHA256.HashData(bytes));
     }
 
     public async Task<Dictionary<ProjectId, string>> ComputeAsync(Solution solution, CancellationToken token)
@@ -59,8 +85,13 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
             return null;
 
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        void Add(object? value) => hash.AppendData(JsonSerializer.SerializeToUtf8Bytes(new[] { value }));
-        void FileInput(string file) { Add(file); Add(Digest(file)); }
+        void Add(object? value)
+        {
+            var json = JsonSerializer.Serialize(new[] { value });
+            hash.AppendData(Encoding.UTF8.GetBytes(_revision.Normalize(json)));
+        }
+        void FileInput(string file) { Add(file); Add(Digest(file, binary: false)); }
+        void BinaryInput(string file) { Add(file); Add(Digest(file, binary: true)); }
         // Frame each component independently so concatenated values cannot be ambiguous.
         Add(new
         {
@@ -78,20 +109,20 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
         foreach (var reference in project.MetadataReferences)
         {
             if (reference is not PortableExecutableReference { FilePath: { } file }) return null;
-            FileInput(file);
+            BinaryInput(file);
             Add(reference.Properties);
         }
         foreach (var analyzer in project.AnalyzerReferences)
         {
             if (analyzer.FullPath == null) return null;
-            FileInput(analyzer.FullPath);
+            BinaryInput(analyzer.FullPath);
         }
         // Include the actual workspace texts (WPF synthesis can replace/add documents without a disk change).
         async Task DocumentInput(TextDocument document)
         {
             Add(new { document.FilePath, document.Name });
             var text = await document.GetTextAsync(token);
-            Add(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()))));
+            Add(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(_revision.Normalize(text.ToString())))));
             if (document.FilePath is { } file && File.Exists(file)) FileInput(file);
         }
         foreach (var document in project.Documents.Cast<TextDocument>().Concat(project.AdditionalDocuments)

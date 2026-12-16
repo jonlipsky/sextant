@@ -64,6 +64,91 @@ public class ProjectReuseTests
         CollectionAssert.AreEqual(expected, await Answers(incremental));
     }
 
+    [TestMethod]
+    public async Task SdkCommitChangeReusesUnchangedProjects()
+    {
+        if (!Microsoft.Build.Locator.MSBuildLocator.IsRegistered)
+            Microsoft.Build.Locator.MSBuildLocator.RegisterDefaults();
+
+        string Run(string tool, params string[] args)
+        {
+            var start = new ProcessStartInfo(tool) { WorkingDirectory = _root, RedirectStandardOutput = true };
+            foreach (var arg in args) start.ArgumentList.Add(arg);
+            if (tool == "dotnet")
+                start.Environment["DOTNET_CLI_HOME"] = Path.Combine(_root, $"job-{Guid.NewGuid():N}", "dotnet");
+            start.Environment["NUGET_PACKAGES"] = Path.Combine(_root, "packages");
+            using var process = Process.Start(start)!;
+            var output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            Assert.AreEqual(0, process.ExitCode, output);
+            return output.Trim();
+        }
+
+        Run("git", "init", "-b", "main");
+        Run("git", "remote", "add", "origin", Repo);
+        File.WriteAllText(Path.Combine(_root, ".gitignore"), "bin/\nobj/\njob-*/\npackages/\n");
+        var sources = new[]
+        {
+            "public interface IWork { void Run(); } public class Base { public void Run() {} }",
+            "public class Mid : Base, IWork { public void Invoke() => Run(); } public class Service { public void Use() => new Mid().Invoke(); }",
+            "public class Leaf { public void Call(Service s) => s.Use(); }"
+        };
+        var slnx = Path.Combine(_root, "Demo.slnx");
+        var projects = new List<string>();
+        for (int i = 0; i < sources.Length; i++)
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(_root, $"Reuse{i}")).FullName;
+            var reference = i == 0 ? "" : $"<ItemGroup><ProjectReference Include=\"../Reuse{i-1}/Reuse{i-1}.csproj\" /></ItemGroup>";
+            File.WriteAllText(Path.Combine(dir, $"Reuse{i}.csproj"),
+                $"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>{reference}</Project>");
+            File.WriteAllText(Path.Combine(dir, $"Reuse{i}.cs"), "namespace Demo; " + sources[i]);
+            projects.Add($"<Project Path=\"Reuse{i}/Reuse{i}.csproj\" />");
+        }
+        File.WriteAllText(slnx, $"<Solution>{string.Concat(projects)}</Solution>");
+
+        string Commit(string message)
+        {
+            Run("git", "add", ".");
+            Run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", message);
+            Run("dotnet", "build", "Demo.slnx", "--force", "--disable-build-servers", "-m:1");
+            return Run("git", "rev-parse", "HEAD");
+        }
+
+        int? IndexSdk(IndexDatabase db, string sha)
+        {
+            var solution = Task.Run(() => SolutionLoader.LoadSolutionAsync(slnx, Console.WriteLine)).GetAwaiter().GetResult();
+            Assert.AreEqual(3, solution.ProjectIds.Count);
+            foreach (var project in solution.Projects)
+            {
+                var info = project.Documents.Single(d => d.Name.EndsWith(".AssemblyInfo.cs"));
+                StringAssert.Contains(info.GetTextAsync().Result.ToString(), "+" + sha);
+            }
+            var context = new SnapshotContext
+            {
+                RepositoryRemoteUrl = Repo, BranchName = "main", CommitSha = sha, CheckoutDir = _root,
+                Coverage = new SnapshotCoverage { Verdict = SnapshotCoverageVerdict.Complete, ProjectsLoaded = 3 }
+            };
+            new IndexOrchestrator(db, Console.WriteLine, useDocumentExtractor: true)
+                .IndexSolutionAsync(solution, snapshotContext: context).GetAwaiter().GetResult();
+            var store = new SnapshotStore(db.GetConnection());
+            var id = store.GetBranch(store.GetRepositoryId(Repo)!.Value, "main")!.SnapshotId!.Value;
+            return new SnapshotCoverageStore(db.GetConnection()).Get(id)!.ProjectsReused;
+        }
+
+        var first = Commit("initial");
+        string second = "";
+        await using var incremental = await StartAsync(db =>
+        {
+            Assert.AreEqual(0, IndexSdk(db, first));
+            File.AppendAllText(Path.Combine(_root, "Reuse2", "Reuse2.cs"),
+                " public class Added { public void More(Service s) => s.Use(); }");
+            second = Commit("leaf");
+            Assert.AreEqual(2, IndexSdk(db, second));
+        });
+        await using var clean = await StartAsync(db => Assert.AreEqual(0, IndexSdk(db, second)));
+        CollectionAssert.AreEqual(await Answers(clean, nested: true), await Answers(incremental, nested: true));
+    }
+
     private static long ApiRows(Harness host)
     {
         using var connection = new SqliteConnection($"Data Source={host.DbPath};Mode=ReadOnly;Pooling=False");
@@ -95,8 +180,9 @@ public class ProjectReuseTests
         return host;
     }
 
-    private static async Task<string[]> Answers(Harness host)
+    private static async Task<string[]> Answers(Harness host, bool nested = false)
     {
+        string FileArgument(string name) => JsonSerializer.Serialize(nested ? $"{name}/{name}.cs" : $"{name}.cs");
         var results = new List<string>();
         foreach (var (tool, arg) in new[]
         {
@@ -108,8 +194,8 @@ public class ProjectReuseTests
             ("get_type_hierarchy", "\"symbol_fqn\":\"Demo.Base\",\"direction\":\"down\""),
             ("get_implementors", "\"symbol_fqn\":\"Demo.IWork\""),
             ("get_type_members", "\"symbol_fqn\":\"Demo.Base\""),
-            ("get_file_symbols", "\"file_path\":\"Reuse0.cs\""),
-            ("get_file_symbols", "\"file_path\":\"Reuse2.cs\"")
+            ("get_file_symbols", "\"file_path\":" + FileArgument("Reuse0")),
+            ("get_file_symbols", "\"file_path\":" + FileArgument("Reuse2"))
         })
         {
             var call = await host.CallAsync(tool, "{" + arg + ",\"repository\":\"acme/reuse\"}", DelegateToken,
