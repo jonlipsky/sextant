@@ -39,6 +39,20 @@ public class RetentionTailBatchTests
 
     private static RetentionPolicy Keep(int commits) => new() { KeepCompleteGenerations = 10, ApiSnapshotKeepCommits = commits };
 
+    [TestMethod]
+    public void ReservedTailBatchesAdvanceApiAndFilesWithoutConsumingSnapshotCandidates()
+    {
+        SeedApi("old", 100, 2);
+        SeedApi("new", 200, 1);
+        SeedOrphans(3);
+        var store = new RetentionService(_conn, Keep(1));
+        var plan = new RetentionPlan(new RetentionReport { DryRun = false }, [123, 456], [], ["old"], false,
+            apiHistory: store.CreatePlan().ApiHistory, pruneFileVersions: true);
+        Assert.AreEqual(2, store.ExecuteBatch(plan, tailOnly: true).ApiSnapshotsDeleted);
+        Assert.AreEqual(3, store.ExecuteBatch(plan, tailOnly: true).FileVersionsDeleted);
+        Assert.AreEqual(2, plan.RemainingSnapshots);
+    }
+
     // ---- API fast path ----
 
     [TestMethod]

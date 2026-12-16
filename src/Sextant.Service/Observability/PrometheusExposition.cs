@@ -73,6 +73,8 @@ public static class PrometheusExposition
             s.WorkerCapacity.HasCapacity ? 1 : 0);
         Gauge(sb, "sextant_worker_in_flight", "In-flight jobs on this node.", s.WorkerCapacity.InFlight);
 
+        if (s.Storage.DataVolumeFreeRatio is double free)
+            Gauge(sb, "sextant_data_volume_free_ratio", "Available fraction of the catalog volume.", free);
         Gauge(sb, "sextant_storage_catalog_bytes", "Catalog on-disk bytes.", s.Storage.CatalogBytes);
         Gauge(sb, "sextant_storage_artifact_bytes", "Artifact volume bytes.", s.Storage.ArtifactBytes);
         Gauge(sb, "sextant_storage_cache_bytes", "Cache volume bytes.", s.Storage.CacheBytes);

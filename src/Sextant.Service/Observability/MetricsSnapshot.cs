@@ -80,6 +80,7 @@ public sealed record WorkerCapacityMetrics
 /// <summary>On-disk storage attributed to the durable volumes + catalog (criterion 5: storage).</summary>
 public sealed record StorageMetrics
 {
+    public double? DataVolumeFreeRatio { get; init; }
     public long CatalogBytes { get; init; }
 
     /// <summary>The catalog's <c>PRAGMA page_count</c> (issue #354).</summary>

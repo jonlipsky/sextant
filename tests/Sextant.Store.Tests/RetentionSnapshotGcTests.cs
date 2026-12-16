@@ -88,6 +88,21 @@ public class RetentionSnapshotGcTests
         new() { KeepCompleteGenerations = 0, ApiSnapshotKeepCommits = 0, PruneSupersededSourceBlobs = true };
 
     [TestMethod]
+    public void EarlyLedgerBatchDeletesUnreferencedRunWhileSnapshotBacklogRemains()
+    {
+        var unused = CompleteRun(40);
+        CompleteRun(41);
+        var store = new RetentionService(_conn, Policy());
+        var plan = store.CreatePlan();
+        var before = plan.RemainingSnapshots;
+        Assert.IsTrue(before > 0);
+        var batch = store.ExecuteBatch(plan, tailOnly: true);
+        Assert.IsTrue(batch.Deleted.Any(run => run.Id == unused));
+        Assert.AreEqual(before, plan.RemainingSnapshots);
+        Assert.IsNotNull(_snapshots.GetById(_consumerOld));
+    }
+
+    [TestMethod]
     public void Plan_DoesNotModify_ButReportsOrphanedSnapshotData()
     {
         var before = ScalarLong("SELECT COUNT(*) FROM snapshots;");

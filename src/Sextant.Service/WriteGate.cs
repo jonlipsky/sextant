@@ -296,6 +296,12 @@ internal sealed class WriteGate
         }
     }
 
+    internal bool Produced(Task turn)
+    {
+        lock (_lock)
+            return _held && ReferenceEquals(turn, _holderTurn) && _holderJobId is not null;
+    }
+
     internal bool Owns(Task? turn)
     {
         lock (_lock)

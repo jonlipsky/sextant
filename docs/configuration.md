@@ -205,6 +205,7 @@ snapshots become reclaimable (issue #299). Both run from its maintenance loop:
 | `SEXTANT_SERVICE_REPOSITORY_RECLAIM_MAX_PER_PASS` | `5` | Most inactive repositories reclaimed per tick (clamped to `1000`). |
 | `SEXTANT_SERVICE_RETENTION_SCHEDULE` | `true` | Run the bounded retention pass once a day (never a `VACUUM`). |
 | `SEXTANT_SERVICE_RETENTION_UNIT_MAX_SECONDS` | `60` | Hard cap on one retention deletion unit (a snapshot project cascade). A batch always completes one unit past its 2 s limit; a unit over this cap is rolled back whole, reported as `oversized`, and retried on a later pass. `0` or less (or invalid) uses the default; larger values are capped at `600`. |
+| `SEXTANT_SERVICE_RETENTION_INTERLEAVE_SECONDS` | `120` | Maximum seconds for retention after a default-branch production when a scheduled plan has snapshots left. Set to 0 to disable interleaving. Values above 3600 are capped, and invalid or negative values use the default. |
 | `SEXTANT_SERVICE_RETENTION_PASS_SECONDS` | `600` | Work budget of the scheduled retention pass and the ceiling for `?seconds=` on `POST /control/retention` (clamped to `3600`; the interactive default stays 10 s). |
 | `SEXTANT_SERVICE_RETENTION_SCHEDULE_HOUR_UTC` | `3` | UTC hour from which the daily pass runs; it does not start while indexing holds the writer (retried next tick). |
 

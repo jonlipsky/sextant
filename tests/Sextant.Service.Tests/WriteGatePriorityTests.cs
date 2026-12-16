@@ -476,6 +476,9 @@ public class WriteGatePriorityTests
     {
         var d = ServiceOptions.ParseMaintenance(null, null, null, null, null);
         Assert.AreEqual(120, d.RetentionBurstSeconds);
+        Assert.AreEqual(120, d.RetentionInterleaveSeconds);
+        Assert.AreEqual(0, ServiceOptions.ParseMaintenance(null, null, null, null, null, interleaveSeconds: "0").RetentionInterleaveSeconds);
+        Assert.AreEqual(3600, ServiceOptions.ParseMaintenance(null, null, null, null, null, interleaveSeconds: "9999").RetentionInterleaveSeconds);
         Assert.AreEqual(5, d.RetentionContinueMinutes);
         Assert.AreEqual(900, d.TickDeadlineSeconds);
         var set = ServiceOptions.ParseMaintenance(null, null, null, null, null, null, null, null, "30", "0", "60");
@@ -490,6 +493,39 @@ public class WriteGatePriorityTests
         Assert.AreEqual(120, bad.RetentionBurstSeconds);
         Assert.AreEqual(5, bad.RetentionContinueMinutes);
         Assert.AreEqual(900, bad.TickDeadlineSeconds);
+    }
+
+    [TestMethod]
+    public async Task WaitingPlanRunsAfterProductionBeforeNextDefaultGrant()
+    {
+        await using var h = await Harness.StartAsync(NoLoop());
+        for (var i = 0; i < 20; i++)
+            ServiceTestFixtures.PublishComplete(h.Db, new EnsureSnapshotRequest { RepositoryRemoteUrl = Repo, CommitSha = $"old{i}" });
+        var orphan = "unreferenced source"u8.ToArray();
+        var hash = System.Security.Cryptography.SHA256.HashData(orphan);
+        h.Service.SourceTexts.Put(hash, orphan);
+        Task ProduceDefault(string commit) => h.Service.EnsureSnapshotAsync(new EnsureSnapshotRequest
+        {
+            RepositoryRemoteUrl = $"https://github.com/acme/{commit}", CommitSha = commit,
+            BranchName = "main", IsDefaultBranch = true
+        });
+        var first = ProduceDefault("first");
+        await h.Worker.WaitForStartAsync("first");
+        var second = ProduceDefault("second");
+        using var bound = new CancellationTokenSource();
+        var pass = h.Service.RunRetentionAsync(true, maintenancePriority: true, passBound: bound.Token);
+        await WaitUntilAsync(() => h.Service.WriteGateForTesting.PriorityWaiters > 0);
+        bound.Cancel();
+        await pass.WaitAsync(Settle);
+        bool Ran() => h.Service.RecentAudit(action: AuditAction.Retention).Any(a => a.Actor == "retention_interleave");
+        Assert.IsFalse(Ran());
+        Assert.IsNotNull(h.Service.SourceTexts.TryGet(hash));
+        h.Worker.Release("first");
+        await h.Worker.WaitForStartAsync("second");
+        Assert.IsTrue(Ran());
+        Assert.IsNull(h.Service.SourceTexts.TryGet(hash));
+        h.Worker.ReleaseAll();
+        await Task.WhenAll(first, second).WaitAsync(Settle);
     }
 
     [TestMethod]

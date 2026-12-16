@@ -15,6 +15,7 @@ public sealed record MaintenancePolicy
     internal const int DefaultRepositoryReclaimDays = 14;
     internal const int DefaultRepositoryReclaimMaxPerPass = 5;
     internal const int DefaultRetentionPassSeconds = 600;
+    internal const int DefaultRetentionInterleaveSeconds = 120;
     internal const int DefaultRetentionBurstSeconds = 120;
     internal const int DefaultRetentionContinueMinutes = 5;
     internal const int DefaultTickDeadlineSeconds = 900;
@@ -116,6 +117,9 @@ public sealed record MaintenancePolicy
     /// (default 600; clamped to <see cref="MaxRetentionPassSeconds"/>).
     /// </summary>
     public int RetentionPassSeconds { get; init; } = DefaultRetentionPassSeconds;
+
+    /// <summary>Writer seconds reserved after a default production for a ready plan. Zero disables interleaving.</summary>
+    public int RetentionInterleaveSeconds { get; init; } = DefaultRetentionInterleaveSeconds;
 
     /// <summary>
     /// How long one idle-branch retirement pass waits for its retirements (issue #407), like

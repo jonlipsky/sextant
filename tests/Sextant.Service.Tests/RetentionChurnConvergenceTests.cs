@@ -37,6 +37,27 @@ public class RetentionChurnConvergenceTests
         if (Directory.Exists(_dataRoot)) Directory.Delete(_dataRoot, recursive: true);
     }
 
+    private void SeedBacklog()
+    {
+        for (var i = 0; i < 4; i++)
+            ServiceTestFixtures.PublishComplete(_db, new EnsureSnapshotRequest
+            {
+                RepositoryRemoteUrl = "https://github.com/acme/history", CommitSha = $"old{i}"
+            });
+    }
+
+    [TestMethod]
+    public async Task CancelledWaitReusesThePlanOnTheNextScheduledPass()
+    {
+        SeedBacklog();
+        _service.AfterRetentionPlanHook = pass => pass.Cancel();
+        await _service.RunRetentionAsync(true, maintenancePriority: true);
+        _service.AfterRetentionPlanHook = null;
+        _service.RetentionPlanStageHook = (_, _) => Assert.Fail("unexpected replan");
+        var resumed = await _service.RunRetentionAsync(true, maintenancePriority: true);
+        Assert.IsTrue(resumed.SnapshotsDeleted > 0);
+    }
+
     [TestMethod]
     public void TrickleOfFileVersionAndTextDeletions_DoesNotKeepTheDayOpen()
     {

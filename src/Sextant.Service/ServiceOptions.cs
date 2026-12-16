@@ -667,7 +667,7 @@ public sealed record ServiceOptions
                 Env("REPOSITORY_RECLAIM_DAYS"), Env("REPOSITORY_RECLAIM_MAX_PER_PASS"),
                 Env("RETENTION_BURST_SECONDS"), Env("RETENTION_CONTINUE_MINUTES"), Env("MAINTENANCE_TICK_DEADLINE_SECONDS"),
                 Env("BRANCH_UPSTREAM_CHECK_MINUTES"), Env("BRANCH_UPSTREAM_CHECK_MAX_REPOSITORIES_PER_TICK"),
-                Env("BRANCH_UPSTREAM_HEAL_MAX_PER_TICK"), Env("BRANCH_IDLE_PASS_SECONDS")),
+                Env("BRANCH_UPSTREAM_HEAL_MAX_PER_TICK"), Env("BRANCH_IDLE_PASS_SECONDS"), Env("RETENTION_INTERLEAVE_SECONDS")),
             // Fold the node's own profile hash into request identities by default, so an ensure request that
             // omits ConfigHash resolves to the SAME identity_hash the local worker's orchestrator publishes
             // under (IndexProfileDescriptor.ConfigurationHash) — without it the idempotency lookup misses.
@@ -889,8 +889,11 @@ public sealed record ServiceOptions
         string? retentionPassSeconds = null, string? repositoryReclaimDays = null, string? repositoryReclaimMaxPerPass = null,
         string? retentionBurstSeconds = null, string? retentionContinueMinutes = null, string? tickDeadlineSeconds = null,
         string? upstreamCheckMinutes = null, string? upstreamCheckMaxRepositories = null,
-        string? upstreamHealMax = null, string? idlePassSeconds = null) => new()
+        string? upstreamHealMax = null, string? idlePassSeconds = null,
+        string? interleaveSeconds = null) => new()
         {
+            RetentionInterleaveSeconds = int.TryParse(interleaveSeconds, out var slice) && slice >= 0
+                ? Math.Min(slice, MaintenancePolicy.MaxRetentionBurstSeconds) : MaintenancePolicy.DefaultRetentionInterleaveSeconds,
             BranchIdlePassSeconds = int.TryParse(idlePassSeconds, out var idlePass) && idlePass > 0
                 ? Math.Min(idlePass, MaintenancePolicy.MaxBranchIdlePassSeconds) : MaintenancePolicy.DefaultBranchIdlePassSeconds,
             Interval = TimeSpan.FromMinutes(int.TryParse(intervalMinutes, out var minutes) && minutes >= 0

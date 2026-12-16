@@ -373,6 +373,20 @@ public sealed class MetricsCollector(
         return (LatencyStats.FromSamples(indexingSamples), LatencyStats.FromSamples(queueSamples));
     }
 
+    private static double? FreeRatio(string path)
+    {
+        try
+        {
+            var drive = new DriveInfo(Path.GetDirectoryName(Path.GetFullPath(path))!);
+            var total = drive.TotalSize;
+            return total > 0 ? (double)drive.AvailableFreeSpace / total : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
     private StorageMetrics CollectStorage()
     {
         var (pages, free) = CatalogPages();
@@ -381,6 +395,7 @@ public sealed class MetricsCollector(
         var checkouts = Volume(paths.CheckoutRoot);
         return new StorageMetrics
         {
+            DataVolumeFreeRatio = FreeRatio(catalogDbPath),
             CatalogBytes = CatalogSize(catalogDbPath),
             CatalogPageCount = pages,
             CatalogFreePages = free,

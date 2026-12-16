@@ -118,8 +118,9 @@ control token (or the explicit dev opt-out below) to start.
 | `SEXTANT_SERVICE_BRANCH_IDLE_PASS_SECONDS` | Time budget of one idle-branch retirement pass (issue #407): the pass waits for the writer at most this long, and retirements it did not apply stay queued for the next tick. Clamped to `3600`; a non-numeric or non-positive value uses the default | `120` |
 | `SEXTANT_SERVICE_REFRESH_MAX_ATTEMPTS` | Maximum attempts per refresh admission. Must be a positive integer. | `10` |
 | `SEXTANT_SERVICE_QUEUED_ENSURE_MAX_AGE_HOURS` | Age bound of a durable queued ensure (issue #406): a row admitted longer ago is dropped at startup replay. Clamped to `8760`; a non-numeric or non-positive value uses the default | `168` |
+| `SEXTANT_SERVICE_RETENTION_INTERLEAVE_SECONDS` | Maximum seconds for retention after a default-branch production when a scheduled plan has snapshots left. Set to 0 to disable interleaving. Values above 3600 are capped, and invalid or negative values use the default. | `120` |
 | `SEXTANT_SERVICE_RETENTION_PASS_SECONDS` | Work budget of the scheduled retention pass, and the ceiling for `?seconds=` on `POST /control/retention` (issue #303). The scheduled pass spends it only while it holds the writer (issue #333). Clamped to `3600`; a non-numeric or non-positive value uses the default | `600` |
-| `SEXTANT_SERVICE_RETENTION_BURST_SECONDS` | How long the scheduled retention pass keeps the writer in one priority turn, running batches back to back (issue #333). A waiting production is delayed by at most this plus one batch. `0` releases after every batch. Clamped to `3600`; a non-numeric or negative value uses the default | `120` |
+| `SEXTANT_SERVICE_RETENTION_BURST_SECONDS` | How long the scheduled retention pass keeps the writer in one priority turn, running batches back to back (issue #333). A burst can add this duration plus one batch to the separate interleave slice. `0` releases after every batch. Clamped to `3600`; a non-numeric or negative value uses the default | `120` |
 | `SEXTANT_SERVICE_RETENTION_CONTINUE_MINUTES` | Delay before the maintenance loop ticks again after a scheduled pass ended with work left and made progress. `0` waits for the next interval tick. Clamped to `1440` | `5` |
 | `SEXTANT_SERVICE_MAINTENANCE_TICK_DEADLINE_SECONDS` | One deadline shared by every step of a maintenance tick; each step waits for the writer for what is left of it. Clamped to `86400`; a non-numeric or non-positive value uses the default | `900` |
 | `SEXTANT_SERVICE_PEERS` | Comma-separated peer base URLs for federation | none |
@@ -2734,10 +2735,21 @@ their snapshots forever. A service-owned loop cleans them up.
   scheduled pass now runs its batches (snapshot units, tail, vacuum steps) in a loop inside ONE priority hold, each
   batch still committing and rolling back on its own, and releases at `SEXTANT_SERVICE_RETENTION_BURST_SECONDS`
   (default 120; `0` = release after every batch, the old behaviour) or when the pass is done, then queues again.
-  Expect about B of retention per production turn (~22% of the writer for 420 s productions while a backlog
-  exists) and an **indexing delay of at most B plus one unit of work (cap 60 s)**, about 3 min, for a waiting production.
-  Before #333 the gate was FIFO, so a retire queued behind every earlier ensure and one waited ~2.1 h with the
-  whole maintenance loop blocked behind it.
+- **Retention between productions (#470).** A scheduled pass makes its plan available while waiting
+  for the writer and between passes. After an actual default-branch production finishes, the holder
+  spends up to `SEXTANT_SERVICE_RETENTION_INTERLEAVE_SECONDS` on that backlog before releasing the gate.
+  A queued priority burst can follow this slice. Attachments and unused turns do not trigger it.
+  The gate still chooses the next production using the same repository and lane ordering.
+  Both paths resume the same in-memory cursors and recheck protection inside each transaction.
+  The next plan picks up newly eligible generations after the current snapshot list drains or on restart.
+  Each slice logs one `retention_interleave` line with duration, deletion counts, stop reason and work left.
+- **Tail progress.** While snapshots remain, a scheduled pass or slice gives source texts a bounded
+  sweep and runs ledger, API history and orphan file work in separate transactions from snapshot GC.
+  Referenced ledger rows are checked again after snapshot deletion. The slice reserves up to a tenth
+  of its budget for these database batches, checked between batches. Existing unit and batch caps apply.
+- **Disk pressure.** `sextant_data_volume_free_ratio` measures space available to the service on the
+  catalog filesystem. The `data_volume_low` alert warns below 15% and becomes critical below 8%.
+  An unavailable reading omits the gauge and alert.
 - **The pass budget counts writer-held time.** `SEXTANT_SERVICE_RETENTION_PASS_SECONDS` is spent only while the
   pass holds the writer, never while it waits for a turn. A pass that ends `more_remaining` after making progress
   is continued after `SEXTANT_SERVICE_RETENTION_CONTINUE_MINUTES` (default 5; `0` = wait for the next interval tick)

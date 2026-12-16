@@ -168,6 +168,10 @@ public sealed class RetentionPlan
     private readonly List<string> _commits;
     private int _snapshotCursor;
     private int _runCursor;
+    private int _earlyRunCursor;
+
+    // A run still owning snapshots must be revisited when snapshot GC drains.
+    internal RetentionGeneration? NextEarlyRun() => _earlyRunCursor < _runs.Count ? _runs[_earlyRunCursor++] : null;
     private int _commitCursor;
     private readonly FileSweepCursor _fileSweep;
     // This plan's own sweep position, seeded from the shared cursor; the shared one moves only when a batch commits.
@@ -175,6 +179,7 @@ public sealed class RetentionPlan
     // The shared position as this plan last saw it: a finished sweep rewinds it only while it still holds that value.
     private long _fileSeen;
     private bool _filePublishPending;
+    private readonly int _sweepSpans;
     private int _sweepSpansLeft;
     private bool _fileVersionsDone;
     private readonly bool _sweepActive;
@@ -190,7 +195,7 @@ public sealed class RetentionPlan
         _fileSweep = fileSweep ?? new FileSweepCursor();
         _filePosition = _fileSeen = _fileStart = _fileSweep.Position;
         _sweepActive = pruneFileVersions;
-        _sweepSpansLeft = sweepSpans;
+        _sweepSpansLeft = _sweepSpans = sweepSpans;
         ApiHistory = apiHistory ?? new ApiHistoryPlan([], []);
         _fileVersionsDone = !pruneFileVersions;
         PlanRunIds = planRunIds ?? [];
@@ -221,13 +226,20 @@ public sealed class RetentionPlan
 
     /// <summary>Generations the plan may delete; a candidate on any other generation is a quota eviction.</summary>
     internal HashSet<long> DeletableRunIds { get; }
+    /// <summary>A resumed pass gets a fresh span allowance at the last committed position.</summary>
+    public void ResumeSweep() => _sweepSpansLeft = _sweepSpans;
+
+    public int RemainingSnapshots => _snapshots.Count - _snapshotCursor;
+    public bool HasEarlyTail => _earlyRunCursor < _runs.Count || (PeekCommit() != null && !_apiStale) || SweepPending;
     public int SnapshotCandidates => _snapshots.Count;
 
-    /// <summary>Drops candidates from the work list (before any batch ran); returns those that were in it.</summary>
+    /// <summary>Drops candidates from the unprocessed part of the work list; returns those that were in it.</summary>
     public IReadOnlyList<long> ExcludeSnapshots(IReadOnlyCollection<long> ids)
     {
-        var excluded = _snapshots.Where(ids.Contains).ToList();
-        if (excluded.Count > 0) _snapshots.RemoveAll(ids.Contains);
+        var excluded = _snapshots.Skip(_snapshotCursor).Where(ids.Contains).ToList();
+        if (excluded.Count > 0)
+            for (var i = _snapshots.Count - 1; i >= _snapshotCursor; i--)
+                if (ids.Contains(_snapshots[i])) _snapshots.RemoveAt(i);
         return excluded;
     }
 
@@ -311,13 +323,13 @@ public sealed class RetentionPlan
     internal bool ApiTurn { get => _apiTurn; set => _apiTurn = value; }
 
     // Restore never touches the shared cursor: a rolled-back batch published nothing.
-    internal PlanMark Mark() => new(_snapshotCursor, _runCursor, _commitCursor, _filePosition, _fileVersionsDone, _apiStale, _apiTurn, _sweepSpansLeft, _filePublishPending);
+    internal PlanMark Mark() => new(_snapshotCursor, _runCursor, _earlyRunCursor, _commitCursor, _filePosition, _fileVersionsDone, _apiStale, _apiTurn, _sweepSpansLeft, _filePublishPending);
     internal void Restore(PlanMark mark) =>
-        (_snapshotCursor, _runCursor, _commitCursor, _filePosition, _fileVersionsDone, _apiStale, _apiTurn, _sweepSpansLeft, _filePublishPending) =
-        (mark.Snapshot, mark.Run, mark.Commit, mark.FileCursor, mark.FileDone, mark.ApiStale, mark.ApiTurn, mark.SweepSpansLeft, mark.FilePublishPending);
+        (_snapshotCursor, _runCursor, _earlyRunCursor, _commitCursor, _filePosition, _fileVersionsDone, _apiStale, _apiTurn, _sweepSpansLeft, _filePublishPending) =
+        (mark.Snapshot, mark.Run, mark.EarlyRun, mark.Commit, mark.FileCursor, mark.FileDone, mark.ApiStale, mark.ApiTurn, mark.SweepSpansLeft, mark.FilePublishPending);
 }
 
-internal readonly record struct PlanMark(int Snapshot, int Run, int Commit, long FileCursor, bool FileDone, bool ApiStale, bool ApiTurn,
+internal readonly record struct PlanMark(int Snapshot, int Run, int EarlyRun, int Commit, long FileCursor, bool FileDone, bool ApiStale, bool ApiTurn,
     int SweepSpansLeft, bool FilePublishPending);
 
 /// <summary>
@@ -711,7 +723,8 @@ public sealed class RetentionService
             var remaining = limit - Stopwatch.GetElapsedTime(started);
             if (remaining <= TimeSpan.Zero)
                 return report with { MoreRemaining = true, StopReason = "time_budget" };
-            var batch = ExecuteBatch(plan, cancellationToken, remaining < BatchTimeLimit ? remaining : BatchTimeLimit);
+            var batch = ExecuteBatch(plan, cancellationToken, remaining < BatchTimeLimit ? remaining : BatchTimeLimit,
+                tailOnly: report.Batches == 0 && plan.RemainingSnapshots > 0 && plan.HasEarlyTail);
             report = Combine(report, batch);
             if (batch.StopReason != null) return report;
         } while (report.MoreRemaining);
@@ -737,7 +750,7 @@ public sealed class RetentionService
     /// </summary>
     public RetentionReport ExecuteBatch(RetentionPlan plan, CancellationToken cancellationToken = default,
         TimeSpan? timeLimit = null, Action? beforeCommit = null, TimeSpan? passRemaining = null, TimeSpan? passLimit = null,
-        bool enforceUnitStart = true)
+        bool enforceUnitStart = true, bool tailOnly = false)
     {
         var sinceCall = Stopwatch.StartNew();
         using var budget = new RetentionWorkBudget(_connection, timeLimit ?? BatchTimeLimit, cancellationToken);
@@ -775,7 +788,7 @@ public sealed class RetentionService
             var skipped = 0;
 
             // One project cascade at a time, never a whole multi-project snapshot in one transaction.
-            while (plan.PeekSnapshot() is long id)
+            while (!tailOnly && plan.PeekSnapshot() is long id)
             {
                 budget.Check();
                 var verdict = VerifySnapshotDeletable(id, plan, servableId, openPullRequests, protections, out var affected);
@@ -832,17 +845,19 @@ public sealed class RetentionService
                 break;
             }
 
-            // Do not remove ledger rows ahead of snapshot GC: they go once no snapshot data was touched in this batch.
+            // VerifyRunDeletable keeps ledger rows with any remaining snapshot references.
             var deletedRuns = new List<RetentionGeneration>();
-            var tailBatch = plan.PeekSnapshot() is null && projectsDeleted == 0 && snapshotsDeleted == 0;
+            var tailBatch = (tailOnly || plan.PeekSnapshot() is null) && projectsDeleted == 0 && snapshotsDeleted == 0;
             TailBatchInProgress = tailBatch;
             ProjectOrSnapshotDeletedInBatch = projectsDeleted > 0 || snapshotsDeleted > 0;
             if (tailBatch)
             {
-                while (plan.PeekRun() is { } run && deletedRuns.Count < BatchRowLimit)
+                for (var examined = 0; examined < BatchRowLimit; examined++)
                 {
                     budget.Check();
-                    plan.AdvanceRun();
+                    var run = tailOnly ? plan.NextEarlyRun() : plan.PeekRun();
+                    if (run == null) break;
+                    if (!tailOnly) plan.AdvanceRun();
                     if (!VerifyRunDeletable(run.Id, servableId, protections)) continue;
                     runStore.DeleteRun(run.Id);
                     deletedRuns.Add(run);
@@ -1096,6 +1111,9 @@ public sealed class RetentionService
 
     public static RetentionReport Combine(RetentionReport total, RetentionReport batch) => batch with
     {
+        SourceTextsDeleted = total.SourceTextsDeleted ?? batch.SourceTextsDeleted,
+        SourceTextCycleCompleted = total.SourceTextCycleCompleted || batch.SourceTextCycleCompleted,
+        SourceTextSweepAdvanced = total.SourceTextSweepAdvanced || batch.SourceTextSweepAdvanced,
         Deleted = total.Deleted.Concat(batch.Deleted).ToList(),
         SnapshotsDeleted = total.SnapshotsDeleted + batch.SnapshotsDeleted,
         SnapshotProjectVersionsDeleted = total.SnapshotProjectVersionsDeleted + batch.SnapshotProjectVersionsDeleted,
