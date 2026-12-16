@@ -354,6 +354,30 @@ public sealed class DefaultUnionSnapshotIntegrationTests : IDisposable
         return members.Order(StringComparer.Ordinal).ToArray();
     }
 
+    [TestMethod]
+    public async Task LeafEditReusesBothFrameworksAndTheOtherSolutionAcrossRealLoads()
+    {
+        var paths = new ServicePaths(ServiceVolumes.Rooted(_dataRoot));
+        var checkout = CreateCheckout(paths, includeUnloadableHead: false);
+        var (db, config) = OpenCatalog();
+        using (db)
+        {
+            var worker = new LocalIndexerSnapshotWorker(db, config, new PersistentVolumeCheckoutProvider(paths));
+            var request = Request() with { BranchName = "main", IsDefaultBranch = true };
+            var parent = await worker.ProduceAsync(request, IdentityHash(request, config),
+                paths.AllocateScratch("first"), CancellationToken.None);
+            Assert.AreEqual(SnapshotJobStatus.Complete, parent.Status, parent.Error);
+            File.AppendAllText(Path.Combine(checkout, "App", "AppSource.cs"), "public class More {}");
+            request = request with { CommitSha = new string('e', 40), TreeSha = new string('f', 40) };
+            var child = await worker.ProduceAsync(request, IdentityHash(request, config),
+                paths.AllocateScratch("second"), CancellationToken.None);
+            Assert.AreEqual(SnapshotJobStatus.Complete, child.Status, child.Error);
+            var coverage = new SnapshotCoverageStore(db.GetConnection()).Get(child.SnapshotId!.Value)!;
+            Assert.AreEqual(3, coverage.ProjectsReused);
+            Assert.AreEqual(1, coverage.ProjectsIndexed);
+        }
+    }
+
     private static EnsureSnapshotRequest Request() => new()
     {
         RepositoryRemoteUrl = RemoteUrl,

@@ -153,6 +153,78 @@ public class OrchestratorCoverageTests
         Assert.IsNotNull(_db.GetConnection());
     }
 
+    [TestMethod]
+    public async Task ReuseRequiresMatchingImportsSynthesizedTextAndHealthyEvaluation()
+    {
+        var solution = BuildSolution();
+        var project = solution.Projects.Single();
+        var path = project.FilePath!;
+        var props = Path.Combine(Path.GetDirectoryName(path)!, "common.props");
+        File.WriteAllText(path, """<Project><Import Project="common.props" /></Project>""");
+        File.WriteAllText(props, "<Project />");
+        var synthesized = DocumentId.CreateNewId(project.Id);
+        solution = solution.AddDocument(synthesized, "Widget.g.cs", SourceText.From("class Generated {}"),
+            filePath: Path.ChangeExtension(path, ".g.cs"));
+        var orchestrator = new IndexOrchestrator(_db, useDocumentExtractor: true);
+        var snapshots = new SnapshotStore(_db.GetConnection());
+        async Task Check(string commit, int expected, bool degraded = false)
+        {
+            var context = Context(commit, PartialCoverage) with
+            {
+                IncompleteProjects = degraded ? new HashSet<string> { path } : null
+            };
+            await orchestrator.IndexSolutionAsync(solution, snapshotContext: context);
+            var id = snapshots.GetSelectedSnapshotId()!.Value;
+            Assert.AreEqual(expected, new SnapshotCoverageStore(_db.GetConnection()).Get(id)!.ProjectsReused, commit);
+        }
+        await Check("a", 0);
+        await Check("b", 1);
+        File.WriteAllText(props, "<Project><PropertyGroup /></Project>");
+        await Check("c", 0);
+        solution = solution.WithDocumentText(synthesized, SourceText.From("class NewGenerated {}"));
+        await Check("d", 0);
+        await Check("e", 0, degraded: true);
+        await Check("f", 0);
+        await Check("g", 1);
+        File.Delete(props);
+        await Check("h", 0);
+        await Check("i", 0);
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public async Task AllSharedSnapshotCanBeReselectedAndTheSwitchForcesFreshRows()
+    {
+        const string key = "SEXTANT_SERVICE_PROJECT_REUSE";
+        var previous = Environment.GetEnvironmentVariable(key);
+        try
+        {
+            Environment.SetEnvironmentVariable(key, "1");
+            var solution = BuildSolution();
+            var orchestrator = new IndexOrchestrator(_db, useDocumentExtractor: true);
+            var snapshots = new SnapshotStore(_db.GetConnection());
+            var coverage = new SnapshotCoverageStore(_db.GetConnection());
+            async Task<long> Index(string commit)
+            {
+                await orchestrator.IndexSolutionAsync(solution, snapshotContext: Context(commit, PartialCoverage));
+                return snapshots.GetSelectedSnapshotId()!.Value;
+            }
+            var first = await Index("first");
+            var next = await Index("next");
+            Assert.AreEqual(1, coverage.Get(next)!.ProjectsReused);
+            Assert.AreEqual(coverage.Get(first)!.Binding?.NamesExamined, coverage.Get(next)!.Binding?.NamesExamined);
+            Environment.SetEnvironmentVariable(key, "0");
+            var disabled = await Index("disabled");
+            Assert.AreEqual(0, coverage.Get(disabled)!.ProjectsReused);
+            Assert.AreEqual(1, coverage.Get(disabled)!.ProjectsIndexed);
+            Assert.IsTrue(snapshots.IsReselectable(next));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(key, previous);
+        }
+    }
+
     private Solution BuildSolution()
     {
         var projectDir = Path.Combine(_root, "src", "App");

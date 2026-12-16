@@ -48,7 +48,7 @@ public sealed class ProjectStore(SqliteConnection connection)
 
     /// <summary>
     /// Inserts (or refreshes, within the same run) the immutable project-version row for a snapshot.
-    /// Every snapshot gets its OWN project rows: the row's stored <c>canonical_id</c> is suffixed with the
+    /// For a new version, the row's stored <c>canonical_id</c> is suffixed with the
     /// snapshot id ("{logicalHash}:{snapshotId}") so the inline global UNIQUE(canonical_id) still holds
     /// while distinct snapshots' rows coexist (criterion 1), and its commit-invariant identity lives in
     /// <paramref name="logicalProjectId"/>. Re-registration of the same (snapshot, logical project)
@@ -109,7 +109,16 @@ public sealed class ProjectStore(SqliteConnection connection)
     /// stays byte-identical (issue #44).
     /// </summary>
     public long? GetSnapshotProjectRow(long snapshotId, long logicalProjectId)
-        => FindSnapshotProjectRow(snapshotId, logicalProjectId);
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT p.id FROM snapshot_projects sp JOIN projects p ON p.id = sp.project_id
+            WHERE sp.snapshot_id = @snapshot AND p.logical_project_id = @logical;
+            """;
+        cmd.Parameters.AddWithValue("@snapshot", snapshotId);
+        cmd.Parameters.AddWithValue("@logical", logicalProjectId);
+        return cmd.ExecuteScalar() is long id ? id : null;
+    }
 
     private static void BindIdentity(SqliteCommand cmd, ProjectIdentity project, long lastIndexedAt)
     {

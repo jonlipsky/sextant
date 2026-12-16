@@ -410,6 +410,33 @@ public sealed class SnapshotStore(SqliteConnection connection)
             throw new InvalidOperationException($"Snapshot {snapshotId} vanished while restaging.");
     }
 
+    /// <summary>Release mappings on withdrawal or retry. The owner is a GC cursor, not the read scope.
+    /// Move its unique physical key too, so a retry can allocate a fresh version under the old key.</summary>
+    public void PrepareProjectRetry(long id)
+    {
+        ReleaseSharedProjects(id);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "DELETE FROM snapshot_project_inputs WHERE snapshot_id = @id;";
+        cmd.Parameters.AddWithValue("@id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    internal void ReleaseSharedProjects(long id)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            UPDATE projects AS p SET canonical_id = 'shared:' || p.id, snapshot_id = (
+                SELECT MIN(sp.snapshot_id) FROM snapshot_projects sp
+                WHERE sp.project_id = p.id AND sp.snapshot_id <> @id)
+            WHERE p.snapshot_id = @id AND EXISTS (
+                SELECT 1 FROM snapshot_projects sp WHERE sp.project_id = p.id AND sp.snapshot_id <> @id);
+            DELETE FROM snapshot_projects WHERE snapshot_id = @id
+              AND project_id NOT IN (SELECT id FROM projects WHERE snapshot_id = @id);
+            """;
+        cmd.Parameters.AddWithValue("@id", id);
+        cmd.ExecuteNonQuery();
+    }
+
     /// <summary>Maps a project version row into a snapshot (idempotent).</summary>
     public void MapProject(long snapshotId, long projectId)
     {
@@ -489,7 +516,7 @@ public sealed class SnapshotStore(SqliteConnection connection)
     /// snapshot's data (ON DELETE SET NULL; contribution snapshots never have one) — so servability is
     /// judged on the snapshot itself;</item>
     /// <item>it is not an overlay (a service ensure identity never is — defense in depth);</item>
-    /// <item>its semantic DATA is still present — at least one project-version row it OWNS is still mapped
+    /// <item>its semantic DATA is still present — at least one project-version row is still mapped
     /// (retention GC deletes a snapshot's <c>projects</c> and its catalog row together, so a data-less row
     /// is an anomaly that must be rebuilt, never resurrected as Complete);</item>
     /// <item>every submodule provider it consumes (Phase 12) is still published (complete/superseded).</item>
@@ -509,7 +536,9 @@ public sealed class SnapshotStore(SqliteConnection connection)
                   AND EXISTS (
                       SELECT 1 FROM snapshot_projects sp
                       JOIN projects p ON p.id = sp.project_id
-                      WHERE sp.snapshot_id = s.id AND p.snapshot_id = s.id)
+                      WHERE sp.snapshot_id = s.id AND (p.snapshot_id = s.id OR EXISTS (
+                          SELECT 1 FROM snapshot_project_inputs i WHERE i.snapshot_id = s.id
+                          AND i.project_id = p.id AND i.reused_from_snapshot_id IS NOT NULL)))
                   AND NOT EXISTS (
                       SELECT 1 FROM snapshot_dependencies d
                       JOIN snapshots prov ON prov.id = d.provider_snapshot_id

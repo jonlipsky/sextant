@@ -590,7 +590,7 @@ public sealed class RetentionService
             snapshotCount = snapshots.Count;
             PlanStageDone("classified", budget);
             var (commits, _) = DeletableApiCommits(protections);
-            var projects = snapshots.Sum(id => CountRows(RetentionCount.ProjectVersions, id));
+            var projects = CountReclaimableProjects(snapshots);
             projectCount = projects;
             var apiRows = commits.Sum(commit => CountRows(RetentionCount.ApiRows, commit));
             apiCount = apiRows;
@@ -816,6 +816,9 @@ public sealed class RetentionService
                 {
                     BeforeUnitDelete?.Invoke(id);
                     WithdrawAffectedPublication(affected);
+                    // Membership can change between planning and any interleaved batch. Transfer
+                    // physical ownership before touching children, under the same writer lock.
+                    new SnapshotStore(_connection).ReleaseSharedProjects(id);
                     projectsDeleted = DeleteProjectChunk(id, out var chunkRows) ? 1 : 0;
                     chunkRowsDeleted += chunkRows;
                     if (CountRows(RetentionCount.ProjectVersions, id) == 0)
@@ -1253,6 +1256,8 @@ public sealed class RetentionService
     /// a base or provider edge (transitively; they are withdrawn with it) must still be in the plan's candidate set
     /// and still be neither pending, nor (when its generation is being deleted) on the servable generation, nor pointed at by a branch or an
     /// open pull request. A snapshot created after the plan was computed is in no candidate set, so it blocks.
+    /// A project mapping alone protects just that version. ReleaseSharedProjects rechecks mappings
+    /// under this same transaction after verification, without withdrawing any sharing child.
     /// </summary>
     private SnapshotVerdict VerifySnapshotDeletable(long id, RetentionPlan plan, long? servableId, bool openPullRequests,
         RetentionProtectionSet protections, out List<long> affected)
@@ -1274,6 +1279,19 @@ public sealed class RetentionService
             foreach (var consumer in ConsumersOf(current)) frontier.Enqueue(consumer);
         }
         return SnapshotVerdict.Deletable;
+    }
+
+    private int CountReclaimableProjects(IReadOnlyCollection<long> snapshots)
+    {
+        using var cmd = _connection.CreateCommand();
+        cmd.CommandText = """
+            WITH dropping(id) AS MATERIALIZED (SELECT value FROM json_each(@ids))
+            SELECT COUNT(*) FROM projects p WHERE p.snapshot_id IN dropping
+              AND NOT EXISTS (SELECT 1 FROM snapshot_projects sp
+                              WHERE sp.project_id = p.id AND sp.snapshot_id NOT IN dropping);
+            """;
+        cmd.Parameters.AddWithValue("@ids", "[" + string.Join(",", snapshots) + "]");
+        return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
     private bool SnapshotExists(long id)
@@ -1703,7 +1721,11 @@ public sealed class RetentionService
         long projectId;
         using (var pick = _connection.CreateCommand())
         {
-            pick.CommandText = "SELECT id FROM projects WHERE snapshot_id = @id ORDER BY id LIMIT 1;";
+            pick.CommandText = """
+                SELECT id FROM projects p WHERE snapshot_id = @id AND NOT EXISTS (
+                    SELECT 1 FROM snapshot_projects sp WHERE sp.project_id = p.id AND sp.snapshot_id <> @id)
+                ORDER BY id LIMIT 1;
+                """;
             pick.Parameters.AddWithValue("@id", snapshotId);
             if (pick.ExecuteScalar() is not long found) return false;
             projectId = found;

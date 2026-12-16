@@ -72,6 +72,7 @@ public class SymbolNamePrefixIndexMigrationTests
         Assert.Contains(31, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains(35, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains(42, IndexDatabase.IdentityNeutralMigrations);
+        Assert.Contains(43, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains("pending_refreshes", IndexDatabase.ServiceJobTables);
         Assert.Contains("completed_refresh_admissions", IndexDatabase.ServiceJobTables);
         Assert.Contains("branch_intents", IndexDatabase.ServiceJobTables);
@@ -80,7 +81,7 @@ public class SymbolNamePrefixIndexMigrationTests
     }
 
     [TestMethod]
-    public void IdentityNeutralMigrations_OnlyCreateOrDropIndexes_OrCreateServiceJobTables()
+    public void IdentityNeutralMigrations_OnlyChangeIndexesOrOptionalMetadata()
     {
         // An identity-neutral migration may only change indexes or metadata tables that the indexer never reads or writes.
         // Migration 035 clears queued_ensures; migration 042 adds nullable coalescing status metadata to service tables.
@@ -97,6 +98,7 @@ public class SymbolNamePrefixIndexMigrationTests
                     Regex.IsMatch(statement, @"^(CREATE\s+(UNIQUE\s+)?INDEX|DROP\s+INDEX)\s", RegexOptions.IgnoreCase)
                     || Regex.IsMatch(statement, $@"^CREATE\s+TABLE\s+({telemetry})\s*\(", RegexOptions.IgnoreCase)
                     || (version == 35 && Regex.IsMatch(statement, @"^DELETE\s+FROM\s+queued_ensures$", RegexOptions.IgnoreCase))
+                    || (version == 43 && statement.StartsWith("CREATE TABLE IF NOT EXISTS snapshot_project_inputs (", StringComparison.Ordinal))
                     || (version == 42 && Regex.IsMatch(statement,
                         @"^ALTER\s+TABLE\s+(branch_intents|snapshot_jobs)\s+ADD\s+COLUMN\s+replaced_by_admission_id\s+TEXT$",
                         RegexOptions.IgnoreCase)),

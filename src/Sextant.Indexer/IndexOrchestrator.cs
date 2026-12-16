@@ -291,6 +291,15 @@ public sealed class IndexOrchestrator
                 "over the stable tree will publish the correct snapshot (issue #49).");
         }
 
+        // Fingerprinting reads workspace texts and may run generators. Keep it outside the writer lock.
+        var reuseEnabled = isFullIndex && _useDocumentExtractor && workingTreeDelta == null
+            && effectiveCtx is { Coverage: { UnattributedLoadFailures: 0 }, RebuildGeneration: null }
+            && Environment.GetEnvironmentVariable("SEXTANT_SERVICE_PROJECT_REUSE")?.ToLowerInvariant() is not ("false" or "0" or "off");
+        var reuse = new ProjectReuse(conn, reuseEnabled
+            ? await new ProjectInputs(_profile.ConfigurationHash, effectiveCtx!, submodules, repoRoot)
+                .ComputeAsync(solution, cancellationToken)
+            : []);
+
         // Everything from here to the end of registration writes (snapshot/project rows). The batch is released before
         // the first compilation.
         session.Begin();
@@ -358,6 +367,10 @@ public sealed class IndexOrchestrator
                     return;
                 }
                 activeSnapshotId = snapId;
+                if (!existed)
+                    reuse.SelectParent(snapshotStore, repositoryId.Value, effectiveCtx, _profile.ConfigurationHash);
+                else
+                    snapshotStore.PrepareProjectRetry(snapId);
                 // A retried snapshot that exists but is NOT complete/superseded (a prior Partial or Failed
                 // generation for this exact identity, or a Pending one abandoned by a crash) is about to be
                 // rebuilt from scratch below. Reset it to pending so the guarded pending→complete publish
@@ -459,7 +472,7 @@ public sealed class IndexOrchestrator
         var providerSnapshotByPin = new Dictionary<string, (long snapshotId, long repoId, bool complete)>(StringComparer.Ordinal);
         var providerSnapshotsToPublish = new HashSet<long>();
         var providerProjectInfo = new Dictionary<long, (long snapshotId, long repoId, string commit, bool dirty)>();
-        var providerProjectsToLoadIntoCatalog = new List<long>();
+        var sharedProjectsToLoadIntoCatalog = new List<long>();
         // Issue #162: the checkout-relative submodule path(s) each provider snapshot was routed from this
         // run, so its publish can record the worker-computed coverage of THAT provider subtree.
         var providerSubmodulePaths = new Dictionary<long, SortedSet<string>>();
@@ -563,7 +576,7 @@ public sealed class IndexOrchestrator
                     // are loaded into the catalog below so this parent's occurrences into it still bind.
                     projectId = reuseRowId;
                     snapshotStore.MapProject(providerSnapId, projectId);
-                    providerProjectsToLoadIntoCatalog.Add(projectId);
+                    sharedProjectsToLoadIntoCatalog.Add(projectId);
                     extractThisProject = false;
                 }
                 else
@@ -621,7 +634,14 @@ public sealed class IndexOrchestrator
                     continue;
                 }
 
-                if (overlay != null && !inFilter && overlay.BaseSnapshotId is long localBaseId
+                if (reuse.Match(project.Id, bindingCounts) is long shared)
+                {
+                    projectId = shared;
+                    snapshotStore.MapProject(snapId, shared);
+                    sharedProjectsToLoadIntoCatalog.Add(shared);
+                    extractThisProject = false;
+                }
+                else if (overlay != null && !inFilter && overlay.BaseSnapshotId is long localBaseId
                     && projectStore.GetSnapshotProjectRow(localBaseId, logicalId) is long baseRowId)
                 {
                     // Out-of-closure project in a LOCAL-base overlay run: SHARE the base snapshot's existing,
@@ -890,13 +910,10 @@ public sealed class IndexOrchestrator
         symbolWindows.ReleaseAll();
         prefetch.Stop();
 
-        // Phase 12: a REUSED submodule provider project version was not re-extracted this run (its
-        // immutable rows are shared from a prior generation), so its symbols are absent from the in-run
-        // catalog. Re-load their stable (symbol_key -> id) pairs so this parent's occurrences into the
-        // provider still resolve to the deduplicated provider symbols (usage-site cross-repo binding).
-        foreach (var providerProjectId in providerProjectsToLoadIntoCatalog)
-            foreach (var (symbolKey, symbolId) in symbolStore.GetKeyIdPairsByProject(providerProjectId))
-                catalog.Add(providerProjectId, symbolKey, symbolId);
+        // Fresh consumers must bind to the exact stored symbols of shared branch and provider projects.
+        foreach (var sharedProjectId in sharedProjectsToLoadIntoCatalog)
+            foreach (var (symbolKey, symbolId) in symbolStore.GetKeyIdPairsByProject(sharedProjectId))
+                catalog.Add(sharedProjectId, symbolKey, symbolId);
 
         // Phase 3-5 (document-oriented): one pass over each processed project's documents emits
         // relationships, references, and call/dataflow contributions from a single cached semantic
@@ -1050,8 +1067,8 @@ public sealed class IndexOrchestrator
                     // per-project row rather than a key-only lowest-id pick that would conflate them.
                     // Endpoints with no exact project (owner-local, or out-of-solution) fall back to
                     // key-only resolution, preserving parity for single-definition keys.
-                    if (TryResolveTarget(catalog, rel.FromKey, rel.FromProjectId, ownerProjectId, out var fromId) &&
-                        TryResolveTarget(catalog, rel.ToKey, rel.ToProjectId, ownerProjectId, out var toId))
+                    if (TryResolveTarget(catalog, reuse, rel.FromKey, rel.FromProjectId, ownerProjectId, out var fromId) &&
+                        TryResolveTarget(catalog, reuse, rel.ToKey, rel.ToProjectId, ownerProjectId, out var toId))
                     {
                         relationshipStore.Insert(relationshipInsert, new RelationshipInfo
                         {
@@ -1070,7 +1087,7 @@ public sealed class IndexOrchestrator
                     // owning project (compilation-scoped); fall back to key-only resolution (which
                     // deterministically picks and counts an ambiguity) only for targets outside the
                     // indexed set.
-                    if (!TryResolveTarget(catalog, reference.TargetKey, reference.TargetProjectId,
+                    if (!TryResolveTarget(catalog, reuse, reference.TargetKey, reference.TargetProjectId,
                             ownerProjectId, out var targetId))
                         continue;
 
@@ -1095,7 +1112,7 @@ public sealed class IndexOrchestrator
                     // owner project; the callee uses compilation-scoped exact resolution with key-only
                     // fallback (parity with the legacy call path for in-solution unique targets).
                     if (!catalog.TryResolveEdge(call.CallerKey, ownerProjectId, out var callerId) ||
-                        !TryResolveTarget(catalog, call.CalleeKey, call.CalleeProjectId, ownerProjectId, out var calleeId))
+                        !TryResolveTarget(catalog, reuse, call.CalleeKey, call.CalleeProjectId, ownerProjectId, out var calleeId))
                         continue;
 
                     var edgeId = callGraphStore.Insert(callGraphInsert, new CallGraphEdge
@@ -1601,7 +1618,7 @@ public sealed class IndexOrchestrator
             ProjectIndex = totalProjects,
             ProjectCount = totalProjects
         });
-        var gitCommit = GetHeadCommit(repoRoot);
+        var gitCommit = isFullIndex && effectiveCtx?.Coverage != null ? effectiveCtx.CommitSha : GetHeadCommit(repoRoot);
         if (gitCommit != null)
         {
             // Partition the projects this run rebuilt into those that still have inbound dependencies
@@ -1611,15 +1628,15 @@ public sealed class IndexOrchestrator
             // other commits are historical and left untouched (criterion 7).
             var rebuiltProjectIds = new List<long>();
             var projectsWithConsumers = new HashSet<long>();
+            var referencedProjects = solution.Projects.SelectMany(p => p.ProjectReferences).Select(r => r.ProjectId).ToHashSet();
             foreach (var project in solution.Projects)
             {
-                if (!processSet.Contains(project.Id))
+                if (!processSet.Contains(project.Id) && !reuse.Reused.Contains(projectRoslynToId.GetValueOrDefault(project.Id)))
                     continue;
                 if (projectRoslynToId.TryGetValue(project.Id, out var pid))
                 {
                     rebuiltProjectIds.Add(pid);
-                    var consumers = dependencyStore.GetByDependency(pid);
-                    if (consumers.Count > 0)
+                    if (referencedProjects.Contains(project.Id))
                         projectsWithConsumers.Add(pid);
                 }
             }
@@ -1751,6 +1768,13 @@ public sealed class IndexOrchestrator
                 solution, solutionMembership, projectRoslynToId, budgetNotIndexed, budgetNotExtracted);
             if (publishCtx.Coverage is { TimeBudget: not null } budgeted)
                 _log?.Invoke($"  {budgeted.Reasons[0]}");
+            if (publishCtx.Coverage is { } summary)
+            {
+                reuse.Publish(publishId, solution, projectRoslynToId, bindingCounts, budgetNotIndexed, budgetNotExtracted);
+                var indexed = processSet.Count - budgetNotIndexed.Count;
+                publishCtx = publishCtx with { Coverage = summary with { ProjectsReused = reuse.Reused.Count, ProjectsIndexed = indexed } };
+                _log?.Invoke($"Snapshot {publishId}: projects_reused={reuse.Reused.Count} projects_indexed={indexed}");
+            }
             RecordCoverage(conn, publishId, publishCtx, completedAt, rebuildOriginalIdentities[publishId]);
 
             AdvanceBranchToSnapshot(snapshotStore, publishRepoId, effectiveCtx, publishId, completedAt);
@@ -2472,12 +2496,15 @@ public sealed class IndexOrchestrator
     /// and never counting an ambiguity — and falls back to key-only resolution (<see cref="SymbolCatalog.TryResolveEdge"/>,
     /// a deterministic pick that counts the ambiguity) for targets outside the indexed set.
     /// </summary>
-    private static bool TryResolveTarget(SymbolCatalog catalog, string targetKey, long? exactProjectId,
+    private static bool TryResolveTarget(SymbolCatalog catalog, ProjectReuse reuse, string targetKey, long? exactProjectId,
         long? ownerProjectId, out long symbolId)
     {
         if (exactProjectId is { } exact && catalog.TryResolveExact(targetKey, exact, out symbolId))
             return true;
-        return catalog.TryResolveEdge(targetKey, ownerProjectId, out symbolId);
+        if (!catalog.TryResolveEdge(targetKey, ownerProjectId, out symbolId)) return false;
+        if (ownerProjectId is long owner && !catalog.TryResolveExact(targetKey, owner, out _))
+            reuse.UnverifiedBindings.Add(owner);
+        return true;
     }
 
     private static long? ResolveEnclosingSymbol(int line, string filePath, long projectId, SymbolStore symbolStore)

@@ -714,7 +714,7 @@ public static class SolutionLoader
     private static string DefaultAssetsFile(string projectPath) =>
         Path.Combine(Path.GetDirectoryName(projectPath) ?? ".", "obj", "project.assets.json");
 
-    private static IEnumerable<string> AssetsFileCandidates(string projectPath, IEnumerable<string>? intermediateOutputs)
+    internal static IEnumerable<string> AssetsFileCandidates(string projectPath, IEnumerable<string>? intermediateOutputs)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var all = new List<string> { DefaultAssetsFile(projectPath) };

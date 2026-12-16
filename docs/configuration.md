@@ -60,6 +60,8 @@ All fields are optional — Sextant uses sensible defaults.
 Unknown fields are ignored. A leftover `llm_assist` section from the removed `research_codebase` tool is
 ignored too, as is `~/.sextant/sextant.json`, which only held that section; delete either at your leisure.
 
+The service enables cross-commit project sharing by default. Set `SEXTANT_SERVICE_PROJECT_REUSE=0` (also `false` or `off`) to make new builds extract all projects. The switch leaves already published snapshots intact. See [project sharing](service.md#sharing-unchanged-projects-between-commits).
+
 > The standalone index service (`sextant service`) is configured separately via `SEXTANT_SERVICE_*`
 > environment variables — see [service.md](service.md). It is additive and never required for local
 > indexing.

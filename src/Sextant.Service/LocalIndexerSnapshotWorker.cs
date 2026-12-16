@@ -399,6 +399,8 @@ public sealed class LocalIndexerSnapshotWorker(
                 Coverage = coverage.Coverage,
                 ProviderCoverage = providerCoverage,
                 CheckoutDir = checkoutDir,
+                IncompleteProjects = load.DegradedProjects.Select(p => p.ProjectPath)
+                    .Concat(load.SkippedProjects.Select(p => p.ProjectPath)).ToHashSet(StringComparer.OrdinalIgnoreCase),
                 ProjectLoadIssues = restore.Projects.Count > 0 ? restore.ProjectLoadIssues() : null,
                 TimeBudget = plan?.ForIndexing(checkoutDir, load.DeferredProjects)
             };

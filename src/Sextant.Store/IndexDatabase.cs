@@ -290,12 +290,12 @@ public sealed class IndexDatabase : IDisposable
 
     /// <summary>
     /// Migrations that change nothing a snapshot contains: they create/drop indexes, create service job tables, or add
-    /// nullable metadata columns to service-owned job tables. They change no table or row the indexer writes, so snapshots remain identical and do not advance
+    /// nullable metadata columns to service-owned job tables. Migration 043 adds optional reuse metadata. Semantic results remain identical and do not advance
     /// <see cref="SnapshotSchemaVersion"/>. Before 025 every migration advanced the snapshot schema (023 is an
     /// index-only migration that did), and those identities are left as they are.
     /// </summary>
     public static IReadOnlySet<int> IdentityNeutralMigrations { get; } =
-        new HashSet<int> { 25, 27, 28, 29, 30, 31, 32, 33, 35, 42 };
+        new HashSet<int> { 25, 27, 28, 29, 30, 31, 32, 33, 35, 42, 43 };
 
     /// <summary>
     /// Tables the service keeps about its jobs only: job telemetry (issue #267), branch-advance handovers (issue
