@@ -26,7 +26,13 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
 
         var bytes = File.ReadAllBytes(path);
         using var reader = new StreamReader(new MemoryStream(bytes), new UTF8Encoding(false, true));
-        var original = reader.ReadToEnd();
+        string original;
+        try { original = reader.ReadToEnd(); }
+        catch (DecoderFallbackException)
+        {
+            // Not UTF-8 (e.g. a legacy code page): hash the bytes as they are rather than losing reuse.
+            return _files[(path, binary)] = Convert.ToHexString(SHA256.HashData(bytes));
+        }
         var normalized = _revision.Normalize(original);
         if (Path.GetFileName(path) == "project.assets.json")
             normalized = RevisionNormalizer.NormalizeAssets(normalized);
