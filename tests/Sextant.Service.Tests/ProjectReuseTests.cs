@@ -64,6 +64,46 @@ public class ProjectReuseTests
         CollectionAssert.AreEqual(expected, await Answers(incremental));
     }
 
+    [TestMethod]
+    public async Task PartialParentReusesHealthyProjectsAndPreservesAnswersAfterRetention()
+    {
+        IndexDatabase shared = null!;
+        long parent = 0;
+        await using var incremental = await StartAsync(db =>
+        {
+            shared = db;
+            var connection = db.GetConnection();
+            var snapshots = new SnapshotStore(connection);
+            var coverage = new SnapshotCoverageStore(connection);
+            parent = Index(db, "A", false, false, brokenProject: true);
+            Assert.AreEqual(SnapshotCoverageVerdict.Partial, coverage.Get(parent)!.Verdict);
+            // Binding failures affect coverage independently of the stored lifecycle status.
+            snapshots.MarkStatus(parent, SnapshotStatus.Partial);
+            Assert.AreEqual(0L, Scalar(connection, $"""
+                SELECT COUNT(*) FROM snapshot_project_inputs i JOIN projects p ON p.id = i.project_id
+                WHERE i.snapshot_id = {parent} AND p.assembly_name = 'Reuse3'
+                """));
+
+            var child = Index(db, "B", false, false, brokenProject: true);
+            var summary = coverage.Get(child)!;
+            Assert.AreEqual(3, summary.ProjectsReused);
+            Assert.AreEqual(1, summary.ProjectsIndexed);
+            Assert.AreEqual(2L, Scalar(connection, $"""
+                SELECT COUNT(DISTINCT p.id) FROM snapshot_projects sp JOIN projects p ON p.id = sp.project_id
+                WHERE sp.snapshot_id IN ({parent}, {child}) AND p.assembly_name = 'Reuse3'
+                """));
+        });
+        await using var clean = await StartAsync(db => Index(db, "B", false, false, brokenProject: true));
+        var expected = await Answers(clean);
+        CollectionAssert.AreEqual(expected, await Answers(incremental));
+
+        var connection = shared.GetConnection();
+        var retention = new RetentionService(connection, new RetentionPolicy { KeepCompleteGenerations = 0 });
+        Assert.AreEqual(1, retention.Execute().SnapshotsDeleted);
+        Assert.IsNull(new SnapshotStore(connection).GetById(parent));
+        CollectionAssert.AreEqual(expected, await Answers(incremental));
+    }
+
     private static long ApiRows(Harness host)
     {
         using var connection = new SqliteConnection($"Data Source={host.DbPath};Mode=ReadOnly;Pooling=False");
@@ -122,13 +162,14 @@ public class ProjectReuseTests
         return results.ToArray();
     }
 
-    private long Index(IndexDatabase db, string commit, bool library, bool leaf)
+    private long Index(IndexDatabase db, string commit, bool library, bool leaf, bool brokenProject = false)
     {
         using var workspace = new AdhocWorkspace();
         var solution = workspace.CurrentSolution;
         var ids = new List<ProjectId>();
         var framework = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
-        for (var i = 0; i < Count; i++)
+        var count = brokenProject ? 4 : Count;
+        for (var i = 0; i < count; i++)
         {
             var name = $"Reuse{i}";
             var project = Path.Combine(_root, name + ".csproj");
@@ -149,6 +190,7 @@ public class ProjectReuseTests
                 2 => "public class Leaf { public void Call(Service s) => s.Use(); " + (leaf ? "public void More(Service s) => s.Use();" : "") + " }",
                 _ => ""
             };
+            if (brokenProject && i == 3) methods = methods.Replace("Next(x)", "Missing.Call(x)");
             source += $" public class Filler{i} {{ private int Next(int x) => x + 1; {methods} }}";
             var path = Path.Combine(_root, name + ".cs");
             File.WriteAllText(path, "namespace Demo; " + source);
@@ -158,7 +200,7 @@ public class ProjectReuseTests
         var context = new SnapshotContext
         {
             RepositoryRemoteUrl = Repo, BranchName = "main", CommitSha = commit,
-            Coverage = new SnapshotCoverage { Verdict = SnapshotCoverageVerdict.Complete, ProjectsLoaded = Count }
+            Coverage = new SnapshotCoverage { Verdict = SnapshotCoverageVerdict.Complete, ProjectsLoaded = count }
         };
         var timer = Stopwatch.StartNew();
         new IndexOrchestrator(db, useDocumentExtractor: true).IndexSolutionAsync(solution, snapshotContext: context)

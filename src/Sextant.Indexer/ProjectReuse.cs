@@ -16,7 +16,7 @@ internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<Proje
     public void SelectParent(SnapshotStore store, long repository, SnapshotContext context, string configuration)
     {
         if (inputs.Count == 0 || store.GetBranch(repository, context.BranchName)?.SnapshotId is not long id
-            || store.GetById(id) is not { Status: SnapshotStatus.Complete, IsOverlay: false, WorkingTreeDelta: null } row
+            || store.GetById(id) is not { Status: SnapshotStatus.Complete or SnapshotStatus.Partial, IsOverlay: false, WorkingTreeDelta: null } row
             || row.RepositoryId != repository || row.SchemaVersion != IndexDatabase.SnapshotSchemaVersion
             || row.ConfigHash != configuration || row.AnalyzerVersion != IndexConfigurationHash.AnalyzerVersion
             || row.ToolchainFingerprint != ToolchainFingerprint.Current || row.CapabilityFingerprint != context.CapabilityFingerprint)
