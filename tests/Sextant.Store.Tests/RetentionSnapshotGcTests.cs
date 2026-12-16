@@ -103,6 +103,27 @@ public class RetentionSnapshotGcTests
     }
 
     [TestMethod]
+    public void MappingAddedAfterPlanningProtectsTheProjectAndItsSource()
+    {
+        var pid = ScalarLong($"SELECT id FROM projects WHERE snapshot_id = {_consumerOld}");
+        _snapshots.MapProject(_consumerOld, pid);
+        var retention = new RetentionService(_conn, Policy()) { ProjectChunkRowLimit = 1 };
+        var plan = retention.CreatePlan();
+        _snapshots.MapProject(_consumerNew, pid);
+        while (plan.RemainingSnapshots > 0)
+            Assert.IsNull(retention.ExecuteBatch(plan).StopReason);
+        Assert.IsNull(_snapshots.GetById(_consumerOld));
+        Assert.AreEqual(1L, BlobCount(_coBlob));
+        Assert.AreEqual(1L, ScalarLong($"SELECT COUNT(*) FROM symbols WHERE project_id = {pid}"));
+        Assert.AreEqual(_consumerNew, ScalarLong($"SELECT snapshot_id FROM projects WHERE id = {pid}"));
+
+        CompleteRun(50);
+        new RetentionService(_conn, Policy()).Execute();
+        Assert.AreEqual(0L, BlobCount(_coBlob));
+        Assert.AreEqual(0L, ScalarLong($"SELECT COUNT(*) FROM projects WHERE id = {pid}"));
+    }
+
+    [TestMethod]
     public void Plan_DoesNotModify_ButReportsOrphanedSnapshotData()
     {
         var before = ScalarLong("SELECT COUNT(*) FROM snapshots;");

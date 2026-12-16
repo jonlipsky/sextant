@@ -61,6 +61,9 @@ public sealed record SnapshotContext
     /// </summary>
     public IReadOnlyDictionary<string, string>? ProjectLoadIssues { get; init; }
 
+    /// <summary>Uncapped absolute paths from evaluation. Coverage diagnostics alone may be truncated.</summary>
+    public IReadOnlySet<string>? IncompleteProjects { get; init; }
+
     /// <summary>
     /// The checkout's root directory as the producing worker knows it, or <c>null</c> (local CLI/daemon). Names a
     /// project's checkout-relative path in binding health even when the solution's first project lives in a

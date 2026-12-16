@@ -62,6 +62,12 @@ public sealed record SnapshotCoverage
     /// </summary>
     public int ProjectsLoaded { get; init; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ProjectsReused { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ProjectsIndexed { get; init; }
+
     /// <summary>Declared project files that failed to load on this worker; excluded versions (#351) are not counted.</summary>
     public int ProjectsSkipped { get; init; }
 

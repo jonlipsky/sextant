@@ -195,6 +195,25 @@ public class UnresolvedBindingIndexingTests
         Assert.IsNull(new SnapshotCoverageStore(conn).Get(selected.Value), "the local path computes no coverage");
     }
 
+    [TestMethod]
+    public async Task DegradedConsumerIsRebuiltAndKeepsItsDiagnosticsWhileHealthyDependenciesAreShared()
+    {
+        var orchestrator = new IndexOrchestrator(_db, useDocumentExtractor: true);
+        var solution = BuildSolution(appReferencesAbs: false);
+        await orchestrator.IndexSolutionAsync(solution, snapshotContext: Context("a", CompleteCoverage));
+        var parent = RecordedCoverage();
+        await orchestrator.IndexSolutionAsync(solution, snapshotContext: Context("b", CompleteCoverage));
+        var child = RecordedCoverage();
+        Assert.AreEqual(2, child.ProjectsReused);
+        Assert.AreEqual(1, child.ProjectsIndexed);
+        Assert.AreEqual(SnapshotCoverageVerdict.Partial, child.Verdict);
+        Assert.AreEqual(parent.Binding!.NamesExamined, child.Binding!.NamesExamined);
+        Assert.AreEqual(parent.Binding.UnboundNames, child.Binding.UnboundNames);
+        Assert.AreEqual(parent.Binding.CandidateOccurrences, child.Binding.CandidateOccurrences);
+        Assert.AreEqual(System.Text.Json.JsonSerializer.Serialize(parent.Binding.Projects),
+            System.Text.Json.JsonSerializer.Serialize(child.Binding.Projects));
+    }
+
     private SnapshotCoverage RecordedCoverage()
     {
         var conn = _db.GetConnection();

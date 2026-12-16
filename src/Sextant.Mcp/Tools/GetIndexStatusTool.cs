@@ -41,7 +41,7 @@ public static class GetIndexStatusTool
                    (SELECT COUNT(*) FROM occurrences WHERE in_project_id = p.id AND source_symbol_id IS NULL) as reference_count
             FROM projects p
             LEFT JOIN logical_projects lp ON lp.id = p.logical_project_id
-            WHERE {(selected is long ? "p.snapshot_id = @snap" : "p.snapshot_id IS NULL")}
+            WHERE {(selected is long ? "p.id IN (SELECT project_id FROM snapshot_projects WHERE snapshot_id = @snap)" : "p.snapshot_id IS NULL")}
             ORDER BY p.last_indexed_at DESC;
             """;
         if (selected is long snap)

@@ -2501,6 +2501,16 @@ identity or schema changes: after this ships, job 187 runs again on the next ens
 ProcessStack app's nightly reconcile re-ensures it, because the branch still points at an old-identity
 snapshot), with no control-token action, and no other repository re-indexes.
 
+## Sharing unchanged projects between commits
+
+By default the document extractor compares each loaded project with the current published head of the same repository and branch. The first index after migration 043 builds fingerprints. A later matching project maps the existing version into the new snapshot. Its symbols are loaded for binding fresh consumers. Changed dependencies invalidate their consumers transitively.
+
+Inputs include workspace and generated text, source bytes, project and build files, restored assets, assembly references, compiler options and worker identity. Unresolved imports, unsupported projects, incomplete extraction and degraded binding prevent reuse through that dependency chain. Generator evaluation and compiling a fresh consumer can still compile dependencies. Explicit rebuilds start fresh.
+
+Coverage and the index log report `projects_reused` and `projects_indexed`. The `snapshot_project_inputs` table records the originating branch head in `reused_from_snapshot_id` for each reused mapping. Retention moves ownership to a surviving mapping before deleting any project data. Provenance alone never keeps an old snapshot alive.
+
+Set `SEXTANT_SERVICE_PROJECT_REUSE=0` to disable reuse for new builds. Existing shared snapshots remain readable and protected. No catalog reset is required.
+
 ## Retention & GC — the service is the lease owner (#46 / #37 / #54 / #38)
 
 Now that the service owns the durable catalog and a `/control/retention` endpoint, it performs the

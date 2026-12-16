@@ -226,11 +226,11 @@ Migration `011_normalize_files_and_occurrences.sql` is the Phase-7 compaction. I
 
 **Rebuild gate.** Because the old row shapes cannot be reinterpreted, the migration runs `DELETE FROM index_runs`, dropping the last-complete-generation pointer so an upgraded-but-not-reindexed database is **not** mistaken for a complete index. `IndexDatabase.CheckReadiness()` reports an actionable message in three cases: an older schema ("built by an older Sextant schema … rebuild"), a newer schema ("newer schema … upgrade Sextant"), and a current-schema database with no complete generation and no symbols ("no complete index generation … run a full index"). The CLI query handler, `serve`, and the `get_index_status` MCP tool surface this instead of failing on a missing table. Re-run a full index after upgrading.
 
-### Later migrations (`012`–`042`)
+### Later migrations (`012`–`043`)
 
-Migrations `012` through `042` are forward-only and preserve `index_runs`; `034` merges repository aliases and their dependent rows, while `023` rebuilds an index. They are not rebuild-required in the destructive sense of `007`/`011`. Each advances `schema_version`. Migrations `025` and `027` are index-only and identity-neutral; `026` and `034` advance the snapshot identity schema. `LatestSchemaVersion` is **42**.
+Migrations `012` through `043` are forward-only and preserve `index_runs`; `034` merges repository aliases and their dependent rows, while `023` rebuilds an index. They are not rebuild-required in the destructive sense of `007`/`011`. Each advances `schema_version`. Migrations `025` and `027` are index-only and identity-neutral; `026` and `034` advance the snapshot identity schema. `LatestSchemaVersion` is **43**.
 
-**Identity-neutral migrations.** The identity hash folds `IndexDatabase.SnapshotSchemaVersion`: the highest migration not listed in `IndexDatabase.IdentityNeutralMigrations`. Index-only migrations, service job tables not used by the indexer, and nullable status metadata added to service-owned job tables can be identity-neutral. `025`, `027`–`033`, `035` and `042` are neutral; `026` advances the snapshot schema to 26, and `034` advances it to **34**. `042` adds `replaced_by_admission_id` to `branch_intents` and `snapshot_jobs`; it does not change indexed snapshot data. `CheckReadiness` and backups still compare `LatestSchemaVersion`.
+**Identity-neutral migrations.** The identity hash folds `IndexDatabase.SnapshotSchemaVersion`: the highest migration not listed in `IndexDatabase.IdentityNeutralMigrations`. Index-only migrations, service job tables not used by the indexer, and nullable status metadata added to service-owned job tables can be identity-neutral. `025`, `027`–`033`, `035`, `042` and `043` are neutral; `026` advances the snapshot schema to 26, and `034` advances it to **34**. `042` adds `replaced_by_admission_id` to `branch_intents` and `snapshot_jobs`; it does not change indexed snapshot data. `CheckReadiness` and backups still compare `LatestSchemaVersion`.
 
 - `012_index_run_configuration.sql` — per-run indexing profile + configuration hash (Phase 8).
 - `013_immutable_snapshots.sql` — the Phase-9 immutable snapshot catalog: `snapshots` (identity-hashed generations), `branches`, `commits`, branch/commit pointers.
@@ -259,6 +259,7 @@ Migrations `012` through `042` are forward-only and preserve `index_runs`; `034`
   A remote terminal attach to a snapshot also requires an ensure intent, even if already selected; a terminal failure without a snapshot may attach without one.
   Retire and delete replay and their execution turns honor `next_attempt_at`, and every retry runs on its own due time (no periodic rescan).
 - `042_branch_intent_replacements.sql` — issue #433: adds `replaced_by_admission_id` to `branch_intents` and `snapshot_jobs`, preserving which ensure or refresh admission replaced each coalesced request. Service-only metadata; identity-neutral.
+- `043_snapshot_project_inputs.sql` — optional input fingerprints, binding counts and reuse provenance keyed by snapshot membership. Removing a mapping removes its metadata. The source snapshot ID is historical and does not pin a parent.
 
 ### Standalone index service catalog (migration `016`)
 
