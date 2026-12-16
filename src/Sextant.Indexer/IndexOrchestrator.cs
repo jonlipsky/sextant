@@ -1770,10 +1770,10 @@ public sealed class IndexOrchestrator
                 _log?.Invoke($"  {budgeted.Reasons[0]}");
             if (publishCtx.Coverage is { } summary)
             {
-                reuse.Publish(publishId, solution, projectRoslynToId, bindingCounts, budgetNotIndexed, budgetNotExtracted);
+                var eligibility = reuseEnabled ? reuse.Publish(publishId, solution, projectRoslynToId, bindingCounts, budgetNotIndexed, budgetNotExtracted) : "reuse_disabled";
                 var indexed = processSet.Count - budgetNotIndexed.Count;
                 publishCtx = publishCtx with { Coverage = summary with { ProjectsReused = reuse.Reused.Count, ProjectsIndexed = indexed } };
-                _log?.Invoke($"Snapshot {publishId}: projects_reused={reuse.Reused.Count} projects_indexed={indexed}");
+                _log?.Invoke($"Snapshot {publishId}: projects_reused={reuse.Reused.Count} projects_indexed={indexed} {eligibility}");
             }
             RecordCoverage(conn, publishId, publishCtx, completedAt, rebuildOriginalIdentities[publishId]);
 

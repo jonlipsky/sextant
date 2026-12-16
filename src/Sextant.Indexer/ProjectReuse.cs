@@ -47,19 +47,30 @@ internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<Proje
 
     // Only publish a reusable fingerprint when every referenced version was also eligible. Otherwise
     // a healthy consumer could retain symbol ids belonging to a degraded dependency we must replace.
-    public void Publish(long snapshot, Solution solution, Dictionary<ProjectId, long> ids,
+    public string Publish(long snapshot, Solution solution, Dictionary<ProjectId, long> ids,
         Dictionary<long, IndexOrchestrator.BindingCounter> counts, HashSet<ProjectId> skipped, HashSet<long> incomplete)
     {
-        if (inputs.Count == 0) return;
+        var excluded = new Dictionary<string, int>();
+        void Exclude(string reason) => excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
         var eligible = new HashSet<ProjectId>();
         foreach (var id in solution.GetProjectDependencyGraph().GetTopologicallySortedProjects())
         {
-            if (!inputs.TryGetValue(id, out var hash) || !ids.TryGetValue(id, out var pid)
-                || UnverifiedBindings.Contains(pid) || skipped.Contains(id) || incomplete.Contains(pid)
-                || solution.GetProject(id)!.ProjectReferences.Any(r => !eligible.Contains(r.ProjectId)))
-                continue;
+            if (skipped.Contains(id)) { Exclude("skipped"); continue; }
+            if (!ids.TryGetValue(id, out var pid)) { Exclude("unregistered"); continue; }
+            if (incomplete.Contains(pid)) { Exclude("incomplete"); continue; }
+            if (UnverifiedBindings.Contains(pid)) { Exclude("unverified_binding"); continue; }
             var counter = counts.GetValueOrDefault(pid) ?? new IndexOrchestrator.BindingCounter();
-            if (BindingHealthBuilder.IsDegraded(counter.NamesExamined, counter.UnboundNames)) continue;
+            if (BindingHealthBuilder.IsDegraded(counter.NamesExamined, counter.UnboundNames))
+            {
+                Exclude("degraded");
+                continue;
+            }
+            if (solution.GetProject(id)!.AllProjectReferences.Any(r => !eligible.Contains(r.ProjectId)))
+            {
+                Exclude("dependency");
+                continue;
+            }
+            if (!inputs.TryGetValue(id, out var hash)) { Exclude("missing_input"); continue; }
             eligible.Add(id);
             using var cmd = connection.CreateCommand();
             cmd.CommandText = """
@@ -78,5 +89,7 @@ internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<Proje
             cmd.Parameters.AddWithValue("@candidates", counter.CandidateOccurrences);
             cmd.ExecuteNonQuery();
         }
+        return $"projects_eligible={eligible.Count} " +
+            string.Join(" ", excluded.Select(pair => $"excluded_{pair.Key}={pair.Value}"));
     }
 }
