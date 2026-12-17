@@ -11,6 +11,24 @@ namespace Sextant.Indexer;
 /// <summary>One pass per loaded solution. Missing inputs propagate to all consumers in dependency order.</summary>
 internal sealed class ProjectInputs(string configuration, SnapshotContext context, IReadOnlyList<SubmoduleInfo> submodules, string? root)
 {
+    internal sealed class Failure
+    {
+        public string Reason { get; private set; } = "unknown";
+        public string? Detail { get; private set; }
+        public string? CurrentFile { get; set; }
+
+        public bool Record(string reason, string? detail = null)
+        {
+            Reason = reason;
+            Detail = detail;
+            return false;
+        }
+
+        public override string ToString() => Detail == null ? Reason : $"{Reason}:{Detail}";
+    }
+
+    public Dictionary<ProjectId, Failure> Failures { get; } = [];
+
     private readonly Dictionary<(string Path, bool Binary), string> _files = new();
 
     private readonly RevisionNormalizer _revision = new(context.CommitSha);
@@ -53,36 +71,51 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
         {
             token.ThrowIfCancellationRequested();
             var project = solution.GetProject(id)!;
-            if (project.FilePath is not { } path || !project.Documents.Any()
-                || project.AllProjectReferences.Any(r => !result.ContainsKey(r.ProjectId))
-                || (root != null && SubmoduleDiscovery.FindContainingSubmodule(path, submodules, root) != null))
-                continue;
+            var failure = new Failure { CurrentFile = project.FilePath };
             try
             {
-                if (await ComputeOneAsync(project, path, result, token) is { } hash)
+                if (project.FilePath is not { } path) failure.Record("no_project_path");
+                else if (!project.Documents.Any()) failure.Record("no_documents");
+                else if (project.AllProjectReferences.Any(r => !result.ContainsKey(r.ProjectId)))
+                    failure.Record("dependency");
+                else if (root != null && SubmoduleDiscovery.FindContainingSubmodule(path, submodules, root) is { } module)
+                    failure.Record("submodule", module.Path);
+                else if (await ComputeOneAsync(project, path, result, failure, token) is { } hash)
+                {
                     result[id] = hash;
+                    continue;
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException
                 or ArgumentException or NotSupportedException or InvalidOperationException)
             {
                 // The normal extraction path remains authoritative when an input can't be read.
+                failure.Record("exception", $"{ex.GetType().Name}:{failure.CurrentFile}");
             }
+            Failures[id] = failure;
         }
         return result;
     }
 
-    private async Task<string?> ComputeOneAsync(Project project, string path, Dictionary<ProjectId, string> inputs,
+    private async Task<string?> ComputeOneAsync(Project project, string path, Dictionary<ProjectId, string> inputs, Failure failure,
         CancellationToken token)
     {
-        if (project.ParseOptions is not CSharpParseOptions parse || project.CompilationOptions is not CSharpCompilationOptions options)
+        string? Missing(string reason, string? detail = null)
+        {
+            failure.Record(reason, detail);
             return null;
+        }
+        if (project.ParseOptions is not CSharpParseOptions parse || project.CompilationOptions is not CSharpCompilationOptions options)
+            return Missing("non_csharp_options", project.Language);
         var relative = Path.GetRelativePath(context.CheckoutDir ?? root ?? Path.GetDirectoryName(path)!, path).Replace('\\', '/');
         var identity = ProjectIdentityFactory.Create(project, submodules, root);
-        if (context.IncompleteProjects?.Contains(path) == true
-            || context.ProjectLoadIssues?.ContainsKey(relative) == true
-            || context.Coverage?.EvaluationGaps?.Any(g => g.Project == relative) == true
-            || (context.Coverage?.AllExclusions ?? context.Coverage?.Exclusions)?.Any(e => e.Project == relative) == true)
-            return null;
+        if (context.IncompleteProjects?.Contains(path) == true) return Missing("incomplete");
+        if (context.ProjectLoadIssues?.TryGetValue(relative, out var issue) == true)
+            return Missing("load_issue", issue);
+        if (context.Coverage?.EvaluationGaps?.FirstOrDefault(g => g.Project == relative) is { } gap)
+            return Missing("evaluation_gap", gap.Reason);
+        if ((context.Coverage?.AllExclusions ?? context.Coverage?.Exclusions)?.FirstOrDefault(e => e.Project == relative) is { } exclusion)
+            return Missing("exclusion", exclusion.Reason + (exclusion.Detail == null ? "" : ":" + exclusion.Detail));
 
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void Add(object? value)
@@ -90,8 +123,8 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
             var json = JsonSerializer.Serialize(new[] { value });
             hash.AppendData(Encoding.UTF8.GetBytes(_revision.Normalize(json)));
         }
-        void FileInput(string file) { Add(file); Add(Digest(file, binary: false)); }
-        void BinaryInput(string file) { Add(file); Add(Digest(file, binary: true)); }
+        void FileInput(string file) { failure.CurrentFile = file; Add(file); Add(Digest(file, binary: false)); }
+        void BinaryInput(string file) { failure.CurrentFile = file; Add(file); Add(Digest(file, binary: true)); }
         // Frame each component independently so concatenated values cannot be ambiguous.
         Add(new
         {
@@ -105,21 +138,25 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
         foreach (var reference in project.ProjectReferences)
             Add(new { Input = inputs[reference.ProjectId], reference.Aliases, reference.EmbedInteropTypes });
 
-        if (!AddBuildInputs(project, path, FileInput)) return null;
+        if (!AddBuildInputs(project, path, FileInput, failure)) return null;
         foreach (var reference in project.MetadataReferences)
         {
-            if (reference is not PortableExecutableReference { FilePath: { } file }) return null;
+            if (reference is not PortableExecutableReference pe)
+                return Missing("metadata_reference", reference.GetType().Name);
+            if (pe.FilePath is not { } file)
+                return Missing("metadata_reference", $"no_path:{pe.Display}");
             BinaryInput(file);
             Add(reference.Properties);
         }
         foreach (var analyzer in project.AnalyzerReferences)
         {
-            if (analyzer.FullPath == null) return null;
+            if (analyzer.FullPath == null) return Missing("analyzer_no_path", analyzer.GetType().Name);
             BinaryInput(analyzer.FullPath);
         }
         // Include the actual workspace texts (WPF synthesis can replace/add documents without a disk change).
         async Task DocumentInput(TextDocument document)
         {
+            failure.CurrentFile = document.FilePath ?? document.Name;
             Add(new { document.FilePath, document.Name });
             var text = await document.GetTextAsync(token);
             Add(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(_revision.Normalize(text.ToString())))));
@@ -128,7 +165,12 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
         foreach (var document in project.Documents.Cast<TextDocument>().Concat(project.AdditionalDocuments)
                      .Concat(project.AnalyzerConfigDocuments))
             await DocumentInput(document);
-        if (project.AnalyzerReferences.Any(a => a.GetGenerators(project.Language).Length > 0))
+        bool HasGenerators(Microsoft.CodeAnalysis.Diagnostics.AnalyzerReference analyzer)
+        {
+            failure.CurrentFile = analyzer.FullPath;
+            return analyzer.GetGenerators(project.Language).Length > 0;
+        }
+        if (project.AnalyzerReferences.Any(HasGenerators))
             foreach (var document in await project.GetSourceGeneratedDocumentsAsync(token))
                 await DocumentInput(document);
         return Convert.ToHexString(hash.GetHashAndReset());
@@ -136,16 +178,18 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
 
     // Follow static imports only. A property expansion, wildcard or unreadable import invalidates
     // the project rather than silently omitting a file from its digest.
-    private bool AddBuildInputs(Project project, string path, Action<string> addFile)
+    private bool AddBuildInputs(Project project, string path, Action<string> addFile, Failure failure)
     {
         var requiresAssets = false;
         var imports = new HashSet<string>(StringComparer.Ordinal);
         bool Import(string file, int depth = 0)
         {
-            if (depth > 64) return false;
+            failure.CurrentFile = file;
+            if (depth > 64) return failure.Record("import_depth", file);
             if (!imports.Add(file)) return true;
             var info = new FileInfo(file);
-            if (info.LinkTarget != null || info.Length > 16 * 1024 * 1024) return false;
+            if (info.LinkTarget != null) return failure.Record("symlink", file);
+            if (info.Length > 16 * 1024 * 1024) return failure.Record("oversized_file", file);
             addFile(file);
             using var reader = System.Xml.XmlReader.Create(file, new System.Xml.XmlReaderSettings
             {
@@ -156,14 +200,17 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
             foreach (var element in build.Descendants().Where(e => e.Name.LocalName == "Import"))
             {
                 var target = (string?)element.Attribute("Project");
-                if (target == null || element.Attribute("Sdk") != null) return false;
+                failure.CurrentFile = file;
+                if (target == null) return failure.Record("import_no_project", file);
+                if (element.Attribute("Sdk") != null) return failure.Record("sdk_import", $"{file}:{target}");
                 var directory = Path.GetDirectoryName(file)!;
                 target = target.Replace("$(MSBuildThisFileDirectory)", directory + Path.DirectorySeparatorChar)
                     .Replace("$(MSBuildProjectDirectory)", Path.GetDirectoryName(path)).Replace('\\', '/');
-                if (target.IndexOfAny(['$', '*', '?', '@', '%', ';']) >= 0) return false;
+                if (target.IndexOfAny(['$', '*', '?', '@', '%', ';']) >= 0)
+                    return failure.Record("dynamic_import", $"{file}:{target}");
                 var fullPath = Path.GetFullPath(target, directory);
                 if (root != null && Path.GetRelativePath(root, fullPath).StartsWith("..", StringComparison.Ordinal))
-                    return false;
+                    return failure.Record("outside_root", fullPath);
                 if (!Import(fullPath, depth + 1)) return false;
             }
             return true;
@@ -199,6 +246,6 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
                 if (File.Exists(generated)) addFile(generated);
             }
         }
-        return !requiresAssets || foundAssets;
+        return !requiresAssets || foundAssets || failure.Record("missing_assets", "project.assets.json");
     }
 }

@@ -295,10 +295,9 @@ public sealed class IndexOrchestrator
         var reuseEnabled = isFullIndex && _useDocumentExtractor && workingTreeDelta == null
             && effectiveCtx is { Coverage: { UnattributedLoadFailures: 0 }, RebuildGeneration: null }
             && Environment.GetEnvironmentVariable("SEXTANT_SERVICE_PROJECT_REUSE")?.ToLowerInvariant() is not ("false" or "0" or "off");
-        var reuse = new ProjectReuse(conn, reuseEnabled
-            ? await new ProjectInputs(_profile.ConfigurationHash, effectiveCtx!, submodules, repoRoot)
-                .ComputeAsync(solution, cancellationToken)
-            : []);
+        var projectInputs = reuseEnabled ? new ProjectInputs(_profile.ConfigurationHash, effectiveCtx!, submodules, repoRoot) : null;
+        var reuse = new ProjectReuse(conn, projectInputs == null ? [] : await projectInputs.ComputeAsync(solution, cancellationToken),
+            projectInputs?.Failures, effectiveCtx?.CheckoutDir ?? repoRoot);
 
         // Everything from here to the end of registration writes (snapshot/project rows). The batch is released before
         // the first compilation.
@@ -1774,6 +1773,7 @@ public sealed class IndexOrchestrator
                 var indexed = processSet.Count - budgetNotIndexed.Count;
                 publishCtx = publishCtx with { Coverage = summary with { ProjectsReused = reuse.Reused.Count, ProjectsIndexed = indexed } };
                 _log?.Invoke($"Snapshot {publishId}: projects_reused={reuse.Reused.Count} projects_indexed={indexed} {eligibility}");
+                if (reuse.RootSummary is { } roots) _log?.Invoke($"Snapshot {publishId}: {roots}");
             }
             RecordCoverage(conn, publishId, publishCtx, completedAt, rebuildOriginalIdentities[publishId]);
 

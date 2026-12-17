@@ -5,10 +5,12 @@ using Sextant.Store;
 
 namespace Sextant.Indexer;
 
-internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<ProjectId, string> inputs)
+internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<ProjectId, string> inputs,
+    IReadOnlyDictionary<ProjectId, ProjectInputs.Failure>? failures, string? root)
 {
     private readonly Dictionary<string, (long Id, IndexOrchestrator.BindingCounter Counts)> _parent = new();
     private long? _source;
+    public string? RootSummary { get; private set; }
     // A key-only cross-project fallback has no proven dependency path to its target.
     public HashSet<long> UnverifiedBindings { get; } = [];
     public HashSet<long> Reused { get; } = [];
@@ -51,10 +53,23 @@ internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<Proje
         Dictionary<long, IndexOrchestrator.BindingCounter> counts, HashSet<ProjectId> skipped, HashSet<long> incomplete)
     {
         var excluded = new Dictionary<string, int>();
-        void Exclude(string reason) => excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
+        void Count(string reason) => excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
+        var roots = new Dictionary<ProjectId, string>();
+        var dependencies = new HashSet<ProjectId>();
+        var graph = solution.GetProjectDependencyGraph();
         var eligible = new HashSet<ProjectId>();
-        foreach (var id in solution.GetProjectDependencyGraph().GetTopologicallySortedProjects())
+        foreach (var id in graph.GetTopologicallySortedProjects())
         {
+            void Exclude(string reason, string? detail = null)
+            {
+                Count(reason);
+                var failure = failures?.GetValueOrDefault(id);
+                if (reason == "missing_input") Count($"missing_input.{failure?.Reason ?? "unknown"}");
+                if (failure != null && failure.Reason != "dependency" && failure.Reason != reason)
+                    detail = detail == null ? failure.ToString() : $"{detail}:{failure}";
+                roots[id] = detail == null ? reason : $"{reason}:{detail}";
+            }
+
             if (skipped.Contains(id)) { Exclude("skipped"); continue; }
             if (!ids.TryGetValue(id, out var pid)) { Exclude("unregistered"); continue; }
             if (incomplete.Contains(pid)) { Exclude("incomplete"); continue; }
@@ -62,12 +77,13 @@ internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<Proje
             var counter = counts.GetValueOrDefault(pid) ?? new IndexOrchestrator.BindingCounter();
             if (BindingHealthBuilder.IsDegraded(counter.NamesExamined, counter.UnboundNames))
             {
-                Exclude("degraded");
+                Exclude("degraded", $"unbound={counter.UnboundNames}/{counter.NamesExamined}");
                 continue;
             }
             if (solution.GetProject(id)!.AllProjectReferences.Any(r => !eligible.Contains(r.ProjectId)))
             {
-                Exclude("dependency");
+                Count("dependency");
+                dependencies.Add(id);
                 continue;
             }
             if (!inputs.TryGetValue(id, out var hash)) { Exclude("missing_input"); continue; }
@@ -89,6 +105,21 @@ internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<Proje
             cmd.Parameters.AddWithValue("@candidates", counter.CandidateOccurrences);
             cmd.ExecuteNonQuery();
         }
+        const int limit = 40;
+        string Describe(KeyValuePair<ProjectId, string> entry)
+        {
+            var project = solution.GetProject(entry.Key)!;
+            var path = project.FilePath is { } file && root != null
+                ? Path.GetRelativePath(root, file).Replace('\\', '/') : project.FilePath ?? project.Name;
+            var tfm = ProjectIdentityFactory.ResolveEvaluatedTargetFramework(project);
+            // Count each consumer once per root, even when several paths lead to it.
+            var blocked = graph.GetProjectsThatTransitivelyDependOnThisProject(entry.Key).Count(dependencies.Contains);
+            var reason = entry.Value.Length > 256 ? entry.Value[..253] + "..." : entry.Value;
+            return $"{path}({tfm})={reason} blocked={blocked}".ReplaceLineEndings(" ");
+        }
+        RootSummary = roots.Count == 0 ? null : "exclusion_roots=" +
+            string.Join(", ", roots.Take(limit).Select(Describe)) +
+            (roots.Count > limit ? $" +{roots.Count - limit} more" : "");
         return $"projects_eligible={eligible.Count} " +
             string.Join(" ", excluded.Select(pair => $"excluded_{pair.Key}={pair.Value}"));
     }
