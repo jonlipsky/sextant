@@ -295,7 +295,7 @@ public sealed class IndexDatabase : IDisposable
     /// index-only migration that did), and those identities are left as they are.
     /// </summary>
     public static IReadOnlySet<int> IdentityNeutralMigrations { get; } =
-        new HashSet<int> { 25, 27, 28, 29, 30, 31, 32, 33, 35, 42, 43 };
+        new HashSet<int> { 25, 27, 28, 29, 30, 31, 32, 33, 35, 42, 43, 44 };
 
     /// <summary>
     /// Tables the service keeps about its jobs only: job telemetry (issue #267), branch-advance handovers (issue

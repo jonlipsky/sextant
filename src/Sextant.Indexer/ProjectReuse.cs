@@ -15,6 +15,31 @@ internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<Proje
     public HashSet<long> UnverifiedBindings { get; } = [];
     public HashSet<long> Reused { get; } = [];
 
+    private readonly HashSet<long> _reusedProviders = [];
+    private readonly Dictionary<long, BindingHealth?> _providerHealth = [];
+    private readonly HashSet<long> _degradedProviders = [];
+    public int ReusedCount => Reused.Count + _reusedProviders.Count;
+
+    public void RegisterProvider(long id, long snapshot, ProjectIdentity identity)
+    {
+        _reusedProviders.Add(id);
+        // Deduplicated providers have no fresh binding counters in this run.
+        if (!_providerHealth.TryGetValue(snapshot, out var health))
+            _providerHealth[snapshot] = health = new SnapshotCoverageStore(connection).Get(snapshot)?.Binding;
+        if (health?.Projects.Any(p => p.Degraded && p.Project == identity.RepoRelativePath
+                && p.TargetFramework == identity.TargetFramework) == true)
+            _degradedProviders.Add(id);
+    }
+
+    // A provider can be rebuilt at the same pin. Bind consumers to the actual registered
+    // versions in dependency order so no shared occurrence points into a retired generation.
+    public void BindDependencies(Project project, Dictionary<ProjectId, long> ids)
+    {
+        if (!inputs.TryGetValue(project.Id, out var hash) || !project.ProjectReferences.Any()) return;
+        var versions = project.ProjectReferences.Select(r => ids[r.ProjectId]);
+        inputs[project.Id] = hash + ":" + string.Join(",", versions);
+    }
+
     public void SelectParent(SnapshotStore store, long repository, SnapshotContext context, string configuration)
     {
         if (inputs.Count == 0 || store.GetBranch(repository, context.BranchName)?.SnapshotId is not long id
@@ -50,7 +75,8 @@ internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<Proje
     // Only publish a reusable fingerprint when every referenced version was also eligible. Otherwise
     // a healthy consumer could retain symbol ids belonging to a degraded dependency we must replace.
     public string Publish(long snapshot, Solution solution, Dictionary<ProjectId, long> ids,
-        Dictionary<long, IndexOrchestrator.BindingCounter> counts, HashSet<ProjectId> skipped, HashSet<long> incomplete)
+        Dictionary<long, IndexOrchestrator.BindingCounter> counts, HashSet<ProjectId> skipped, HashSet<long> incomplete,
+        HashSet<long>? providers = null, Dictionary<long, IndexOrchestrator.BindingCounter>? providerCounts = null)
     {
         var excluded = new Dictionary<string, int>();
         void Count(string reason) => excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
@@ -74,7 +100,9 @@ internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<Proje
             if (!ids.TryGetValue(id, out var pid)) { Exclude("unregistered"); continue; }
             if (incomplete.Contains(pid)) { Exclude("incomplete"); continue; }
             if (UnverifiedBindings.Contains(pid)) { Exclude("unverified_binding"); continue; }
-            var counter = counts.GetValueOrDefault(pid) ?? new IndexOrchestrator.BindingCounter();
+            if (_degradedProviders.Contains(pid)) { Exclude("degraded"); continue; }
+            var provider = providers?.Contains(pid) == true;
+            var counter = (provider ? providerCounts : counts)?.GetValueOrDefault(pid) ?? new IndexOrchestrator.BindingCounter();
             if (BindingHealthBuilder.IsDegraded(counter.NamesExamined, counter.UnboundNames))
             {
                 Exclude("degraded", $"unbound={counter.UnboundNames}/{counter.NamesExamined}");
@@ -88,6 +116,9 @@ internal sealed class ProjectReuse(SqliteConnection connection, Dictionary<Proje
             }
             if (!inputs.TryGetValue(id, out var hash)) { Exclude("missing_input"); continue; }
             eligible.Add(id);
+            // Provider rows belong exclusively to their provider snapshot. Their input hashes
+            // flow into consumers, but the branch has no snapshot_projects mapping for them.
+            if (provider) continue;
             using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 INSERT INTO snapshot_project_inputs

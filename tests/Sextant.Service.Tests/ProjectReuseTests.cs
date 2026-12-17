@@ -65,7 +65,10 @@ public class ProjectReuseTests
     }
 
     [TestMethod]
-    public async Task SdkCommitChangeReusesUnchangedProjects()
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task SdkCommitChangeReusesUnchangedProjects(bool submodule, bool advancePin)
     {
         if (!Microsoft.Build.Locator.MSBuildLocator.IsRegistered)
             Microsoft.Build.Locator.MSBuildLocator.RegisterDefaults();
@@ -106,6 +109,24 @@ public class ProjectReuseTests
         }
         File.WriteAllText(slnx, $"<Solution>{string.Concat(projects)}</Solution>");
 
+        string ModuleCommit(string message)
+        {
+            Run("git", "-C", "Reuse0", "add", ".");
+            Run("git", "-C", "Reuse0", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                "commit", "--allow-empty", "-m", message);
+            return Run("git", "-C", "Reuse0", "rev-parse", "HEAD");
+        }
+
+        string? pin = null;
+        if (submodule)
+        {
+            Run("git", "-C", "Reuse0", "init", "-b", "main");
+            Run("git", "-C", "Reuse0", "remote", "add", "origin", "https://github.com/acme/framework");
+            File.WriteAllText(Path.Combine(_root, "Reuse0", ".gitignore"), "bin/\nobj/\n");
+            pin = ModuleCommit("framework");
+            Run("git", "submodule", "add", "https://github.com/acme/framework", "Reuse0");
+        }
+
         string Commit(string message)
         {
             Run("git", "add", ".");
@@ -121,7 +142,7 @@ public class ProjectReuseTests
             foreach (var project in solution.Projects)
             {
                 var info = project.Documents.Single(d => d.Name.EndsWith(".AssemblyInfo.cs"));
-                StringAssert.Contains(info.GetTextAsync().Result.ToString(), "+" + sha);
+                StringAssert.Contains(info.GetTextAsync().Result.ToString(), "+" + (project.Name == "Reuse0" && submodule ? pin : sha));
             }
             var context = new SnapshotContext
             {
@@ -135,18 +156,58 @@ public class ProjectReuseTests
             return new SnapshotCoverageStore(db.GetConnection()).Get(id)!.ProjectsReused;
         }
 
+        IndexDatabase shared = null!;
+        SnapshotDependencyEdge Edge(IndexDatabase db)
+        {
+            var store = new SnapshotStore(db.GetConnection());
+            var id = store.GetBranch(store.GetRepositoryId(Repo)!.Value, "main")!.SnapshotId!.Value;
+            var connection = db.GetConnection();
+            return new SnapshotDependencyStore(connection).GetByConsumerSnapshot(id)
+                .Single(e => Scalar(connection, $"SELECT COUNT(*) FROM projects WHERE id={e.ConsumerProjectId} AND assembly_name='Reuse1'") == 1);
+        }
+        SnapshotDependencyEdge? parent = null;
         var first = Commit("initial");
         string second = "";
         await using var incremental = await StartAsync(db =>
         {
             Assert.AreEqual(0, IndexSdk(db, first));
-            File.AppendAllText(Path.Combine(_root, "Reuse2", "Reuse2.cs"),
+            shared = db;
+            if (submodule && !advancePin)
+            {
+                // The provider's original run is protected as a whole while pinned. Give the
+                // parent its own run so normal retention can collect it independently.
+                File.AppendAllText(Path.Combine(_root, "Reuse1", "Reuse1.cs"), " // parent");
+                Assert.AreEqual(1, IndexSdk(db, Commit("consumer parent")));
+            }
+            if (submodule) parent = Edge(db);
+            if (advancePin) pin = ModuleCommit("pin only");
+            else File.AppendAllText(Path.Combine(_root, "Reuse2", "Reuse2.cs"),
                 " public class Added { public void More(Service s) => s.Use(); }");
-            second = Commit("leaf");
-            Assert.AreEqual(2, IndexSdk(db, second));
+            second = Commit(advancePin ? "advance pin" : "leaf");
+            Assert.AreEqual(advancePin ? 0 : 2, IndexSdk(db, second));
+            if (submodule)
+            {
+                var child = Edge(db);
+                Assert.AreEqual(pin, child.ProviderCommitSha);
+                Assert.AreEqual(!advancePin, parent!.ProviderProjectId == child.ProviderProjectId);
+                Assert.AreEqual(!advancePin, parent.ConsumerProjectId == child.ConsumerProjectId);
+                Assert.AreEqual(1L, Scalar(db.GetConnection(),
+                    $"SELECT COUNT(*) FROM snapshot_dependencies WHERE consumer_snapshot_id={parent.ConsumerSnapshotId} AND consumer_project_id={parent.ConsumerProjectId}"));
+                Assert.AreEqual(1L, Scalar(db.GetConnection(),
+                    $"SELECT COUNT(*) FROM project_dependencies WHERE consumer_project_id={child.ConsumerProjectId} AND submodule_pinned_commit='{pin}'"));
+            }
         });
         await using var clean = await StartAsync(db => Assert.AreEqual(0, IndexSdk(db, second)));
-        CollectionAssert.AreEqual(await Answers(clean, nested: true), await Answers(incremental, nested: true));
+        var expected = await Answers(clean, nested: true, submodule);
+        CollectionAssert.AreEqual(expected, await Answers(incremental, nested: true, submodule));
+        if (submodule)
+        {
+            var connection = shared.GetConnection();
+            new RetentionService(connection, new RetentionPolicy { KeepCompleteGenerations = 0 }).Execute();
+            Assert.IsNull(new SnapshotStore(connection).GetById(parent!.ConsumerSnapshotId));
+            Assert.AreEqual(pin, Edge(shared).ProviderCommitSha);
+            CollectionAssert.AreEqual(expected, await Answers(incremental, nested: true, submodule));
+        }
     }
 
     private static long ApiRows(Harness host)
@@ -180,12 +241,20 @@ public class ProjectReuseTests
         return host;
     }
 
-    private static async Task<string[]> Answers(Harness host, bool nested = false)
+    private static async Task<string[]> Answers(Harness host, bool nested = false, bool submodule = false)
     {
         string FileArgument(string name) => JsonSerializer.Serialize(nested ? $"{name}/{name}.cs" : $"{name}.cs");
         var results = new List<string>();
-        foreach (var (tool, arg) in new[]
-        {
+        (string Tool, string Argument)[] queries = submodule ?
+        [
+            ("find_symbol", "\"name\":\"Demo.Mid\""),
+            ("get_type_members", "\"symbol_fqn\":\"Demo.Mid\""),
+            ("find_references", "\"symbol_fqn\":\"Demo.Mid.Invoke\""),
+            ("get_call_hierarchy", "\"symbol_fqn\":\"Demo.Service.Use\",\"direction\":\"callers\""),
+            ("get_file_symbols", "\"file_path\":" + FileArgument("Reuse1")),
+            ("get_file_symbols", "\"file_path\":" + FileArgument("Reuse2"))
+        ] :
+        [
             ("find_symbol", "\"name\":\"Demo.Base\""),
             ("find_references", "\"symbol_fqn\":\"Demo.Base.Run\""),
             ("get_call_hierarchy", "\"symbol_fqn\":\"Demo.Base.Run\",\"direction\":\"callers\""),
@@ -196,7 +265,18 @@ public class ProjectReuseTests
             ("get_type_members", "\"symbol_fqn\":\"Demo.Base\""),
             ("get_file_symbols", "\"file_path\":" + FileArgument("Reuse0")),
             ("get_file_symbols", "\"file_path\":" + FileArgument("Reuse2"))
-        })
+        ];
+        if (submodule)
+        {
+            // Provider files are outside the selected consumer repository, even after ownership transfer.
+            var pointer = await host.CallAsync("get_file_symbols",
+                """{"file_path":"Reuse0/Reuse0.cs","repository":"acme/reuse"}""", DelegateToken, host.UserAssertion(sub: "solo"));
+            Assert.IsTrue(pointer.IsError, pointer.Body.ToString());
+            var error = pointer.Body.GetProperty("meta").GetProperty("error");
+            Assert.AreEqual("path_in_submodule", error.GetProperty("code").GetString());
+            results.Add(error.GetRawText());
+        }
+        foreach (var (tool, arg) in queries)
         {
             var call = await host.CallAsync(tool, "{" + arg + ",\"repository\":\"acme/reuse\"}", DelegateToken,
                 host.UserAssertion(sub: "solo"));

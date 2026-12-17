@@ -73,6 +73,7 @@ public class SymbolNamePrefixIndexMigrationTests
         Assert.Contains(35, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains(42, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains(43, IndexDatabase.IdentityNeutralMigrations);
+        Assert.Contains(44, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains("pending_refreshes", IndexDatabase.ServiceJobTables);
         Assert.Contains("completed_refresh_admissions", IndexDatabase.ServiceJobTables);
         Assert.Contains("branch_intents", IndexDatabase.ServiceJobTables);
@@ -99,6 +100,11 @@ public class SymbolNamePrefixIndexMigrationTests
                     || Regex.IsMatch(statement, $@"^CREATE\s+TABLE\s+({telemetry})\s*\(", RegexOptions.IgnoreCase)
                     || (version == 35 && Regex.IsMatch(statement, @"^DELETE\s+FROM\s+queued_ensures$", RegexOptions.IgnoreCase))
                     || (version == 43 && statement.StartsWith("CREATE TABLE IF NOT EXISTS snapshot_project_inputs (", StringComparison.Ordinal))
+                    // 044 rebuilds snapshot_dependencies to widen its unique key, copying every row unchanged.
+                    || (version == 44 && (statement == "ALTER TABLE snapshot_dependencies RENAME TO old_snapshot_dependencies"
+                        || statement.StartsWith("CREATE TABLE snapshot_dependencies (", StringComparison.Ordinal)
+                        || statement == "INSERT INTO snapshot_dependencies SELECT * FROM old_snapshot_dependencies"
+                        || statement == "DROP TABLE old_snapshot_dependencies"))
                     || (version == 42 && Regex.IsMatch(statement,
                         @"^ALTER\s+TABLE\s+(branch_intents|snapshot_jobs)\s+ADD\s+COLUMN\s+replaced_by_admission_id\s+TEXT$",
                         RegexOptions.IgnoreCase)),

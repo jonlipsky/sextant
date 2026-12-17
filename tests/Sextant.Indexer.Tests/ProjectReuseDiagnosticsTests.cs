@@ -34,6 +34,39 @@ public class ProjectReuseDiagnosticsTests
     }, [], _root);
 
     [TestMethod]
+    public async Task SubmoduleHashesRealInputsAndRawPinAndRejectsDirtyCheckouts()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "lib"));
+        var library = Add("lib/A");
+        var consumer = Add("B", library);
+        _workspace.AddDocument(consumer, "B.cs", SourceText.From("class B {}"));
+        const string pin = "abcdef0123456789abcdef0123456789abcdef01";
+        async Task<Dictionary<ProjectId, string>> Compute(string sha, string source, bool dirty = false)
+        {
+            var module = new SubmoduleInfo { Path = "lib", CommitSha = sha, RemoteUrl = "https://github.com/acme/lib", IsDirty = dirty };
+            var inputs = new ProjectInputs("config", new SnapshotContext
+            {
+                RepositoryRemoteUrl = "local://test", BranchName = "main", CommitSha = new string('1', 40), CheckoutDir = _root
+            }, [module], _root);
+            var solution = _workspace.CurrentSolution.AddDocument(DocumentId.CreateNewId(library), "A.cs", SourceText.From(source));
+            return await inputs.ComputeAsync(solution, default);
+        }
+
+        var original = await Compute(pin, "// " + pin);
+        var shortened = await Compute(pin, "// " + pin[..7]);
+        var changed = await Compute(pin, "class Changed {}");
+        var next = new string('2', 40);
+        var repinned = await Compute(next, "// " + next);
+        foreach (var id in new[] { library, consumer })
+        {
+            Assert.AreEqual(original[id], shortened[id]);
+            Assert.AreNotEqual(original[id], changed[id]);
+            Assert.AreNotEqual(original[id], repinned[id]);
+        }
+        Assert.IsEmpty(await Compute(pin, "// " + pin, dirty: true));
+    }
+
+    [TestMethod]
     public async Task ReportsMissingMetadataPathAndCountsDiamondOnce()
     {
         var a = Add("A");

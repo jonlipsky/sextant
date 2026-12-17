@@ -29,17 +29,19 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
 
     public Dictionary<ProjectId, Failure> Failures { get; } = [];
 
-    private readonly Dictionary<(string Path, bool Binary), string> _files = new();
+    private readonly Dictionary<(string Path, bool Binary, RevisionNormalizer? Revision), string> _files = new();
 
+    private readonly Dictionary<string, RevisionNormalizer> _pins = new();
     private readonly RevisionNormalizer _revision = new(context.CommitSha);
 
-    private string Digest(string path, bool binary)
+    private string Digest(string path, bool binary, RevisionNormalizer? module = null)
     {
-        if (_files.TryGetValue((path, binary), out var digest)) return digest;
+        var key = (path, binary, module);
+        if (_files.TryGetValue(key, out var digest)) return digest;
         if (binary)
         {
             using var stream = File.OpenRead(path);
-            return _files[(path, binary)] = Convert.ToHexString(SHA256.HashData(stream));
+            return _files[key] = Convert.ToHexString(SHA256.HashData(stream));
         }
 
         var bytes = File.ReadAllBytes(path);
@@ -49,9 +51,10 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
         catch (DecoderFallbackException)
         {
             // Not UTF-8 (e.g. a legacy code page): hash the bytes as they are rather than losing reuse.
-            return _files[(path, binary)] = Convert.ToHexString(SHA256.HashData(bytes));
+            return _files[key] = Convert.ToHexString(SHA256.HashData(bytes));
         }
         var normalized = _revision.Normalize(original);
+        if (module != null) normalized = module.Normalize(normalized);
         if (Path.GetFileName(path) == "project.assets.json")
             normalized = RevisionNormalizer.NormalizeAssets(normalized);
         if (normalized != original)
@@ -61,7 +64,7 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
             var hasPreamble = bytes.AsSpan().StartsWith(preamble);
             bytes = hasPreamble ? [.. preamble, .. encoding.GetBytes(normalized)] : encoding.GetBytes(normalized);
         }
-        return _files[(path, binary)] = Convert.ToHexString(SHA256.HashData(bytes));
+        return _files[key] = Convert.ToHexString(SHA256.HashData(bytes));
     }
 
     public async Task<Dictionary<ProjectId, string>> ComputeAsync(Solution solution, CancellationToken token)
@@ -78,8 +81,6 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
                 else if (!project.Documents.Any()) failure.Record("no_documents");
                 else if (project.AllProjectReferences.Any(r => !result.ContainsKey(r.ProjectId)))
                     failure.Record("dependency");
-                else if (root != null && SubmoduleDiscovery.FindContainingSubmodule(path, submodules, root) is { } module)
-                    failure.Record("submodule", module.Path);
                 else if (await ComputeOneAsync(project, path, result, failure, token) is { } hash)
                 {
                     result[id] = hash;
@@ -118,12 +119,27 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
             return Missing("exclusion", exclusion.Reason + (exclusion.Detail == null ? "" : ":" + exclusion.Detail));
 
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var module = root == null ? null : SubmoduleDiscovery.FindContainingSubmodule(path, submodules, root);
+        if (module?.IsDirty == true) return Missing("dirty_submodule", module.Path);
+        RevisionNormalizer? revision = null;
+        if (module != null)
+        {
+            // Pin and mount are structural inputs. Never normalize them away with generated revision text.
+            hash.AppendData(JsonSerializer.SerializeToUtf8Bytes(new { module.Path, module.CommitSha }));
+            if (!_pins.TryGetValue(module.CommitSha, out revision))
+                _pins[module.CommitSha] = revision = new RevisionNormalizer(module.CommitSha, wholeTokensOnly: true);
+        }
+        string Normalize(string text)
+        {
+            var normalized = _revision.Normalize(text);
+            return revision?.Normalize(normalized) ?? normalized;
+        }
         void Add(object? value)
         {
             var json = JsonSerializer.Serialize(new[] { value });
-            hash.AppendData(Encoding.UTF8.GetBytes(_revision.Normalize(json)));
+            hash.AppendData(Encoding.UTF8.GetBytes(Normalize(json)));
         }
-        void FileInput(string file) { failure.CurrentFile = file; Add(file); Add(Digest(file, binary: false)); }
+        void FileInput(string file) { failure.CurrentFile = file; Add(file); Add(Digest(file, false, revision)); }
         void BinaryInput(string file) { failure.CurrentFile = file; Add(file); Add(Digest(file, binary: true)); }
         // Frame each component independently so concatenated values cannot be ambiguous.
         Add(new
@@ -159,7 +175,7 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
             failure.CurrentFile = document.FilePath ?? document.Name;
             Add(new { document.FilePath, document.Name });
             var text = await document.GetTextAsync(token);
-            Add(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(_revision.Normalize(text.ToString())))));
+            Add(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Normalize(text.ToString())))));
             if (document.FilePath is { } file && File.Exists(file)) FileInput(file);
         }
         foreach (var document in project.Documents.Cast<TextDocument>().Concat(project.AdditionalDocuments)

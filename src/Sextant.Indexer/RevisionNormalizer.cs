@@ -7,12 +7,12 @@ internal sealed partial class RevisionNormalizer
     private readonly Regex? _revision;
     private readonly string? _prefix;
 
-    public RevisionNormalizer(string commit)
+    public RevisionNormalizer(string commit, bool wholeTokensOnly = false)
     {
         if (commit.Length != 40 || !commit.All(char.IsAsciiHexDigit)) return;
         _prefix = commit[..7];
         var prefixes = Enumerable.Range(7, 33).Select(length => commit[..length]);
-        _revision = new Regex(commit + @"|\b(?:" + string.Join('|', prefixes) + @")\b",
+        _revision = new Regex((wholeTokensOnly ? "" : commit + "|") + @"\b(?:" + string.Join('|', prefixes.Append(commit)) + @")\b",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
 

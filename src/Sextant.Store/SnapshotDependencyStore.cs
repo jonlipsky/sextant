@@ -33,7 +33,7 @@ public sealed record CrossRepoUsageScope
 }
 
 /// <summary>
-/// The Phase-12 reverse-dependency catalog (<c>snapshot_dependencies</c>): one immutable edge per
+/// The Phase-12 reverse-dependency catalog (<c>snapshot_dependencies</c>): one immutable edge per snapshot and
 /// (consumer project version -> deduplicated submodule PROVIDER project version), carrying the parent's
 /// exact pin and dirty state. It is the narrowing index for cross-repository usage queries: only
 /// occurrences that some edge links from a consumer project to the pinned provider project are usages,
@@ -45,7 +45,7 @@ public sealed record CrossRepoUsageScope
 public sealed class SnapshotDependencyStore(SqliteConnection connection)
 {
     /// <summary>
-    /// Inserts (or idempotently refreshes) a dependency edge. Keyed by (consumer project version ->
+    /// Inserts (or idempotently refreshes) a dependency edge. Keyed by snapshot and (consumer project version ->
     /// provider project version) so a re-index of the same consumer generation re-records the same edge
     /// without duplicating it.
     /// </summary>
@@ -58,8 +58,7 @@ public sealed class SnapshotDependencyStore(SqliteConnection connection)
                  provider_repository_id, provider_commit_sha, reference_kind, submodule_dirty, created_at)
             VALUES (@consumer_snapshot_id, @consumer_project_id, @provider_snapshot_id, @provider_project_id,
                  @provider_repository_id, @provider_commit_sha, @reference_kind, @submodule_dirty, @created_at)
-            ON CONFLICT(consumer_project_id, provider_project_id) DO UPDATE SET
-                consumer_snapshot_id = excluded.consumer_snapshot_id,
+            ON CONFLICT(consumer_project_id, provider_project_id, consumer_snapshot_id) DO UPDATE SET
                 provider_snapshot_id = excluded.provider_snapshot_id,
                 provider_repository_id = excluded.provider_repository_id,
                 provider_commit_sha = excluded.provider_commit_sha,
@@ -423,7 +422,7 @@ public sealed class SnapshotDependencyStore(SqliteConnection connection)
     // LEFT JOIN) ahead of any table on its left, so this FROM list is the loop nesting:
     //   psym  ix_symbols_key (project_id IN <pinned provider projects>, symbol_key = @symbol_key)
     //   o     ix_occ_target (target_symbol_id = psym.id): only this symbol's occurrences
-    //   d     UNIQUE (consumer_project_id, provider_project_id): the one edge per occurrence
+    //   d     UNIQUE (consumer_project_id, provider_project_id, consumer_snapshot_id): one edge per snapshot
     //   cs, cb/cc, cp, clp, crepo, cfv, cf: primary-key / scope lookups
     // Without statistics the planner had led with the authorization filter (crepo.id IN (...)) and walked
     // every consumer logical project into all pure references (logical projects x pure references, ~410 s
