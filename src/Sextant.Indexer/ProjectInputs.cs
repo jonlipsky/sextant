@@ -144,7 +144,7 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
         // Frame each component independently so concatenated values cannot be ambiguous.
         Add(new
         {
-            Format = 1, identity.CanonicalId, identity.IsTestProject, configuration,
+            Format = 2, identity.CanonicalId, identity.IsTestProject, configuration,
             IndexConfigurationHash.AnalyzerVersion, ToolchainFingerprint.Current,
             context.CapabilityFingerprint, context.SdkPinPolicy, context.RestorePolicy, project.Name, project.AssemblyName,
             identity.TargetFramework, parse.LanguageVersion, parse.PreprocessorSymbolNames, parse.Features, parse.Kind, parse.DocumentationMode,
@@ -181,14 +181,11 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
         foreach (var document in project.Documents.Cast<TextDocument>().Concat(project.AdditionalDocuments)
                      .Concat(project.AnalyzerConfigDocuments))
             await DocumentInput(document);
-        bool HasGenerators(Microsoft.CodeAnalysis.Diagnostics.AnalyzerReference analyzer)
-        {
-            failure.CurrentFile = analyzer.FullPath;
-            return analyzer.GetGenerators(project.Language).Length > 0;
-        }
-        if (project.AnalyzerReferences.Any(HasGenerators))
-            foreach (var document in await project.GetSourceGeneratedDocumentsAsync(token))
-                await DocumentInput(document);
+        // Source generators are not run here. Their output is a function of inputs hashed above: the
+        // documents, additional files and analyzer config (including the MSBuild-generated global
+        // config), parse and compilation options, metadata and analyzer/generator assembly digests,
+        // and every referenced project's fingerprint. Running them would compile the whole solution
+        // before extraction (memory, #483) or a second time (time).
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 
