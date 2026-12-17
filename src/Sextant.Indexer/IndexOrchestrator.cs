@@ -540,7 +540,10 @@ public sealed class IndexOrchestrator
             return (provId, providerRepoId, complete);
         }
 
-        foreach (var project in solution.Projects)
+        var registrationOrder = reuseEnabled && submodules.Count > 0
+            ? solution.GetProjectDependencyGraph().GetTopologicallySortedProjects(cancellationToken).Select(id => solution.GetProject(id)!)
+            : solution.Projects;
+        foreach (var project in registrationOrder)
         {
             EnterProject();
             if (project.FilePath == null) continue;
@@ -574,6 +577,8 @@ public sealed class IndexOrchestrator
                     // re-extract — the provider's immutable rows are shared as-is. Its stable symbol keys
                     // are loaded into the catalog below so this parent's occurrences into it still bind.
                     projectId = reuseRowId;
+                    if (reuseEnabled)
+                        reuse.RegisterProvider(projectId, providerSnapId, identity);
                     snapshotStore.MapProject(providerSnapId, projectId);
                     sharedProjectsToLoadIntoCatalog.Add(projectId);
                     extractThisProject = false;
@@ -633,6 +638,7 @@ public sealed class IndexOrchestrator
                     continue;
                 }
 
+                if (reuseEnabled && submodules.Count > 0) reuse.BindDependencies(project, projectRoslynToId);
                 if (reuse.Match(project.Id, bindingCounts) is long shared)
                 {
                     projectId = shared;
@@ -1569,15 +1575,15 @@ public sealed class IndexOrchestrator
             // Phase 12: persist a snapshot_dependencies edge for each submodule reference so a
             // cross-repository usage query can narrow to authorized consumers via this catalog before
             // searching the provider symbol's occurrences. The edge carries the parent's own pin and
-            // dirty state (criterion 2: each parent retains its edge), keyed to a fresh per-snapshot
-            // consumer project row so updating one parent's pin never rewrites another's (criterion 6).
+            // dirty state (criterion 2: each parent retains its edge), keyed by consumer snapshot even
+            // when the project version is shared so updating one parent's pin never rewrites another's (criterion 6).
             if (activeSnapshotId is long consumerSnapshotId)
             {
                 foreach (var dep in deps)
                 {
                     if (dep.ReferenceKind != "submodule_ref" || dep.DependencyProjectId == 0)
                         continue;
-                    if (!processedProjectIds.Contains(dep.ConsumerProjectId))
+                    if (!processedProjectIds.Contains(dep.ConsumerProjectId) && !reuse.Reused.Contains(dep.ConsumerProjectId))
                         continue;
                     // A submodule_ref whose CONSUMER is itself a provider project is an INTRA-submodule
                     // project reference (one provider project referencing another in the same submodule),
@@ -1769,10 +1775,13 @@ public sealed class IndexOrchestrator
                 _log?.Invoke($"  {budgeted.Reasons[0]}");
             if (publishCtx.Coverage is { } summary)
             {
-                var eligibility = reuseEnabled ? reuse.Publish(publishId, solution, projectRoslynToId, bindingCounts, budgetNotIndexed, budgetNotExtracted) : "reuse_disabled";
+                var eligibility = reuseEnabled
+                    ? reuse.Publish(publishId, solution, projectRoslynToId, bindingCounts, budgetNotIndexed,
+                        budgetNotExtracted, providerProjectInfo.Keys.ToHashSet(), providerBindingCounts)
+                    : "reuse_disabled";
                 var indexed = processSet.Count - budgetNotIndexed.Count;
-                publishCtx = publishCtx with { Coverage = summary with { ProjectsReused = reuse.Reused.Count, ProjectsIndexed = indexed } };
-                _log?.Invoke($"Snapshot {publishId}: projects_reused={reuse.Reused.Count} projects_indexed={indexed} {eligibility}");
+                publishCtx = publishCtx with { Coverage = summary with { ProjectsReused = reuse.ReusedCount, ProjectsIndexed = indexed } };
+                _log?.Invoke($"Snapshot {publishId}: projects_reused={reuse.ReusedCount} projects_indexed={indexed} {eligibility}");
                 if (reuse.RootSummary is { } roots) _log?.Invoke($"Snapshot {publishId}: {roots}");
             }
             RecordCoverage(conn, publishId, publishCtx, completedAt, rebuildOriginalIdentities[publishId]);

@@ -20,6 +20,20 @@ public class RevisionNormalizerTests
     }
 
     [TestMethod]
+    public void SubmoduleRevisionRequiresWholeTokensEvenForFullSha()
+    {
+        const string sha = "abcdef0123456789abcdef0123456789abcdef01";
+        var revision = new RevisionNormalizer(sha, wholeTokensOnly: true);
+        for (int length = 7; length <= 40; length++)
+        {
+            var token = sha[..length].ToUpperInvariant();
+            Assert.AreEqual("+<revision>.", revision.Normalize($"+{token}."));
+            Assert.AreEqual($"x{token} {token}_", revision.Normalize($"x{token} {token}_"));
+        }
+        Assert.AreEqual("abcdef abcdef1", revision.Normalize("abcdef abcdef1"));
+    }
+
+    [TestMethod]
     public void OnlySandboxConfigPathIsVolatile()
     {
         var input = $"""["/jobs/build-{Guid.NewGuid():N}/dotnet/.nuget/NuGet/NuGet.Config","/repo/NuGet.Config"]""";
