@@ -57,14 +57,12 @@ public class ProjectReuseDiagnosticsTests
 #pragma warning restore RS1042
 
     [TestMethod]
-    public async Task GeneratorOutputAffectsHashesWithoutCachingCompilationsOnTheIndexedSolution()
+    public async Task FingerprintingNeverRunsGeneratorsOrCompiles()
     {
         var generator = new TestGenerator();
         var library = Add("Library");
         _workspace.AddDocument(library, "Library.cs", SourceText.From("class Library {}"));
-        for (var i = 1; i < ExtractionParallelismOptions.DefaultCompilationWindow; i++)
-            _workspace.AddDocument(Add($"Other{i}", library), "Other.cs", SourceText.From("class Other {}"));
-        var consumer = Add("Consumer", [.. _workspace.CurrentSolution.ProjectIds]);
+        var consumer = Add("Consumer", library);
         _workspace.AddDocument(consumer, "Consumer.cs", SourceText.From("class InMemory {}"));
         var solution = _workspace.CurrentSolution;
         var reference = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
@@ -74,21 +72,15 @@ public class ProjectReuseDiagnosticsTests
                 .AddMetadataReference(id, reference).AddAnalyzerReference(id, generator);
         var first = await Inputs().ComputeAsync(solution, default);
         Assert.HasCount(solution.ProjectIds.Count, first);
+        Assert.IsNull(generator.Library, "fingerprinting ran a source generator");
         foreach (var project in solution.Projects)
             Assert.IsFalse(project.TryGetCompilation(out _), project.Name);
 
-        Assert.IsNotNull(generator.Library);
-        // Leave Roslyn's completion stack before checking reachability.
-        await Task.Yield();
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
-        GC.Collect();
-        Assert.IsFalse(generator.Library.TryGetTarget(out _), "The first generator window is still rooted.");
-        GC.KeepAlive(solution);
-
-        generator.Output = "Two";
-        var second = await Inputs().ComputeAsync(solution, default);
-        Assert.AreEqual(first[library], second[library]);
+        // A source change still reaches the consumer through the library's fingerprint.
+        var changed = solution.WithDocumentText(solution.GetProject(library)!.Documents.Single().Id,
+            SourceText.From("class Library { void M() {} }"));
+        var second = await Inputs().ComputeAsync(changed, default);
+        Assert.AreNotEqual(first[library], second[library]);
         Assert.AreNotEqual(first[consumer], second[consumer]);
     }
 

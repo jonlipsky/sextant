@@ -69,13 +69,8 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
 
     public async Task<Dictionary<ProjectId, string>> ComputeAsync(Solution solution, CancellationToken token)
     {
-        // GetSourceGeneratedDocumentsAsync compiles the entire dependency closure. Keep those
-        // caches off the solution that survives into extraction, and only pay for a copy if needed.
-        var order = solution.GetProjectDependencyGraph().GetTopologicallySortedProjects(token).ToArray();
-        var generators = new CompilationWindows(solution, order, ExtractionParallelismOptions.DefaultCompilationWindow,
-            new SkeletonCache(solution, token, useWorkspaceText: true));
         var result = new Dictionary<ProjectId, string>();
-        foreach (var id in order)
+        foreach (var id in solution.GetProjectDependencyGraph().GetTopologicallySortedProjects(token))
         {
             token.ThrowIfCancellationRequested();
             var project = solution.GetProject(id)!;
@@ -86,7 +81,7 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
                 else if (!project.Documents.Any()) failure.Record("no_documents");
                 else if (project.AllProjectReferences.Any(r => !result.ContainsKey(r.ProjectId)))
                     failure.Record("dependency");
-                else if (await ComputeOneAsync(project, path, result, failure, generators, token) is { } hash)
+                else if (await ComputeOneAsync(project, path, result, failure, token) is { } hash)
                 {
                     result[id] = hash;
                     continue;
@@ -100,12 +95,11 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
             }
             Failures[id] = failure;
         }
-        generators.ReleaseAll();
         return result;
     }
 
     private async Task<string?> ComputeOneAsync(Project project, string path, Dictionary<ProjectId, string> inputs, Failure failure,
-        CompilationWindows generators, CancellationToken token)
+        CancellationToken token)
     {
         string? Missing(string reason, string? detail = null)
         {
@@ -150,7 +144,7 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
         // Frame each component independently so concatenated values cannot be ambiguous.
         Add(new
         {
-            Format = 1, identity.CanonicalId, identity.IsTestProject, configuration,
+            Format = 2, identity.CanonicalId, identity.IsTestProject, configuration,
             IndexConfigurationHash.AnalyzerVersion, ToolchainFingerprint.Current,
             context.CapabilityFingerprint, context.SdkPinPolicy, context.RestorePolicy, project.Name, project.AssemblyName,
             identity.TargetFramework, parse.LanguageVersion, parse.PreprocessorSymbolNames, parse.Features, parse.Kind, parse.DocumentationMode,
@@ -187,21 +181,11 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
         foreach (var document in project.Documents.Cast<TextDocument>().Concat(project.AdditionalDocuments)
                      .Concat(project.AnalyzerConfigDocuments))
             await DocumentInput(document);
-        bool HasGenerators(Microsoft.CodeAnalysis.Diagnostics.AnalyzerReference analyzer)
-        {
-            failure.CurrentFile = analyzer.FullPath;
-            return analyzer.GetGenerators(project.Language).Length > 0;
-        }
-        if (project.AnalyzerReferences.Any(HasGenerators))
-        {
-            generators.ReleaseBefore(generators.WindowOf(project.Id));
-            // Record the metadata image for later windows, just as symbol extraction does.
-            if (await generators.CompileAsync(project.Id, token) == null)
-                return Missing("generator_compilation");
-            var generated = (await generators.OfAsync(project.Id, token)).Project!;
-            foreach (var document in await generated.GetSourceGeneratedDocumentsAsync(token))
-                await DocumentInput(document);
-        }
+        // Source generators are not run here. Their output is a function of inputs hashed above: the
+        // documents, additional files and analyzer config (including the MSBuild-generated global
+        // config), parse and compilation options, metadata and analyzer/generator assembly digests,
+        // and every referenced project's fingerprint. Running them would compile the whole solution
+        // before extraction (memory, #483) or a second time (time).
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 
