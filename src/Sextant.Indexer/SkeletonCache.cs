@@ -15,6 +15,7 @@ namespace Sextant.Indexer;
 internal sealed class SkeletonCache
 {
     private readonly Solution _source;
+    internal bool UseWorkspaceText { get; }
     private readonly CancellationToken _lifetime;
     private readonly HashSet<ProjectId> _referenced;
     private readonly ConcurrentDictionary<ProjectId, Lazy<Task<Skeleton?>>> _skeletons = new();
@@ -28,9 +29,11 @@ internal sealed class SkeletonCache
     /// Ends the cache's own compilations. A caller's token only bounds its wait: an image is shared, so a cancelled
     /// caller must not leave a cancelled result for the next one.
     /// </param>
-    public SkeletonCache(Solution source, CancellationToken lifetime = default)
+    /// <param name="useWorkspaceText">Isolate generator runs using the exact workspace texts, including pathless inputs.</param>
+    public SkeletonCache(Solution source, CancellationToken lifetime = default, bool useWorkspaceText = false)
     {
         _source = source;
+        UseWorkspaceText = useWorkspaceText;
         _lifetime = lifetime;
         _referenced = source.Projects.SelectMany(p => p.ProjectReferences).Select(r => r.ProjectId).ToHashSet();
     }
@@ -139,7 +142,7 @@ internal sealed class SkeletonCache
                 metadata.Add(imageReference);
             }
 
-            var info = CompilationWindows.ToInfo(project, projectReferences, metadata);
+            var info = CompilationWindows.ToInfo(project, projectReferences, metadata, UseWorkspaceText);
             if (info == null)
                 return null;
             infos.Add(info);

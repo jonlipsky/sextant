@@ -32,7 +32,9 @@ internal sealed class CompilationWindows
         _order = order;
         _skeletons = skeletons;
         _size = windowSize;
-        _enabled = windowSize > 0 && order.Count > windowSize && order.Count > minProjects;
+        // Fingerprinting must never warm the source solution, even for a single window.
+        _enabled = windowSize > 0 && (skeletons?.UseWorkspaceText == true
+            || order.Count > windowSize && order.Count > minProjects);
         if (!_enabled)
             return;
         for (var i = 0; i < order.Count; i++)
@@ -174,6 +176,8 @@ internal sealed class CompilationWindows
             var built = await _skeletons.BuildAsync(ids, CancellationToken.None).ConfigureAwait(false);
             if (built != null)
                 return new WindowSolution(built.Value.Solution, built.Value.Owners);
+            if (_skeletons.UseWorkspaceText)
+                throw new InvalidOperationException("Cannot isolate generator inputs.");
         }
 
         return new WindowSolution(Detach(_source) ?? _source, null);
@@ -200,20 +204,32 @@ internal sealed class CompilationWindows
         return workspace.AddSolution(solutionInfo);
     }
 
+    // Fingerprints must see exactly the workspace input, including unsaved and pathless documents.
+    // Share their immutable text without asking the original solution for syntax trees or compilations.
+    private sealed class WorkspaceTextLoader(TextDocument document) : TextLoader
+    {
+        public override async Task<TextAndVersion> LoadTextAndVersionAsync(LoadTextOptions options, CancellationToken token)
+            => TextAndVersion.Create(await document.GetTextAsync(token), await document.GetTextVersionAsync(token), document.FilePath);
+    }
+
     internal static ProjectInfo? ToInfo(
         Project project, IEnumerable<ProjectReference>? projectReferences = null,
-        IEnumerable<MetadataReference>? metadataReferences = null)
+        IEnumerable<MetadataReference>? metadataReferences = null, bool useWorkspaceText = false)
     {
+        TextLoader Loader(TextDocument document) => useWorkspaceText
+            ? new WorkspaceTextLoader(document)
+            : new FileTextLoader(document.FilePath!, defaultEncoding: null);
+
         var documents = new List<DocumentInfo>();
         foreach (var document in project.Documents)
         {
-            if (document.FilePath == null)
+            if (!useWorkspaceText && document.FilePath == null)
                 return null;
             // Synthesized WPF documents carry a path for classification, but their text only lives in Roslyn.
-            TextLoader loader = document.Name.EndsWith(WpfCodeBehindSynthesizer.SyntheticDocumentSuffix, StringComparison.Ordinal)
+            TextLoader loader = !useWorkspaceText && document.Name.EndsWith(WpfCodeBehindSynthesizer.SyntheticDocumentSuffix, StringComparison.Ordinal)
                 ? TextLoader.From(TextAndVersion.Create(
                     document.GetTextAsync().GetAwaiter().GetResult(), VersionStamp.Create(), document.FilePath))
-                : new FileTextLoader(document.FilePath, defaultEncoding: null);
+                : Loader(document);
             documents.Add(DocumentInfo.Create(
                 document.Id, document.Name, document.Folders, document.SourceCodeKind,
                 loader, document.FilePath));
@@ -222,21 +238,21 @@ internal sealed class CompilationWindows
         var additional = new List<DocumentInfo>();
         foreach (var document in project.AdditionalDocuments)
         {
-            if (document.FilePath == null)
+            if (!useWorkspaceText && document.FilePath == null)
                 return null;
             additional.Add(DocumentInfo.Create(
                 document.Id, document.Name, document.Folders, SourceCodeKind.Regular,
-                new FileTextLoader(document.FilePath, defaultEncoding: null), document.FilePath));
+                Loader(document), document.FilePath));
         }
 
         var analyzerConfigs = new List<DocumentInfo>();
         foreach (var document in project.AnalyzerConfigDocuments)
         {
-            if (document.FilePath == null)
+            if (!useWorkspaceText && document.FilePath == null)
                 return null;
             analyzerConfigs.Add(DocumentInfo.Create(
                 document.Id, document.Name, document.Folders, SourceCodeKind.Regular,
-                new FileTextLoader(document.FilePath, defaultEncoding: null), document.FilePath));
+                Loader(document), document.FilePath));
         }
 
         return ProjectInfo.Create(

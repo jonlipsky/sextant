@@ -69,8 +69,13 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
 
     public async Task<Dictionary<ProjectId, string>> ComputeAsync(Solution solution, CancellationToken token)
     {
+        // GetSourceGeneratedDocumentsAsync compiles the entire dependency closure. Keep those
+        // caches off the solution that survives into extraction, and only pay for a copy if needed.
+        var order = solution.GetProjectDependencyGraph().GetTopologicallySortedProjects(token).ToArray();
+        var generators = new CompilationWindows(solution, order, ExtractionParallelismOptions.DefaultCompilationWindow,
+            new SkeletonCache(solution, token, useWorkspaceText: true));
         var result = new Dictionary<ProjectId, string>();
-        foreach (var id in solution.GetProjectDependencyGraph().GetTopologicallySortedProjects(token))
+        foreach (var id in order)
         {
             token.ThrowIfCancellationRequested();
             var project = solution.GetProject(id)!;
@@ -81,7 +86,7 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
                 else if (!project.Documents.Any()) failure.Record("no_documents");
                 else if (project.AllProjectReferences.Any(r => !result.ContainsKey(r.ProjectId)))
                     failure.Record("dependency");
-                else if (await ComputeOneAsync(project, path, result, failure, token) is { } hash)
+                else if (await ComputeOneAsync(project, path, result, failure, generators, token) is { } hash)
                 {
                     result[id] = hash;
                     continue;
@@ -95,11 +100,12 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
             }
             Failures[id] = failure;
         }
+        generators.ReleaseAll();
         return result;
     }
 
     private async Task<string?> ComputeOneAsync(Project project, string path, Dictionary<ProjectId, string> inputs, Failure failure,
-        CancellationToken token)
+        CompilationWindows generators, CancellationToken token)
     {
         string? Missing(string reason, string? detail = null)
         {
@@ -187,8 +193,15 @@ internal sealed class ProjectInputs(string configuration, SnapshotContext contex
             return analyzer.GetGenerators(project.Language).Length > 0;
         }
         if (project.AnalyzerReferences.Any(HasGenerators))
-            foreach (var document in await project.GetSourceGeneratedDocumentsAsync(token))
+        {
+            generators.ReleaseBefore(generators.WindowOf(project.Id));
+            // Record the metadata image for later windows, just as symbol extraction does.
+            if (await generators.CompileAsync(project.Id, token) == null)
+                return Missing("generator_compilation");
+            var generated = (await generators.OfAsync(project.Id, token)).Project!;
+            foreach (var document in await generated.GetSourceGeneratedDocumentsAsync(token))
                 await DocumentInput(document);
+        }
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 
