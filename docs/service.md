@@ -2757,6 +2757,10 @@ their snapshots forever. A service-owned loop cleans them up.
   sweep and runs ledger, API history and orphan file work in separate transactions from snapshot GC.
   Referenced ledger rows are checked again after snapshot deletion. The slice reserves up to a tenth
   of its budget for these database batches, checked between batches. Existing unit and batch caps apply.
+  A slice keeps deleting until less than one more row chunk fits (twice its longest batch, at least 2 s),
+  so it uses the seconds it is configured for (#485). If building the set of referenced source texts does not
+  fit the share, it is not tried again while snapshots remain that UTC day; the pass that drains the backlog
+  does it with the rest of its own budget.
 - **Disk pressure.** `sextant_data_volume_free_ratio` measures space available to the service on the
   catalog filesystem. The `data_volume_low` alert warns below 15% and becomes critical below 8%.
   An unavailable reading omits the gauge and alert.

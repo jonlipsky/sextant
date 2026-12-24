@@ -1629,6 +1629,18 @@ public sealed class SnapshotStore(SqliteConnection connection)
 
     // ---- helpers -------------------------------------------------------------------------------
 
+    // Every retention batch runs this under the write lock. CROSS JOIN pins the join order: the few branch-pointed
+    // snapshots drive, each by an index seek. Left to itself the planner reads every snapshot_dependencies row, which
+    // on a cold cache alone outlasted the 2 s batch limit, so the batch rolled back with nothing deleted (issue #485).
+    internal const string SubmoduleProviderProtectionTargetsSql = """
+        SELECT DISTINCT provider.run_id, c.commit_sha
+        FROM branches b
+        CROSS JOIN snapshot_dependencies d ON d.consumer_snapshot_id = b.snapshot_id
+        JOIN snapshots provider ON provider.id = d.provider_snapshot_id
+        LEFT JOIN commits c ON c.id = provider.commit_id
+        WHERE b.snapshot_id IS NOT NULL;
+        """;
+
     /// <summary>
     /// Retention targets for Phase-12 submodule PROVIDER snapshots (criterion 6). A consumer snapshot
     /// that is currently branch-pointed SHARES a provider's deduplicated project-version rows through a
@@ -1641,14 +1653,7 @@ public sealed class SnapshotStore(SqliteConnection connection)
     public IReadOnlyList<(long? runId, string? commitSha)> GetSubmoduleProviderProtectionTargets()
     {
         using var cmd = connection.CreateCommand();
-        cmd.CommandText = """
-            SELECT DISTINCT provider.run_id, c.commit_sha
-            FROM snapshot_dependencies d
-            JOIN branches b ON b.snapshot_id = d.consumer_snapshot_id
-            JOIN snapshots provider ON provider.id = d.provider_snapshot_id
-            LEFT JOIN commits c ON c.id = provider.commit_id
-            WHERE b.snapshot_id IS NOT NULL;
-            """;
+        cmd.CommandText = SubmoduleProviderProtectionTargetsSql;
         var rows = new List<(long?, string?)>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())

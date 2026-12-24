@@ -91,6 +91,32 @@ public class SnapshotDependencyStoreTests
         Assert.AreEqual(2, reverse.Count, "the shared provider project version has two consumer edges");
     }
 
+    // Issue #485: this query runs in every retention batch, under the write lock. It must not read the edges of
+    // snapshots no branch points at, which are nearly all of them on a service with a retention backlog.
+    [TestMethod]
+    public void ProviderProtection_SeeksTheEdgesOfBranchHeads_AndReturnsOnlyTheirProviders()
+    {
+        var live = SeedProvider(ProviderCommit, dirty: false);
+        var old = SeedProvider("prov_commit_old", dirty: false);
+        SeedConsumerWithUsage("https://github.com/org/appA", "appA_head", "logical_appA",
+            live, providerCommit: ProviderCommit, line: 10);
+        var superseded = SeedConsumerWithUsage("https://github.com/org/appB", "appB_head", "logical_appB",
+            old, providerCommit: "prov_commit_old", line: 20);
+        using (var unpoint = _conn.CreateCommand())
+        {
+            unpoint.CommandText = $"DELETE FROM branches WHERE snapshot_id = {superseded.snapshotId};";
+            Assert.AreEqual(1, unpoint.ExecuteNonQuery());
+        }
+
+        var targets = new SnapshotStore(_conn).GetSubmoduleProviderProtectionTargets();
+        CollectionAssert.AreEqual(new[] { ProviderCommit }, targets.Select(t => t.commitSha).ToArray());
+
+        var plan = QueryPlan.Explain(_conn, SnapshotStore.SubmoduleProviderProtectionTargetsSql);
+        CollectionAssert.AreEqual(new[] { "b", "d", "provider", "c" }, QueryPlan.LoopOrder(plan), string.Join("\n", plan));
+        Assert.IsTrue(plan.Any(l => l.StartsWith("SEARCH d USING INDEX ix_snapdep_consumer_snapshot", StringComparison.Ordinal)),
+            string.Join("\n", plan));
+    }
+
     // ==== Criterion 3: a producer-symbol usage query returns authorized consumers from default heads ==
 
     [TestMethod]

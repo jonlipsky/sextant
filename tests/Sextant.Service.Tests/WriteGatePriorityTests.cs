@@ -528,6 +528,55 @@ public class WriteGatePriorityTests
         await Task.WhenAll(first, second).WaitAsync(Settle);
     }
 
+    // Issue #485: every slice spent 10 s on a key set it never finished building.
+    [TestMethod]
+    public async Task ATextKeyBuildThatOutlastsItsShare_IsNotRepeatedThatDay_ButTheDrainedPassStillSweeps()
+    {
+        await using var h = await Harness.StartAsync(NoLoop());
+        var store = new RetentionService(h.Db.GetConnection(), new Sextant.Core.RetentionPolicy());
+        byte[] Orphan(string text)
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+            var hash = System.Security.Cryptography.SHA256.HashData(bytes);
+            h.Service.SourceTexts.Put(hash, bytes);
+            return hash;
+        }
+        void Sweep(TimeSpan? share)
+        {
+            h.Service.BacklogTextShare = share;
+            var report = new RetentionReport { DryRun = false };
+            h.Service.SweepBacklogTexts(store, CancellationToken.None, TimeSpan.FromSeconds(120), ref report);
+        }
+
+        h.Service.BeginScheduledSweepDay();
+        var first = Orphan("first");
+        Sweep(TimeSpan.Zero);
+        Sweep(null);
+        Assert.IsNotNull(h.Service.SourceTexts.TryGet(first), "the key build is not tried again that day");
+
+        await h.Service.RunRetentionAsync(true, maintenancePriority: true);
+        Assert.IsNull(h.Service.SourceTexts.TryGet(first), "a pass with no backlog sweeps with its own budget");
+
+        h.Clock.Advance(TimeSpan.FromDays(1));
+        h.Service.BeginScheduledSweepDay();
+        var second = Orphan("second");
+        Sweep(null);
+        Assert.IsNull(h.Service.SourceTexts.TryGet(second), "the next day tries again");
+    }
+
+    // Issue #485: reserving the 60 s hard cap of a unit ended a 120 s slice at half its time.
+    [TestMethod]
+    [DataRow(59.0, 5000, 400.0, true, DisplayName = "half the slice left: keep deleting")]
+    [DataRow(2.0, 5000, 400.0, true, DisplayName = "one batch limit left: one more chunk")]
+    [DataRow(1.9, 5000, 400.0, false, DisplayName = "less than a batch limit left: stop")]
+    [DataRow(20.0, 5000, 11_000.0, false, DisplayName = "slow chunks need twice the longest one")]
+    [DataRow(0.5, 0, 0.0, true, DisplayName = "the first chunk always starts")]
+    public void ASlice_StartsAnotherChunk_WhileOneFits(double leftSeconds, int chunkRows, double longestHoldMs, bool fits) =>
+        Assert.AreEqual(fits, SnapshotService.SliceFitsAnotherChunk(TimeSpan.FromSeconds(leftSeconds), new RetentionReport
+        {
+            DryRun = false, ProjectChunkRowsDeleted = chunkRows, MaxBatchWriterHoldMs = longestHoldMs
+        }));
+
     [TestMethod]
     public async Task ScheduledRetention_MakesProgressOnTheTick_WhileProductionsAreQueued()
     {

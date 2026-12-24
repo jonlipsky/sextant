@@ -60,7 +60,7 @@ public sealed partial class SnapshotService
                             if (store.ProjectOrSnapshotDeletedInBatch)
                                 new AuditLogStore(_conn).Append(AuditAction.Retention, AuditOutcome.Complete,
                                     actor: "retention_interleave", detail: "execute_batch");
-                        }, left, limit, enforceUnitStart: total.SnapshotProjectVersionsDeleted > 0, tailOnly: tail);
+                        }, left, limit, enforceUnitStart: !SliceFitsAnotherChunk(left, total), tailOnly: tail);
                     tail = tail && plan.HasEarlyTail && watch.Elapsed < tailEnd;
                     total = RetentionService.Combine(total, batch);
                     foreach (var id in batch.OversizedSnapshotIds)
@@ -87,13 +87,30 @@ public sealed partial class SnapshotService
         }
     }
 
-    private void SweepBacklogTexts(RetentionService store, CancellationToken token, TimeSpan limit, ref RetentionReport report)
+    /// <summary>
+    /// Whether a slice still starts a deletion. A unit is one bounded chunk of rows (issue #252), so what must fit is
+    /// twice the longest batch this slice has seen, not the 60 s hard cap of a unit: reserving that cap ended every
+    /// 120 s slice at half its time (issue #485). A chunk cut by the slice's deadline rolls back alone.
+    /// </summary>
+    internal static bool SliceFitsAnotherChunk(TimeSpan left, RetentionReport soFar) =>
+        soFar.SnapshotProjectVersionsDeleted + soFar.ProjectChunkRowsDeleted == 0
+        || left >= TimeSpan.FromMilliseconds(Math.Max(
+            RetentionService.BatchTimeLimit.TotalMilliseconds, 2 * soFar.MaxBatchWriterHoldMs));
+
+    /// <summary>Test seam: the source-text share of a slice that still has a snapshot backlog.</summary>
+    internal TimeSpan? BacklogTextShare { get; set; }
+
+    internal void SweepBacklogTexts(RetentionService store, CancellationToken token, TimeSpan limit, ref RetentionReport report)
     {
         lock (_sweepDayGate)
-            if (_sweepDayTextsDone) return;
-        var share = TimeSpan.FromTicks(Math.Min(limit.Ticks / 12, TimeSpan.FromSeconds(10).Ticks));
+            if (_sweepDayTextsDone || _sweepDayTextKeysOverShare) return;
+        var share = BacklogTextShare ?? TimeSpan.FromTicks(Math.Min(limit.Ticks / 12, TimeSpan.FromSeconds(10).Ticks));
         var sweep = store.SweepSourceTexts(SourceTexts, token, share, share, _scheduledTextCursor);
         if (sweep.SourceTextCycleCompleted) NoteScheduledSweepDone(files: false, texts: true);
+        // The key set is rebuilt from scratch every time, so a build that outlasts the share never gets anywhere (issue #485).
+        // Stop paying for it today; the pass that drains the backlog builds the keys with what is left of its own budget.
+        if (sweep.StopReason == RetentionService.KeysBudgetStopReason)
+            lock (_sweepDayGate) _sweepDayTextKeysOverShare = true;
         report = report with { SourceTextsDeleted = sweep.SourceTextsDeleted, SourceTextSweepAdvanced = sweep.SourceTextSweepAdvanced,
             SourceTextCycleCompleted = sweep.SourceTextCycleCompleted };
     }
