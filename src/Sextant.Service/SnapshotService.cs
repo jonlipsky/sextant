@@ -3623,12 +3623,14 @@ public sealed partial class SnapshotService : IDisposable
     private DateOnly _sweepDay;
     private bool _sweepDayFilesDone;
     private bool _sweepDayTextsDone;
+    // Building the source-text key set did not fit the share a pass or slice with a snapshot backlog gives it.
+    private bool _sweepDayTextKeysOverShare;
 
     // The scheduled retention day whose chain of passes is running (set when its first pass starts, cleared when the chain
     // ends), so a chain that crosses 00:00 stays one day; null outside the maintenance loop (the pass's own UTC date).
     private DateOnly? _scheduledChainDay;
 
-    private (bool FilesDone, bool TextsDone) BeginScheduledSweepDay()
+    internal (bool FilesDone, bool TextsDone) BeginScheduledSweepDay()
     {
         lock (_sweepDayGate)
         {
@@ -3636,7 +3638,7 @@ public sealed partial class SnapshotService : IDisposable
             if (_sweepDay != today)
             {
                 _sweepDay = today;
-                _sweepDayFilesDone = _sweepDayTextsDone = false;
+                _sweepDayFilesDone = _sweepDayTextsDone = _sweepDayTextKeysOverShare = false;
                 _scheduledFileCursor.Reset();
                 _scheduledTextCursor.Reset();
             }
