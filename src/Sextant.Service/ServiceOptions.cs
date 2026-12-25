@@ -557,6 +557,15 @@ public sealed record ServiceOptions
         new Dictionary<string, int>();
 
     /// <summary>
+    /// Minimum time between two production starts of one branch, keyed by canonical repository URL (issue #489,
+    /// <c>SEXTANT_SERVICE_REPOSITORY_INDEX_INTERVAL_MINUTES</c>). A repository that is not listed has none.
+    /// </summary>
+    public IReadOnlyDictionary<string, TimeSpan> RepositoryIndexIntervals { get; init; } =
+        new Dictionary<string, TimeSpan>();
+
+    internal const int MaxRepositoryIndexIntervalMinutes = 1440;
+
+    /// <summary>
     /// Maximum consecutive expedited default-branch writer turns while normal work waits
     /// (<c>SEXTANT_SERVICE_EXPEDITED_STREAK_LIMIT</c>, default 8; range 1–1000).
     /// </summary>
@@ -712,6 +721,7 @@ public sealed record ServiceOptions
             AncestryCacheMaxBytes = ParseAncestryCacheMaxBytes(Env("ANCESTRY_CACHE_MAX_MB")),
             AncestryBuildTimeout = ParsePositiveSeconds("ANCESTRY_BUILD_TIMEOUT_SECONDS", Env("ANCESTRY_BUILD_TIMEOUT_SECONDS"), 900),
             RepositoryQueuePriorities = ParseRepositoryQueuePriorities(Env("REPOSITORY_QUEUE_PRIORITIES")),
+            RepositoryIndexIntervals = ParseRepositoryIndexIntervals(Env("REPOSITORY_INDEX_INTERVAL_MINUTES"), Console.Error.WriteLine),
             ExpeditedStreakLimit = ParseExpeditedStreakLimit(Env("EXPEDITED_STREAK_LIMIT")),
             RefreshMaxAttempts = ParseRefreshMaxAttempts(Environment.GetEnvironmentVariable(EnvPrefix + "REFRESH_MAX_ATTEMPTS")),
             QueuedEnsureMaxAge = TimeSpan.FromHours(EnvInt("QUEUED_ENSURE_MAX_AGE_HOURS") is int ageHours && ageHours > 0
@@ -784,6 +794,45 @@ public sealed record ServiceOptions
                 $"Environment variable {EnvPrefix}REPOSITORY_QUEUE_PRIORITIES must be a JSON object mapping unique repository URLs to integer priorities.");
         }
         return priorities;
+    }
+
+    /// <summary>
+    /// Parses <c>SEXTANT_SERVICE_REPOSITORY_INDEX_INTERVAL_MINUTES</c>, a JSON object like
+    /// <c>REPOSITORY_QUEUE_PRIORITIES</c>. It only limits write load, so an invalid value never stops the service: it is
+    /// ignored with a warning that names the entry by position (a URL may carry credentials). <c>0</c> is off.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, TimeSpan> ParseRepositoryIndexIntervals(string? value, Action<string>? warn = null)
+    {
+        const string Name = EnvPrefix + "REPOSITORY_INDEX_INTERVAL_MINUTES";
+        var intervals = new Dictionary<string, TimeSpan>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(value))
+            return intervals;
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(value);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var position = 0;
+            foreach (var entry in document.RootElement.EnumerateObject())
+            {
+                position++;
+                var key = Grants.RepositoryGrantKey.Of(entry.Name);
+                if (key.Length == 0 || entry.Value.ValueKind != System.Text.Json.JsonValueKind.Number
+                    || !entry.Value.TryGetInt32(out var minutes) || minutes < 0 || !seen.Add(key))
+                {
+                    warn?.Invoke($"WARNING: {Name} entry {position} is ignored: use a unique repository URL and a whole number of minutes from 0 to {MaxRepositoryIndexIntervalMinutes}.");
+                    continue;
+                }
+                if (minutes > MaxRepositoryIndexIntervalMinutes)
+                    warn?.Invoke($"WARNING: {Name} entry {position} is above the maximum; using {MaxRepositoryIndexIntervalMinutes} minutes.");
+                if (minutes > 0)
+                    intervals[key] = TimeSpan.FromMinutes(Math.Min(minutes, MaxRepositoryIndexIntervalMinutes));
+            }
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException)
+        {
+            warn?.Invoke($"WARNING: {Name} is ignored: it must be a JSON object mapping repository URLs to minutes.");
+        }
+        return intervals;
     }
 
     internal static int ParseExpeditedStreakLimit(string? value)

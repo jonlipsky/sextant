@@ -190,6 +190,22 @@ public sealed class PendingRefreshStore(SqliteConnection connection)
         return command.ExecuteNonQuery() == 1;
     }
 
+    /// <summary>The marker half of <see cref="BranchIntentStore.DeferForIndexInterval"/>. Caller owns the transaction.</summary>
+    public bool DeferForIndexInterval(string admissionId, string turnId, long dueAt)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE pending_refreshes
+            SET attempts = 0, next_attempt_at = @due, last_error = @reason, claimed_by_turn = NULL, claimed_at = NULL
+            WHERE admission_id = @admission AND (claimed_by_turn IS NULL OR claimed_by_turn = @turn);
+            """;
+        command.Parameters.AddWithValue("@due", dueAt);
+        command.Parameters.AddWithValue("@reason", BranchIntentStore.IndexIntervalReason);
+        command.Parameters.AddWithValue("@admission", admissionId);
+        command.Parameters.AddWithValue("@turn", turnId);
+        return command.ExecuteNonQuery() == 1;
+    }
+
     public bool DeleteClaimed(string admissionId, string turnId)
     {
         using var command = connection.CreateCommand();

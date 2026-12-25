@@ -13,7 +13,7 @@ using Sextant.TestSupport;
 namespace Sextant.Service.Tests;
 
 [TestClass]
-public sealed class DefaultBranchRefreshTests
+public sealed partial class DefaultBranchRefreshTests
 {
     private const string Repo = "https://github.com/acme/refresh";
     private string _dbPath = null!;
@@ -3816,7 +3816,7 @@ public sealed class DefaultBranchRefreshTests
     }
 
     private SnapshotService StartService(bool useRemote = true, TimeSpan? queuedEnsureMaxAge = null, int refreshMaxAttempts = 10,
-        IReadOnlyDictionary<string, int>? repositoryPriorities = null)
+        IReadOnlyDictionary<string, int>? repositoryPriorities = null, TimeSpan? indexInterval = null)
     {
         var options = ServiceTestFixtures.NewOptions(_dbPath) with
         {
@@ -3825,6 +3825,8 @@ public sealed class DefaultBranchRefreshTests
             RefreshMaxAttempts = refreshMaxAttempts,
             RepositoryQueuePriorities = repositoryPriorities ?? new Dictionary<string, int>()
         };
+        if (indexInterval is { } interval)
+            options = options with { RepositoryIndexIntervals = new Dictionary<string, TimeSpan> { [Sextant.Service.Grants.RepositoryGrantKey.Of(Repo)] = interval } };
         if (queuedEnsureMaxAge is { } maxAge)
             options = options with { QueuedEnsureMaxAge = maxAge };
         var service = SnapshotService.Start(

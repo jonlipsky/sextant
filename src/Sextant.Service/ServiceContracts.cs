@@ -535,6 +535,8 @@ public sealed record QueueListEntry
     public string? Lane { get; init; }
     public int Attempts { get; init; }
     public string? LastError { get; init; }
+    /// <summary>When a waiting branch intent may next run: its retry time, or its minimum-index-interval due time.</summary>
+    public long? NextAttemptAt { get; init; }
 }
 
 public sealed record QueueSummary

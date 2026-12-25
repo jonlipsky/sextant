@@ -314,8 +314,11 @@ successful read for 3 intervals. It is never reported as 0.
 **Known limit.** The lag clock is in memory: after a service restart it starts again from 0, so the 3600 s rule can be delayed
 by up to an hour. An application caller sees these series only for repositories its tenant holds a grant for; the operator's
 own access sees all. Rows that share a label are reported once, with the larger lag.
+A repository listed in `SEXTANT_SERVICE_REPOSITORY_INDEX_INTERVAL_MINUTES` normally lags by up to its interval plus one build,
+so with an interval near or above 60 minutes the 3600 s rule fires in normal operation: raise the threshold for that repository.
 **Confirm.** `GET /control/resolve` for the repository (`commit_sha` vs the remote head); `GET /control/status` for the head's
-job; a missing push webhook shows as lag with no job at all.
+job; a missing push webhook shows as lag with no job at all. `GET /control/queue` with `last_error: index_interval` is the
+configured wait, not a fault: it ends at `next_attempt_at`.
 **Do.** No job: re-run `POST /control/ensure` for the head (the app's reconcile does this nightly). Queued/running: see queue
 backlog below. Failed: see job failures. Unknown: check the repository token/host reachability from the service, and that the
 default branch still exists.
