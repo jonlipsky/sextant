@@ -240,9 +240,9 @@ public sealed record Alert
 }
 
 /// <summary>
-/// How far one tracked default branch's index is behind its remote (issue #355). <see cref="LagSeconds"/> is 0 while
-/// the indexed head equals the remote head; <see cref="Unknown"/> means the remote could not be read recently, so no
-/// lag is claimed.
+/// How far one tracked default branch's index is behind its remote (issue #355). <see cref="LagSeconds"/> is the
+/// time since the indexed commit was first observed not to be the remote head, 0 while it is; <see cref="Unknown"/>
+/// means the remote could not be read recently, so no lag is claimed.
 /// </summary>
 public sealed record DefaultBranchFreshness
 {

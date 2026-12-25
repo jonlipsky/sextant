@@ -304,18 +304,32 @@ log for a stuck collection.
 
 **Raised when.** `sextant_default_branch_lag_seconds{repository}` is above 3600 (1 hour) on two consecutive polls. Raised
 separately when `sextant_default_branch_lag_unknown{repository}` is 1 on 4 consecutive polls (1 hour).
-**Means.** The metric is how long a default branch's indexed head has differed from its remote head (0 = equal; resolution is
-`SEXTANT_SERVICE_FRESHNESS_CHECK_MINUTES`, 5 by default, clone mode only). It keeps growing while the head is being indexed,
-and drops to 0 at the next collection after the indexed head matches the remote. A default branch whose pointer has no usable
-complete snapshot (failed, superseded, reclaimed) counts as lagging; so does an indexed head that is not the remote's (a
-fork-only commit). A repository whose current remote head holds no supported code is absent. `_lag_unknown` = 1 replaces the
-lag series when the remote head could not be read: a failed or timed-out read, a deleted default branch (no such ref), or no
-successful read for 3 intervals. It is never reported as 0.
-**Known limit.** The lag clock is in memory: after a service restart it starts again from 0, so the 3600 s rule can be delayed
-by up to an hour. An application caller sees these series only for repositories its tenant holds a grant for; the operator's
-own access sees all. Rows that share a label are reported once, with the larger lag.
-A repository listed in `SEXTANT_SERVICE_REPOSITORY_INDEX_INTERVAL_MINUTES` normally lags by up to its interval plus one build,
-so with an interval near or above 60 minutes the 3600 s rule fires in normal operation: raise the threshold for that repository.
+**Means.** The metric is the time since the currently indexed commit was first observed not to be the remote head any more
+(0 = it is the head; resolution is `SEXTANT_SERVICE_FRESHNESS_CHECK_MINUTES`, 5 by default, clone mode only; a refresh's own
+head reads count too). It grows while nothing newer is published, and at the next collection after a publication it drops to
+the age of the new commit's own replacement, or to 0 when that commit is the head. So a busy branch that is indexed back to
+back never reads 0 for long, but stays at about one to two builds; a stuck branch grows without limit.
+- *Indexed commit never observed as the head* (replaced between two reads, or a commit an explicit request indexed, such as a
+  fork-only one): counts from the later of its snapshot's creation (the start of its build) and the first head read since the
+  service started. That errs toward a longer lag: by up to one check interval for a new build, by the snapshot's age when an
+  explicit request re-selects an old one. It never inherits the previous commit's lag.
+- *Force push or rewind*: the replaced commit starts to lag when the change is observed. A commit that becomes the head again
+  reads 0 again.
+- *No usable complete snapshot* (failed, superseded, reclaimed): lags from when the last indexed commit stopped being the head,
+  or from when the snapshot was first seen missing.
+- *No supported code at the current remote head*: absent, and that head does not start the clock; the next head with code does.
+
+`_lag_unknown` = 1 replaces the lag series when the remote head could not be read: a failed or timed-out read, a deleted
+default branch (no such ref), or no successful read for 3 intervals. It is never reported as 0. A head replaced while the
+remote was unreadable counts from the first successful read after it.
+**Known limit.** The observed heads are in memory: after a service restart the clock of an already superseded commit starts
+again from 0, so the rule can be delayed by up to its threshold. An application caller sees these series only for repositories
+its tenant holds a grant for; the operator's own access sees all. Rows that share a label are reported once, with the larger lag.
+A repository listed in `SEXTANT_SERVICE_REPOSITORY_INDEX_INTERVAL_MINUTES` normally peaks at its interval plus one build
+(plus any wait for the writer): the indexed commit is replaced soon after its build starts, and the next build starts one interval
+later. With 90 minutes and builds of 30 to 50 minutes that is 120 to 140 minutes. Without an interval a busy branch peaks at about
+two builds. Where that is near or above 60 minutes the 3600 s rule fires in normal operation: raise the threshold for that
+repository, with room for one failed build.
 **Confirm.** `GET /control/resolve` for the repository (`commit_sha` vs the remote head); `GET /control/status` for the head's
 job; a missing push webhook shows as lag with no job at all. `GET /control/queue` with `last_error: index_interval` is the
 configured wait, not a fault: it ends at `next_attempt_at`.
@@ -399,8 +413,9 @@ Back up the catalog before applying the migration.
    If `branch_advanced` is false and the pointer is not already current, inspect the single structured
    `branch_advance_refused` log line and its audit row, then refresh both observations before retrying.
 5. Confirm `/control/resolve` advances onto the verified remote history. On a continuously moving branch it may
-   legitimately trail the tip; watch it make forward progress as builds complete rather than demand exact equality.
-   On a quiet branch, freshness lag should return to zero. Check queue depth/oldest age separately:
+   legitimately trail the tip; watch it make forward progress as builds complete rather than demand exact equality:
+   freshness lag drops at each publication. On a quiet branch it should return to zero.
+   Check queue depth/oldest age separately:
    real unique work still drains through the single production writer. `queue_delay_high` is a p95 over up to
    1000 recent started jobs, so it can remain raised while old delayed samples age out; the number of
    `queued_ensures` rows alone neither proves nor clears that alert.

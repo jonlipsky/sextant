@@ -116,7 +116,7 @@ public static class PrometheusExposition
         // Issue #355: freshness of each tracked default branch. Per-repository labels stay on this control surface.
         if (s.Freshness.Count > 0)
         {
-            sb.Append("# HELP sextant_default_branch_lag_seconds Seconds the indexed default-branch head has differed from the remote head (0 when equal).\n");
+            sb.Append("# HELP sextant_default_branch_lag_seconds Seconds since the indexed default-branch commit was first observed not to be the remote head (0 while it is the head).\n");
             sb.Append("# TYPE sextant_default_branch_lag_seconds gauge\n");
             foreach (var f in s.Freshness.Where(f => !f.Unknown))
                 sb.Append("sextant_default_branch_lag_seconds{repository=\"").Append(Escape(f.Repository)).Append("\"} ")

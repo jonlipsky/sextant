@@ -49,6 +49,38 @@ public sealed partial class DefaultBranchRefreshTests
     }
 
     [TestMethod]
+    public async Task FreshnessLagCountsFromTheReplacementOfAHeadOnlyTheProductionRead()
+    {
+        _service.Dispose();
+        _service = StartService(freshnessInterval: TimeSpan.FromDays(1));
+        await SeedMainAt("A");
+        await _service.RunFreshnessPassAsync(CancellationToken.None);
+        _clock.Advance(TimeSpan.FromHours(5));
+
+        // B is pushed, read by its production and replaced by C before the next observation.
+        _remote.Head = "B";
+        BlockCommit("B");
+        await AdmitPush("B", "A");
+        await _blockedStarted!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(0, _service.CollectMetrics().Freshness.Single().LagSeconds, 1, "A was the head until the production read B");
+        _clock.Advance(TimeSpan.FromMinutes(5));
+        _remote.Head = "C";
+        await _service.RunFreshnessPassAsync(CancellationToken.None);
+        _clock.Advance(TimeSpan.FromMinutes(30));
+        Assert.AreEqual(35 * 60, _service.CollectMetrics().Freshness.Single().LagSeconds, 1);
+
+        _releaseBlocked!.TrySetResult();
+        for (var i = 0; HeadCommit("main") != "B"; i++)
+        {
+            Assert.IsTrue(i < 500, "B was not published");
+            await Task.Delay(20);
+        }
+        var published = _service.CollectMetrics().Freshness.Single();
+        Assert.IsTrue(published.BehindRemote);
+        Assert.AreEqual(30 * 60, published.LagSeconds, 1);
+    }
+
+    [TestMethod]
     public async Task CoalescedPriorityEnsureDoesNotSendItsReplacementBehindWaitingRefreshes()
     {
         _service.Dispose();
@@ -3816,11 +3848,12 @@ public sealed partial class DefaultBranchRefreshTests
     }
 
     private SnapshotService StartService(bool useRemote = true, TimeSpan? queuedEnsureMaxAge = null, int refreshMaxAttempts = 10,
-        IReadOnlyDictionary<string, int>? repositoryPriorities = null, TimeSpan? indexInterval = null)
+        IReadOnlyDictionary<string, int>? repositoryPriorities = null, TimeSpan? indexInterval = null,
+        TimeSpan? freshnessInterval = null)
     {
         var options = ServiceTestFixtures.NewOptions(_dbPath) with
         {
-            FreshnessCheckInterval = TimeSpan.Zero,
+            FreshnessCheckInterval = freshnessInterval ?? TimeSpan.Zero,
             Maintenance = new MaintenancePolicy { Interval = TimeSpan.Zero },
             RefreshMaxAttempts = refreshMaxAttempts,
             RepositoryQueuePriorities = repositoryPriorities ?? new Dictionary<string, int>()

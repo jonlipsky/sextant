@@ -306,6 +306,296 @@ public class DefaultBranchFreshnessTests
         Assert.IsFalse(h.Find(Repo)!.Unknown);
     }
 
+    // ---- The lag belongs to the indexed commit: the time since it stopped being the remote head. ----
+
+    [TestMethod]
+    public void BusyBranchIndexedBackToBack_StaysAtTheAgeOfTheIndexedCommitsReplacement()
+    {
+        using var t = new TrackerHarness();
+        t.Index("c0");
+        t.Observe("c0");
+
+        // A push every 5 minutes, a 40-minute build of the head at its start, for 24 hours: the heads never match.
+        const int BuildSteps = 8;
+        var building = "c0";
+        for (var step = 1; step <= 288; step++)
+        {
+            t.Clock.Advance(TimeSpan.FromMinutes(5));
+            t.Observe("c" + step);
+            if (step % BuildSteps != 0)
+                continue;
+            // The peak, just before a publication: two builds, less the time until the replacement was seen.
+            if (step > 2 * BuildSteps)
+                Assert.AreEqual(75 * 60, t.Lag(), 0.5, $"step {step}");
+            t.Index(building);
+            // The commit was head when its build started and was replaced at the next observation.
+            if (step > BuildSteps)
+                Assert.AreEqual(35 * 60, t.Lag(), 0.5, $"step {step}");
+            building = "c" + step;
+        }
+        Assert.IsTrue(t.Find()!.BehindRemote);
+    }
+
+    [TestMethod]
+    public void StuckBranch_KeepsGrowing_HoweverManyHeadsPass()
+    {
+        using var t = new TrackerHarness();
+        t.Index("c0");
+        t.Observe("c0");
+        var pushes = DefaultBranchFreshnessTracker.MaxRememberedHeads + 50;
+        for (var i = 1; i <= pushes; i++)
+        {
+            t.Clock.Advance(TimeSpan.FromMinutes(5));
+            t.Observe("c" + i);
+        }
+        Assert.AreEqual((pushes - 1) * 300.0, t.Lag(), 0.5);
+        Assert.IsTrue(t.Tracker.RememberedHeads(Repo) <= DefaultBranchFreshnessTracker.MaxRememberedHeads);
+
+        t.Index("c" + (pushes - 2));
+        Assert.AreEqual(300, t.Lag(), 0.5, "a newer publication lowers it");
+        t.Index("c" + pushes);
+        Assert.AreEqual(0, t.Lag());
+        Assert.IsFalse(t.Find()!.BehindRemote);
+    }
+
+    [TestMethod]
+    public void CommitNeverObservedAsHead_CountsFromItsBuildStart_NotFromThePreviousCommit()
+    {
+        using var t = new TrackerHarness();
+        t.Index("old");
+        t.Observe("old");
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        t.Observe("b");
+        t.Clock.Advance(TimeSpan.FromHours(5));
+        t.Observe("c");
+        Assert.AreEqual(5 * 3600, t.Lag(), 0.5);
+
+        // "missed" was pushed, picked up by a build and replaced between two observations.
+        var buildStart = t.Clock.GetUtcNow();
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        t.Observe("d");
+        t.Clock.Advance(TimeSpan.FromMinutes(30));
+        t.Observe("d");
+        t.Index("missed", createdAt: buildStart);
+        Assert.AreEqual(35 * 60, t.Lag(), 0.5);
+        t.Clock.Advance(TimeSpan.FromHours(3));
+        t.Observe("e");
+        Assert.AreEqual(35 * 60 + 3 * 3600, t.Lag(), 0.5, "stuck: it keeps growing");
+    }
+
+    [TestMethod]
+    public void CommitNeverObservedAsHead_AfterARestart_CountsFromTheFirstRead()
+    {
+        using var t = new TrackerHarness();
+        t.Index("old", createdAt: t.Clock.GetUtcNow() - TimeSpan.FromDays(9));
+        t.Observe("b");
+        Assert.AreEqual(0, t.Lag());
+        Assert.IsTrue(t.Find()!.BehindRemote);
+        t.Clock.Advance(TimeSpan.FromMinutes(10));
+        Assert.AreEqual(600, t.Lag(), 0.5);
+    }
+
+    [TestMethod]
+    public void HeadReadByAProduction_IsAnObservation_ButDoesNotDecideUnknown()
+    {
+        using var t = new TrackerHarness();
+        t.Tracker.RecordProductionHead(Repo, "b");
+        t.Index("a");
+        Assert.IsNull(t.Find(), "no observer pass yet");
+        t.Observe("a");
+        t.Clock.Advance(TimeSpan.FromMinutes(1));
+        t.Tracker.RecordProductionHead(Repo + ".git", "b");
+        t.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(60, t.Lag(), 0.5, "another spelling of the repository");
+        t.Clock.Advance(TimeSpan.FromMinutes(1));
+        t.Observe("c");
+        t.Clock.Advance(TimeSpan.FromMinutes(1));
+        t.Index("b", createdAt: t.Clock.GetUtcNow() - TimeSpan.FromMinutes(3));
+        Assert.AreEqual(60, t.Lag(), 0.5, "from the first later observation, not from the build start");
+
+        t.Observe(null);
+        t.Tracker.RecordProductionHead(Repo, "d");
+        Assert.IsTrue(t.Find()!.Unknown);
+    }
+
+    [TestMethod]
+    public void ForcePushAndRewind_FollowTheRemote()
+    {
+        using var t = new TrackerHarness();
+        t.Index("a");
+        t.Observe("a");
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        t.Observe("b");
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        t.Index("b");
+        Assert.AreEqual(0, t.Lag());
+
+        // Rewound to a: b is stale from now, and a, once indexed again, is current again.
+        t.Observe("a");
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.AreEqual(300, t.Lag(), 0.5);
+        t.Index("a");
+        Assert.AreEqual(0, t.Lag());
+        Assert.IsFalse(t.Find()!.BehindRemote);
+
+        // Force-pushed to unrelated history: a counts from its latest replacement, not from its first.
+        t.Observe("x");
+        t.Clock.Advance(TimeSpan.FromMinutes(2));
+        Assert.AreEqual(120, t.Lag(), 0.5);
+        t.Observe("a");
+        Assert.AreEqual(0, t.Lag());
+    }
+
+    [TestMethod]
+    public void UnreadableHead_IsUnknown_AndKeepsTheClock()
+    {
+        using var t = new TrackerHarness();
+        t.Index("a");
+        t.Observe("a");
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        t.Observe("b");
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        t.Observe(null);
+        Assert.IsTrue(t.Find()!.Unknown);
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        t.Observe("c");
+        Assert.AreEqual(600, t.Lag(), 0.5);
+
+        // Replaced while unreadable: counts from the first read after it.
+        t.Index("c");
+        t.Observe(null);
+        t.Clock.Advance(TimeSpan.FromMinutes(30));
+        t.Observe("d");
+        Assert.AreEqual(0, t.Lag());
+        Assert.IsTrue(t.Find()!.BehindRemote);
+
+        t.Clock.Advance(TimeSpan.FromHours(2));
+        Assert.IsTrue(t.Find()!.Unknown, "no read for longer than the stale limit");
+    }
+
+    [TestMethod]
+    public void HeadWithoutSupportedCode_DoesNotStartTheClock()
+    {
+        using var t = new TrackerHarness();
+        t.Index("a");
+        t.Observe("a");
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        t.Observe("docs");
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        t.Observe("docs", noSupportedCode: true);
+        Assert.IsNull(t.Find());
+        t.Clock.Advance(TimeSpan.FromDays(3));
+        t.Observe("docs", noSupportedCode: true);
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        t.Observe("b");
+        t.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(60, t.Lag(), 0.5);
+
+        // Already stale from a head with code: a head without code does not reset it.
+        t.Observe("docs2", noSupportedCode: true);
+        t.Clock.Advance(TimeSpan.FromMinutes(1));
+        t.Observe("c");
+        Assert.AreEqual(120, t.Lag(), 0.5);
+    }
+
+    [TestMethod]
+    public void HeadWithoutSupportedCode_AfterARestart_DoesNotStartTheClock()
+    {
+        using var t = new TrackerHarness();
+        t.Index("a");
+        t.Observe("docs", noSupportedCode: true);
+        t.Clock.Advance(TimeSpan.FromDays(3));
+        t.Observe("b");
+        Assert.AreEqual(0, t.Lag());
+    }
+
+    [TestMethod]
+    public void LostSnapshot_KeepsTheLagOfTheCommitItIndexed()
+    {
+        using var t = new TrackerHarness();
+        t.Index("a");
+        t.Observe("a");
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        t.Observe("b");
+        t.Clock.Advance(TimeSpan.FromMinutes(20));
+        t.Observe("c");
+        Assert.AreEqual(1200, t.Lag(), 0.5);
+        t.SetStatus(SnapshotStatus.Failed);
+        Assert.AreEqual(1200, t.Lag(), 0.5);
+        t.Clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.AreEqual(1500, t.Lag(), 0.5);
+    }
+
+    [TestMethod]
+    public void RepositoryThatLeftTheCatalog_IsForgotten()
+    {
+        using var t = new TrackerHarness();
+        t.Index("a");
+        t.Observe("a");
+        t.Tracker.Retain([Repo]);
+        Assert.IsNotNull(t.Find());
+        t.Tracker.Retain([Other]);
+        Assert.IsNull(t.Find());
+    }
+
+    // The tracker over a real catalog, with observations made by the test instead of the service loop.
+    private sealed class TrackerHarness : IDisposable
+    {
+        private readonly string _dbPath = ServiceTestFixtures.NewDbPath();
+        private readonly IndexDatabase _db;
+        private string? _indexed;
+
+        public ManualClock Clock { get; } = new();
+        public DefaultBranchFreshnessTracker Tracker { get; }
+
+        public TrackerHarness()
+        {
+            _db = new IndexDatabase(_dbPath);
+            _db.RunMigrations();
+            Tracker = new DefaultBranchFreshnessTracker(Clock, TimeSpan.FromMinutes(16));
+        }
+
+        public void Index(string commit, DateTimeOffset? createdAt = null)
+        {
+            var snapshot = ServiceTestFixtures.PublishComplete(
+                _db, new EnsureSnapshotRequest { RepositoryRemoteUrl = Repo, CommitSha = commit }, recordCommit: true);
+            var at = Clock.GetUtcNow().ToUnixTimeMilliseconds();
+            using (var cmd = _db.GetConnection().CreateCommand())
+            {
+                cmd.CommandText = "UPDATE snapshots SET created_at = @at WHERE id = @id;";
+                cmd.Parameters.AddWithValue("@at", createdAt?.ToUnixTimeMilliseconds() ?? at);
+                cmd.Parameters.AddWithValue("@id", snapshot);
+                cmd.ExecuteNonQuery();
+            }
+            var store = new SnapshotStore(_db.GetConnection());
+            store.SetBranchPointer(store.EnsureBranch(store.EnsureRepository(Repo, at), "main", true, at), snapshot, at);
+            _indexed = commit;
+        }
+
+        public void SetStatus(string status)
+        {
+            using var cmd = _db.GetConnection().CreateCommand();
+            cmd.CommandText = "UPDATE snapshots SET status = @s WHERE id = (SELECT snapshot_id FROM branches);";
+            cmd.Parameters.AddWithValue("@s", status);
+            cmd.ExecuteNonQuery();
+            _indexed = null;
+        }
+
+        public void Observe(string? head, bool noSupportedCode = false) => Tracker.Record(Repo, _indexed, head, noSupportedCode);
+
+        public DefaultBranchFreshness? Find() => Tracker.Evaluate(_db.GetConnection()).SingleOrDefault();
+
+        public double Lag()
+        {
+            var found = Find();
+            Assert.IsNotNull(found);
+            Assert.IsFalse(found.Unknown);
+            return found.LagSeconds;
+        }
+
+        public void Dispose() => SqliteTestDatabase.Delete(_dbPath, _db);
+    }
+
     private sealed class FakeResolver : IRemoteDefaultBranchResolver, IRemoteBranchHeadResolver
     {
         public RemoteBranchHeadObservation? ObserveBranchHead(
