@@ -471,6 +471,7 @@ public sealed partial class SnapshotService
                         claimed = false;
                         continue;
                     }
+                    RecordDefaultHeadRead(marker, head);
                     var request = new EnsureSnapshotRequest
                     {
                         RepositoryRemoteUrl = marker.RepositoryUrl,
@@ -514,6 +515,7 @@ public sealed partial class SnapshotService
                             claimed = false;
                             continue;
                         }
+                        RecordDefaultHeadRead(marker, observation.Head);
                         var ownsDefault = string.Equals(observation.DefaultBranch, marker.Branch, StringComparison.Ordinal);
                         if (!string.Equals(observation.Head, head, StringComparison.OrdinalIgnoreCase))
                         {
@@ -813,6 +815,13 @@ public sealed partial class SnapshotService
             pointerMove.IsAncestor is null ? "ancestry_unknown" : "rewind",
             pointerMove.Detail,
             previousHead);
+    }
+
+    // Feeds the freshness signal with the head this turn read, when the branch is the catalog's default.
+    private void RecordDefaultHeadRead(PendingRefresh marker, string head)
+    {
+        if (new SnapshotStore(_conn).GetBranch(marker.RepositoryId, marker.Branch) is { IsDefault: true })
+            _freshness.RecordProductionHead(marker.RepositoryUrl, head);
     }
 
     private bool RepairTargetIsSelected(PendingRefresh marker, string head, long targetId, out long snapshotId)

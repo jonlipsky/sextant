@@ -167,6 +167,7 @@ public sealed partial class SnapshotService
             IReadOnlyList<DefaultBranchHead> heads;
             using (var conn = OpenReadConnection())
                 heads = new SnapshotStore(conn).ListDefaultBranchHeads();
+            _freshness.Retain(heads.Select(h => h.RepositoryRemoteUrl));
             if (heads.Count == 0)
                 return;
             using var pass = CancellationTokenSource.CreateLinkedTokenSource(lifetime);

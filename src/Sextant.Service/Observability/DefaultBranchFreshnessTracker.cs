@@ -5,29 +5,55 @@ using Sextant.Store;
 namespace Sextant.Service.Observability;
 
 /// <summary>
-/// Index freshness of each tracked default branch (issue #355): how long the indexed head has differed from the remote
-/// head. The remote head comes from <see cref="Record"/>, which the service's freshness observer calls once per
-/// observation interval; the indexed head and the lag are computed at every collection, so a finished index reads 0
-/// at once and a lagging one grows with the clock between observations.
+/// Index freshness of each tracked default branch (issue #355): the time since the indexed commit was first observed not
+/// to be the remote head any more, 0 while it is the head. Heads come from <see cref="Record"/>, which the service's
+/// freshness observer calls once per observation interval, and from <see cref="RecordProductionHead"/>, the reads a
+/// production makes itself. The lag is computed at every collection, so publishing a newer commit lowers it at once and a
+/// branch that is not indexed grows with the clock. It is a property of the indexed commit, not of the branch: a branch
+/// that moves faster than it can be built never matches its remote, yet its lag stays under about two builds.
+/// <para>
+/// Each repository remembers its last <see cref="MaxRememberedHeads"/> heads and when each was superseded. A commit that
+/// becomes the head again (a rewind, a revert of a force push) is current again. An indexed commit no read ever saw as
+/// the head (pushed and replaced between two reads, or indexed by an explicit request) counts from the later of its
+/// snapshot's creation and the first read of this process: every read since then saw another head, so a stuck branch is
+/// never understated from there on, and nothing carries over from the commit indexed before it.
+/// </para>
 /// <para>
 /// A repository whose remote could not be read on its last observation, or has not been read for
 /// <c>staleAfter</c>, is reported <see cref="DefaultBranchFreshness.Unknown"/>, never as 0. A repository with no
-/// observation yet is absent until the first pass. A branch whose pointer has no usable complete snapshot is observed
-/// like any other (its indexed head is null, so it lags). A repository whose current remote head was evaluated and
-/// holds no supported code is not reported: it can never catch up. That fact is resolved once per observation by the
-/// observer (<paramref name="noSupportedCode"/>), never per collection. Resolution of the lag is the observation interval.
+/// observation yet is absent until the first pass. A branch whose pointer has no usable complete snapshot lags from when
+/// its last indexed commit was superseded, or else from when the snapshot was first seen missing. A repository whose
+/// current remote head was evaluated and holds no supported code is not reported: it can never catch up. Such a head does
+/// not supersede anything either. That fact is resolved once per observation by the observer, never per collection.
+/// Resolution of the lag is the observation interval.
 /// </para>
 /// </summary>
 public sealed class DefaultBranchFreshnessTracker(TimeProvider time, TimeSpan staleAfter)
 {
-    private sealed class State
+    // One remembered head. SupersededMs is null while it is the remote head (or was followed only by heads that hold no
+    // supported code); SupersededBy is the head whose observation set it.
+    private sealed class Head
     {
+        public long? SupersededMs;
+        public string? SupersededBy;
+    }
+
+    // One catalog repository row, so two spellings that share a label or a grant key never mix their indexed commits.
+    private sealed class State(string repositoryKey)
+    {
+        public readonly string RepositoryKey = repositoryKey;
+        public readonly Dictionary<string, Head> Heads = new(StringComparer.OrdinalIgnoreCase);
         public string? RemoteHead;
+        public string? LastIndexed;
+        public long FirstReadMs;
         public long LastSuccessMs;
+        public long? UnindexedSinceMs;
         public bool LastFailed;
         public bool NoSupportedCode;
-        public long? DifferingSinceMs;
     }
+
+    /// <summary>How many heads one repository remembers; the current and the last indexed one are never dropped.</summary>
+    internal const int MaxRememberedHeads = 512;
 
     /// <summary>The longest repository label a metric carries.</summary>
     public const int MaxLabelLength = 256;
@@ -67,12 +93,11 @@ public sealed class DefaultBranchFreshnessTracker(TimeProvider time, TimeSpan st
     /// </summary>
     public void Record(string repositoryUrl, string? indexedHead, string? remoteHead, bool noSupportedCode = false)
     {
-        var key = LabelOf(repositoryUrl);
         var now = time.GetUtcNow().ToUnixTimeMilliseconds();
         lock (_gate)
         {
-            if (!_states.TryGetValue(key, out var state))
-                _states[key] = state = new State();
+            if (!_states.TryGetValue(repositoryUrl, out var state))
+                _states[repositoryUrl] = state = new State(RepositoryGrantKey.Of(repositoryUrl));
             if (remoteHead is null)
             {
                 state.LastFailed = true;
@@ -80,20 +105,100 @@ public sealed class DefaultBranchFreshnessTracker(TimeProvider time, TimeSpan st
             }
             state.LastFailed = false;
             state.LastSuccessMs = now;
-            state.RemoteHead = remoteHead;
+            state.LastIndexed = indexedHead ?? state.LastIndexed;
+            ObserveHead(state, remoteHead, now);
             state.NoSupportedCode = noSupportedCode;
-            if (SameCommit(indexedHead, remoteHead))
-                state.DifferingSinceMs = null;
-            else
-                state.DifferingSinceMs ??= now;
+            if (!noSupportedCode)
+            {
+                if (indexedHead is null)
+                    MarkUnindexed(state, now);
+                return;
+            }
+
+            // Nothing can be indexed at this head, so it does not make the indexed commit stale: the clock starts at the
+            // next head that can be.
+            state.UnindexedSinceMs = null;
+            foreach (var head in state.Heads.Values.Where(h => SameCommit(h.SupersededBy, remoteHead)))
+                (head.SupersededMs, head.SupersededBy) = (null, null);
+            if (indexedHead is not null)
+                state.Heads.TryAdd(indexedHead, new Head());
         }
     }
 
     /// <summary>
+    /// Records a default-branch head that a production read from the remote itself, so a commit pushed and replaced
+    /// between two observations is still known as a former head. It never decides <c>unknown</c>, and does nothing for a
+    /// repository the observer has not visited.
+    /// </summary>
+    public void RecordProductionHead(string repositoryUrl, string remoteHead)
+    {
+        var key = RepositoryGrantKey.Of(repositoryUrl);
+        var now = time.GetUtcNow().ToUnixTimeMilliseconds();
+        lock (_gate)
+        {
+            foreach (var state in _states.Values.Where(s => string.Equals(s.RepositoryKey, key, StringComparison.Ordinal)))
+                ObserveHead(state, remoteHead, now);
+        }
+    }
+
+    /// <summary>Forgets every repository that is not in <paramref name="repositoryUrls"/> (it left the catalog).</summary>
+    public void Retain(IEnumerable<string> repositoryUrls)
+    {
+        var kept = repositoryUrls.ToHashSet(StringComparer.Ordinal);
+        lock (_gate)
+        {
+            foreach (var url in _states.Keys.Where(url => !kept.Contains(url)).ToList())
+                _states.Remove(url);
+        }
+    }
+
+    internal int RememberedHeads(string repositoryUrl)
+    {
+        lock (_gate)
+            return _states.TryGetValue(repositoryUrl, out var state) ? state.Heads.Count : 0;
+    }
+
+    private static void ObserveHead(State state, string remoteHead, long now)
+    {
+        if (state.RemoteHead is null)
+            state.FirstReadMs = now;
+        if (!SameCommit(state.RemoteHead, remoteHead))
+            state.NoSupportedCode = false;
+        state.RemoteHead = remoteHead;
+        foreach (var (commit, head) in state.Heads)
+            if (head.SupersededMs is null && !SameCommit(commit, remoteHead))
+                (head.SupersededMs, head.SupersededBy) = (now, remoteHead);
+        state.Heads[remoteHead] = new Head();
+        while (state.Heads.Count > MaxRememberedHeads)
+            state.Heads.Remove(state.Heads
+                .Where(h => !SameCommit(h.Key, remoteHead) && !SameCommit(h.Key, state.LastIndexed))
+                .MinBy(h => h.Value.SupersededMs ?? long.MaxValue).Key);
+    }
+
+    private static long MarkUnindexed(State state, long now) =>
+        state.UnindexedSinceMs ??= state.LastIndexed is { } last && state.Heads.TryGetValue(last, out var head)
+            ? head.SupersededMs ?? now : now;
+
+    // When the indexed commit stopped being the remote head; the caller knows it is not the head now.
+    private static long BehindSince(State state, DefaultBranchHead indexed, long now)
+    {
+        if (indexed.CommitSha is not { } commit)
+            return MarkUnindexed(state, now);
+        state.UnindexedSinceMs = null;
+        state.LastIndexed = commit;
+        if (!state.Heads.TryGetValue(commit, out var head))
+            state.Heads[commit] = head = new Head
+            {
+                SupersededMs = Math.Max(state.FirstReadMs, Math.Min(indexed.SnapshotCreatedAt ?? now, now))
+            };
+        return head.SupersededMs ??= now;
+    }
+
+    /// <summary>
     /// The freshness of every tracked default branch that has been observed, ordered by repository, one entry per
-    /// label. Rows that share a label (spellings of one repository) keep the larger lag; unknown wins only when no row
-    /// has a lag. <paramref name="visibleRepositoryKeys"/> restricts the result to repositories whose
-    /// <see cref="RepositoryGrantKey"/> is in the set (a caller's grants); null means every repository.
+    /// label. Rows that share a label (spellings of one repository) are measured separately and keep the larger lag;
+    /// unknown wins only when no row has a lag. <paramref name="visibleRepositoryKeys"/> restricts the result to
+    /// repositories whose <see cref="RepositoryGrantKey"/> is in the set (a caller's grants); null means every repository.
     /// </summary>
     public IReadOnlyList<DefaultBranchFreshness> Evaluate(
         SqliteConnection connection, IReadOnlySet<string>? visibleRepositoryKeys = null)
@@ -107,40 +212,32 @@ public sealed class DefaultBranchFreshnessTracker(TimeProvider time, TimeSpan st
         var result = new List<DefaultBranchFreshness>();
         foreach (var head in heads)
         {
-            var key = LabelOf(head.RepositoryRemoteUrl);
-            bool unknown, noCode;
-            string? remoteHead;
-            long? since;
+            var label = LabelOf(head.RepositoryRemoteUrl);
             lock (_gate)
             {
-                if (!_states.TryGetValue(key, out var state))
+                if (!_states.TryGetValue(head.RepositoryRemoteUrl, out var state))
                     continue;
-                if (state.RemoteHead is { } seen && !state.LastFailed && SameCommit(head.CommitSha, seen))
-                    state.DifferingSinceMs = null;
-                else if (state.RemoteHead is not null && !state.LastFailed)
-                    state.DifferingSinceMs ??= now;
-                remoteHead = state.RemoteHead;
-                since = state.DifferingSinceMs;
-                noCode = state.NoSupportedCode;
                 var stale = now - state.LastSuccessMs > staleAfter.TotalMilliseconds;
-                unknown = state.LastFailed || remoteHead is null || stale;
-                if (noCode && !stale && !SameCommit(head.CommitSha, remoteHead))
+                var behind = !SameCommit(head.CommitSha, state.RemoteHead);
+                if (state.NoSupportedCode && !stale && behind)
                     continue;
+                if (state.LastFailed || state.RemoteHead is null || stale)
+                {
+                    result.Add(new DefaultBranchFreshness { Repository = label, Unknown = true });
+                    continue;
+                }
+                if (!behind)
+                {
+                    state.UnindexedSinceMs = null;
+                    state.LastIndexed = head.CommitSha;
+                }
+                result.Add(new DefaultBranchFreshness
+                {
+                    Repository = label,
+                    BehindRemote = behind,
+                    LagSeconds = behind ? Math.Max(0, (now - BehindSince(state, head, now)) / 1000.0) : 0
+                });
             }
-
-            if (unknown)
-            {
-                result.Add(new DefaultBranchFreshness { Repository = key, Unknown = true });
-                continue;
-            }
-            var behind = !SameCommit(head.CommitSha, remoteHead!);
-            result.Add(new DefaultBranchFreshness
-            {
-                Repository = key,
-                BehindRemote = behind,
-                LagSeconds = !behind ? 0
-                    : since is long s ? Math.Max(0, (now - s) / 1000.0) : 0
-            });
         }
         return result
             .GroupBy(f => f.Repository, StringComparer.Ordinal)

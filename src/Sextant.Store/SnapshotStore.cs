@@ -108,8 +108,10 @@ public sealed record IdleBranchCandidate(
 /// <summary>
 /// A consumer repository's default branch and the commit its complete snapshot indexed (issue #355); the commit is null
 /// when the pointer has no usable complete snapshot (unset, failed, superseded or reclaimed).
+/// <paramref name="SnapshotCreatedAt"/> is when that snapshot's production created it (Unix milliseconds), null with the commit.
 /// </summary>
-public sealed record DefaultBranchHead(long RepositoryId, string RepositoryRemoteUrl, string Branch, string? CommitSha);
+public sealed record DefaultBranchHead(
+    long RepositoryId, string RepositoryRemoteUrl, string Branch, string? CommitSha, long? SnapshotCreatedAt);
 
 /// <summary>
 /// Reads and writes the Phase-9 immutable-snapshot tables (<c>repositories</c>, <c>commits</c>,
@@ -1235,7 +1237,8 @@ public sealed class SnapshotStore(SqliteConnection connection)
     {
         using var cmd = connection.CreateCommand();
         cmd.CommandText = """
-            SELECT r.id, r.remote_url, b.name, CASE WHEN s.status = @complete THEN c.commit_sha END
+            SELECT r.id, r.remote_url, b.name, CASE WHEN s.status = @complete THEN c.commit_sha END,
+                   CASE WHEN s.status = @complete THEN s.created_at END
             FROM branches b
             JOIN repositories r ON r.id = b.repository_id
             LEFT JOIN snapshots s ON s.id = b.snapshot_id
@@ -1249,7 +1252,8 @@ public sealed class SnapshotStore(SqliteConnection connection)
         var result = new List<DefaultBranchHead>();
         while (reader.Read())
             result.Add(new DefaultBranchHead(
-                reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
+                reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetInt64(4)));
         return result;
     }
 
