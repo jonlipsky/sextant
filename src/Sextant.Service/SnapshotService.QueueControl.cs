@@ -108,7 +108,8 @@ public sealed partial class SnapshotService
                             }) ? "expedited" : "normal")
                         : null,
                     Attempts = intent.Attempts,
-                    LastError = intent.LastError
+                    LastError = intent.LastError,
+                    NextAttemptAt = intent.State == "pending" ? intent.NextAttemptAt : null
                 });
             }
 

@@ -1578,6 +1578,17 @@ public sealed partial class SnapshotService : IDisposable
                     || !TerminalResultUsable(terminal, hash, new SnapshotStore(_conn), new SnapshotJobStore(_conn)))
                     throw new InvalidOperationException("An unadmitted remote ensure cannot attach a snapshot or produce.");
             }
+            // Issue #489: inside the branch's minimum index interval the ensure is handed to the refresh behind it, which
+            // waits and then indexes the newest head; this caller gets `coalesced` now instead of waiting it out.
+            if (ensureIntent is not null
+                && ReadCatalog(conn => new BranchIntentStore(conn).Get(ensureIntent.Id)) is { } unstarted
+                && TryDeferForIndexInterval(unstarted, request.RepositoryRemoteUrl, hash, claimTurn: null) is { } deferral
+                && ReadCatalog(conn => new BranchIntentStore(conn).Get(ensureIntent.Id)) is { } handedOver)
+                return CoalescedEnsureResult(handedOver, hash) with
+                {
+                    Reason = $"{BranchIntentStore.IndexIntervalReason}: coalesced by admission {deferral.AdmissionId}, " +
+                             $"which indexes the branch at {DateTimeOffset.FromUnixTimeMilliseconds(deferral.DueAt):u}"
+                };
             var (job, existed, attached) = TryAttachTerminal(request, hash);
             if (attached is not null)
             {
@@ -1850,7 +1861,8 @@ public sealed partial class SnapshotService : IDisposable
         if (SnapshotJobStatus.IsSettled(current.Status))
             jobs.Requeue(jobId);
 
-        if (!jobs.MarkRunning(jobId, _lease.OwnerToken, queuedSequence))
+        if (!jobs.MarkRunning(jobId, _lease.OwnerToken, queuedSequence,
+                _timeProvider.GetUtcNow().ToUnixTimeMilliseconds()))
             return CancelledQueuedEnsureResult(hash, null);
 
         _metrics.RecordProductionQueueWait(request.RepositoryRemoteUrl, admissionSequence, refreshAdmittedAt,
@@ -2977,6 +2989,8 @@ public sealed partial class SnapshotService : IDisposable
                                 "superseded_by_retire", false);
                             CancelWorkLocked(conn, filter, principal);
                         }
+                        // Issue #489: work it did not cancel must run first (rule 3), so that work stops waiting now.
+                        EndIndexInterval(conn, repositoryId, request.Branch, now);
                         // Live before it commits, so the rescan never starts a second executor for it (issue #273, B1).
                         lock (_inFlightLock)
                             _liveIntentRuns.Add(admitted.Id);

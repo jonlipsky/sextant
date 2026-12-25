@@ -61,7 +61,9 @@ new ensure or refresh admissions may coalesce only the contiguous tail of pendin
 `branch_update: advance` ensures. Claimed/retrying work, pinned or suppressed ensures, and retire/delete intents stop
 the scan. Replaced admissions report `coalesced` and their replacing admission id; their durable ensure row or refresh
 marker is removed. A failing intent retries on its own due time (no periodic sweep) and expires after the
-queued-ensure max age with no effect. Durable intents resume in FIFO order after a restart; see `docs/service.md`.
+queued-ensure max age with no effect. The optional minimum index interval (#489,
+`SnapshotService.IndexInterval.cs`) holds back only the newest refresh at the branch tail, through its `next_attempt_at`
+with `last_error = 'index_interval'`: it is a wait, not a retry, so it stays replaceable. Durable intents resume in FIFO order after a restart; see `docs/service.md`.
 Requests queued before the upgrade are cleared by `035` (pushes are redelivered and callers retry). Replay uses the
 service's current remote-head/locate configuration and stores no mode discriminator.
 Issue `447/448` has one cancellation core for `branch_intents`, `queued_ensures`, `snapshot_jobs` and

@@ -144,6 +144,7 @@ control token (or the explicit dev opt-out below) to start.
 | `SEXTANT_SERVICE_ANCESTRY_BUILD_TIMEOUT_SECONDS` | Independent deadline for background ancestry graph work, in seconds (1–3600). Invalid values **fail startup** | `900` |
 | `SEXTANT_SERVICE_EXPEDITED_STREAK_LIMIT` | Maximum consecutive default-branch writer turns while a feature-branch turn waits, then one feature turn is granted. Range 1–1000; invalid values **fail startup** | `8` |
 | `SEXTANT_SERVICE_REPOSITORY_QUEUE_PRIORITIES` | JSON object mapping repository URLs to integer priorities, for example `{"https://github.com/elevenworks/monorepo":10}`. Higher values go first among eligible default-branch repositories. Unlisted repositories have priority zero. | `{}` |
+| `SEXTANT_SERVICE_REPOSITORY_INDEX_INTERVAL_MINUTES` | JSON object mapping repository URLs to the minimum whole minutes between two production starts of one branch, for example `{"https://github.com/elevenworks/TextEditor":90}` (issue #489; see [Minimum index interval](#minimum-index-interval-issue-489)). URLs are matched like `REPOSITORY_QUEUE_PRIORITIES`. `0` or an unlisted repository has no interval; a value above `1440` is clamped to `1440`, and the effective interval is never more than half of `QUEUED_ENSURE_MAX_AGE_HOURS`. An invalid entry, or an invalid value as a whole, is ignored with a startup warning and never stops the service | `{}` |
 | `SEXTANT_SERVICE_BUILD_GENERATOR_PROJECTS` | Build a source generator that a project references as a PROJECT (`OutputItemType="Analyzer"`) from the loaded workspace and run it in the service process, so the code it generates binds (issue #352; see [Operator-visible limits](#operator-visible-limits) and the trust note in `docs/runbooks.md`). `false` builds nothing and leaves such a generator unresolved. An unparseable value **fails startup** | `true` |
 | `SEXTANT_SERVICE_PACKAGE_SOURCE_CREDENTIALS` | **Secret.** Credentials for private package source hosts, `host[:port]=username:password` entries separated by `;` (the password may contain `:` but not `;`). The restore hands each one to NuGet only for an `https` request to exactly that host and port (443 when no port is given), through the service's own credential provider plugin; a repository's `nuget.config` cannot redirect it (see [Private package feeds](#private-package-feeds-issue-231)). Not part of the snapshot identity. A malformed value **fails startup** | unset |
 
@@ -1772,7 +1773,8 @@ decision; an admitted write itself never gives up.
   ensures with `branch_update: advance` (the default) that do not pin a custom identity via `tree_sha`, `config_hash`,
   `rebuild_generation` or `branch_head_sequence`. `branch_update: none` ensures are not replaceable. A claimed or
   retrying intent, a non-replaceable ensure, or a retirement/deletion stops the scan, so replacements never cross
-  those requests. The queue keeps at most the running request plus the newest pending ensure and its own following
+  those requests. A refresh that only waits for the [minimum index interval](#minimum-index-interval-issue-489) is not
+  retrying and stays replaceable. The queue keeps at most the running request plus the newest pending ensure and its own following
   refresh. Every replaced intent is settled as `coalesced` and records the replacing request's `admission_id`; its
   `queued_ensures` row or pending-refresh marker is removed in the same transaction. The replaced ensure's job status
   and refresh-admission status expose `replaced_by_admission_id`, so restart replay cannot restore replaced work.
@@ -1915,6 +1917,38 @@ progress) and reads the latest head on its next turn, leaving that catch-up work
 can use the worker. A pointer that references anything but a published complete snapshot fails closed: no early
 publish. A rewind, force-push, or unknown ancestry does not authorize this
 early pointer advance. A `remote_head_changed` retry is never immediate.
+
+#### Minimum index interval (issue #489)
+
+A repository with frequent pushes can be indexed almost back to back. `SEXTANT_SERVICE_REPOSITORY_INDEX_INTERVAL_MINUTES`
+sets a minimum time between two production starts of the same branch, for each branch of the listed repositories. It is
+off by default and needs a remote-head resolver (clone mode). The trade-off is that answers for such a branch can lag its
+head by the interval plus one build.
+
+- **What waits.** Refreshes, and unpinned `branch_update: advance` ensures, when they are about to start a worker run.
+  An already-built commit is attached at once. The check runs on the request's writer turn, so until then a new request
+  reports plain `queued`.
+- **What never waits.** A branch with no published snapshot, a pinned ensure (`tree_sha`, `config_hash`,
+  `rebuild_generation` or `branch_head_sequence`), `branch_update: none`, a retirement, an upstream deletion, and every
+  other branch and repository.
+- **From when.** The start of the branch's last production that published a snapshot (`snapshot_jobs.started_at` of a
+  `complete` or `partial` job), pinned ones included. A failed or cancelled production starts no interval: its commit is
+  retried on the ordinary backoff (30 seconds doubling to one hour, up to `REFRESH_MAX_ATTEMPTS`), so a retry is not held
+  for the interval and cannot loop either. A later push after a failure is built at once, as without the setting.
+- **One waiting request.** Only the newest refresh at the branch tail waits. An ensure is handed to the refresh admitted
+  behind it: it ends `coalesced` with that refresh's id in `replaced_by_admission_id` and a `reason` starting with
+  `index_interval`, so a blocking caller is answered instead of held. Pushes that arrive during the wait replace the
+  waiting refresh as usual. At the due time the refresh reads the remote head and indexes that.
+- **The due time is fixed.** It is the refresh's durable `next_attempt_at`, so it survives a restart. A request that
+  replaces a waiting refresh inherits it, so neither a steady stream of pushes nor a pinned production postpones it. At
+  startup a removed or shortened setting takes effect immediately.
+- **Status.** `GET /control/refresh-status/{admission_id}` reports `queued` with `attempts: 0`, `next_attempt_at` (the due
+  time) and `last_error: "index_interval"`; `GET /control/queue` shows the same fields. The log line is
+  `branch_index_deferred`. The production queue-wait metric does not count the wait.
+- **Retirements and deletions.** One that is allowed to cancel earlier work cancels the waiting refresh and applies. One
+  that is not (for example an `expected_head_commit` mismatch) must stay behind that refresh (rule 3), so the refresh
+  stops waiting and runs at once.
+- **Expiry.** The interval is capped at half of `QUEUED_ENSURE_MAX_AGE_HOURS`, so waiting never expires a request.
 
 A selected rebuild of the verified head remains selected rather than reverting to its original identity.
 

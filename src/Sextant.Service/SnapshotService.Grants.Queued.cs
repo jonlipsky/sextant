@@ -70,7 +70,7 @@ public sealed partial class SnapshotService
     // The branch intent an ensure admission resolved to (issue #273, D2): its own queued sequence, or the sequence of the
     // identical earlier ensure it shares, with that intent's public admission id.
     private readonly record struct EnsureAdmissionOutcome(
-        long Seq, string? AdmissionId, IReadOnlyList<string>? CoalescedKinds = null, bool HasDurableRow = true)
+        long Seq, string? AdmissionId, IReadOnlyList<BranchIntent>? Coalesced = null, bool HasDurableRow = true)
     {
         public bool SharedWith(long seq) => Seq != seq;
     }
@@ -90,7 +90,7 @@ public sealed partial class SnapshotService
             var outcome = GrantWrite(conn =>
             {
                 var convergence = NeedsBranchConvergence(request);
-                var coalescedKinds = new List<string>();
+                IReadOnlyList<BranchIntent> coalesced = [];
                 // The share decision is made here, once, for a live request: a share admits nothing. Replay already has
                 // its durable intent and must not coalesce older work as though it were a new admission.
                 if (convergence && shareWithSeq is long target && target != seq && (shareLive?.Invoke() ?? true))
@@ -134,19 +134,16 @@ public sealed partial class SnapshotService
                         JsonSerializer.Serialize(request, ServiceJson.Options), admittedAt);
                     admitted = ensureIntent.AdmissionId;
                     if (isNewIntent)
-                    {
-                        var replaced = CoalesceReplaceableTail(conn, ensureIntent, admitted!, admittedAt);
-                        coalescedKinds.AddRange(replaced.Select(intent => intent.Kind));
-                    }
+                        coalesced = CoalesceReplaceableTail(conn, ensureIntent, admitted!, admittedAt);
                     AdmitFollowingRefresh(conn, ensureIntent);
+                    CarryIndexInterval(conn, coalesced, intents.Get(ensureIntent.Id)?.FollowingRefreshId);
                 }
                 onAdmitted?.Invoke();
-                return new EnsureAdmissionOutcome(seq, admitted, coalescedKinds);
+                return new EnsureAdmissionOutcome(seq, admitted, coalesced);
             }, synchronizeQueuedMetrics: true);
             if (outcome.SharedWith(seq))
                 return outcome;
-            foreach (var kind in outcome.CoalescedKinds ?? [])
-                _metrics.RecordBranchIntentCoalesced(kind);
+            AfterIntentsCoalesced(outcome.Coalesced ?? []);
             if (NeedsBranchConvergence(request))
                 WakeBranchIntentForQueuedEnsure(seq);
             ProgressForTesting?.Invoke();
@@ -245,13 +242,13 @@ public sealed partial class SnapshotService
                 return null;
 
             SettleCoalescedIntents(conn, replaced, replacement);
+            CarryIndexInterval(conn, replaced, successor.FollowingRefreshId);
             return new CoalescedIntentBatch(replacedCurrent, replaced);
         }, synchronizeQueuedMetrics: true);
 
         if (outcome is null)
             return null;
-        foreach (var intent in outcome.Replaced)
-            _metrics.RecordBranchIntentCoalesced(intent.Kind);
+        AfterIntentsCoalesced(outcome.Replaced);
         WakeBranchIntent(outcome.Intent.RepositoryId, outcome.Intent.Branch);
         SchedulePendingRefreshes();
         return outcome.Intent;

@@ -19,7 +19,15 @@ public sealed record BranchIntent(
     long? NextAttemptAt = null,
     string? LastError = null,
     long? FollowingRefreshId = null,
-    string? ReplacedByAdmissionId = null);
+    string? ReplacedByAdmissionId = null)
+{
+    /// <summary>
+    /// Whether this unsettled intent was held back by the branch's minimum index interval (issue #489). It stays true
+    /// once its due time has passed, until the intent runs. It is a wait, not a retry.
+    /// </summary>
+    public bool IsIntervalDeferred =>
+        State == "pending" && NextAttemptAt is not null && LastError == BranchIntentStore.IndexIntervalReason;
+}
 
 /// <summary>
 /// Persists each branch's intent queue within the caller's transaction (issue #273, rule 3). The queue is a FIFO in
@@ -28,6 +36,9 @@ public sealed record BranchIntent(
 /// </summary>
 public sealed class BranchIntentStore(SqliteConnection connection)
 {
+    /// <summary>The <c>last_error</c> of work held back by the minimum index interval (issue #489).</summary>
+    public const string IndexIntervalReason = "index_interval";
+
     public BranchIntent Admit(
         long repositoryId,
         string branch,
@@ -268,11 +279,15 @@ public sealed class BranchIntentStore(SqliteConnection connection)
         return successor;
     }
 
-    private static bool IsReplaceable(BranchIntent intent, Func<BranchIntent, bool> canReplace) =>
+    /// <summary>
+    /// Whether a newer admission may replace the intent: pending, unclaimed and not retrying. An intent that only waits
+    /// for the minimum index interval has not failed, so it stays replaceable.
+    /// </summary>
+    public static bool IsReplaceable(BranchIntent intent, Func<BranchIntent, bool> canReplace) =>
         intent.State == "pending"
         && intent.ClaimedByTurn is null
         && intent.Attempts == 0
-        && intent.NextAttemptAt is null
+        && (intent.NextAttemptAt is null || intent.IsIntervalDeferred)
         && intent.Kind is not ("retire" or "delete")
         && canReplace(intent);
 
@@ -386,6 +401,45 @@ public sealed class BranchIntentStore(SqliteConnection connection)
         command.Parameters.AddWithValue("@id", id);
         command.Parameters.AddWithValue("@next", nextAttemptAt);
         command.Parameters.AddWithValue("@error", error);
+        return command.ExecuteNonQuery() == 1;
+    }
+
+    /// <summary>The unsettled intents admitted after <paramref name="intentId"/> on its branch, in queue order.</summary>
+    public IReadOnlyList<BranchIntent> ListUnsettledAfter(long repositoryId, string branch, long intentId)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = SelectColumns + "\n" + """
+            WHERE repository_id = @repository AND branch = @branch AND state <> 'settled' AND id > @id
+            ORDER BY id;
+            """;
+        command.Parameters.AddWithValue("@repository", repositoryId);
+        command.Parameters.AddWithValue("@branch", branch);
+        command.Parameters.AddWithValue("@id", intentId);
+        using var reader = command.ExecuteReader();
+        var result = new List<BranchIntent>();
+        while (reader.Read())
+            result.Add(Read(reader));
+        return result;
+    }
+
+    /// <summary>
+    /// Issue #489: holds a refresh back until <paramref name="dueAt"/>, returning the claim of <paramref name="turnId"/>
+    /// when it has one. It is not an attempt, and earlier attempts are cleared: work is only held back after its branch
+    /// has published, so the failures they counted are over.
+    /// </summary>
+    public bool DeferForIndexInterval(long id, string? turnId, long dueAt)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE branch_intents
+            SET state = 'pending', claimed_by_turn = NULL, attempts = 0, next_attempt_at = @due, last_error = @reason
+            WHERE id = @id AND kind = 'refresh'
+              AND (state = 'pending' OR (state = 'claimed' AND claimed_by_turn = @turn));
+            """;
+        command.Parameters.AddWithValue("@id", id);
+        command.Parameters.AddWithValue("@turn", (object?)turnId ?? DBNull.Value);
+        command.Parameters.AddWithValue("@due", dueAt);
+        command.Parameters.AddWithValue("@reason", IndexIntervalReason);
         return command.ExecuteNonQuery() == 1;
     }
 

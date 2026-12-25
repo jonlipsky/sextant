@@ -118,7 +118,7 @@ public sealed partial class SnapshotService
             var repositoryId = snapshots.GetRepositoryId(request.RepositoryRemoteUrl)
                 ?? snapshots.EnsureRepository(request.RepositoryRemoteUrl, now);
 
-            var (admitted, created, coalescedKinds) =
+            var (admitted, created, coalesced) =
                 AdmitRefreshIntent(conn, repositoryId, request.BranchName!, candidateId, now);
             PruneSettledRefreshState(conn);
             var detail = principal.Detail(
@@ -127,11 +127,10 @@ public sealed partial class SnapshotService
             new AuditLogStore(conn).Append(
                 AuditAction.Ensure, created ? AuditOutcome.Accepted : AuditOutcome.Coalesced,
                 actor: principal.Actor, repositoryScope: request.RepositoryRemoteUrl, detail: detail);
-            return (admitted, created, coalescedKinds);
+            return (admitted, created, coalesced);
         }, CancellationToken.None).ConfigureAwait(false);
 
-        foreach (var kind in marker.coalescedKinds)
-            _metrics.RecordBranchIntentCoalesced(kind);
+        AfterIntentsCoalesced(marker.coalesced);
         if (ReadCatalog(conn => new BranchIntentStore(conn).GetByAdmissionId(marker.admitted.AdmissionId)) is { } admittedIntent)
             WakeBranchIntent(admittedIntent.RepositoryId, admittedIntent.Branch);
         AfterRefreshAdmissionCommit?.Invoke();
@@ -173,6 +172,7 @@ public sealed partial class SnapshotService
         try
         {
             GrantWrite(conn => PruneSettledRefreshState(conn));
+            GrantWrite(ApplyIndexIntervalSettings);
         }
         catch (Exception ex) when (ex is not (ObjectDisposedException or OperationCanceledException))
         {
@@ -295,6 +295,21 @@ public sealed partial class SnapshotService
                             _refreshRetryWakeups.Remove(admissionId);
                         }
                         return cancelled;
+                    }
+                    // Issue #489: a refresh waiting out the index interval can be replaced while its turn sleeps.
+                    if (ReadCatalog(conn => new BranchIntentStore(conn).GetByAdmissionId(admissionId))
+                        is { State: "settled", Outcome: "coalesced" } replaced)
+                    {
+                        var coalesced = new EnsureSnapshotResult
+                        {
+                            Status = SnapshotJobStatus.Coalesced,
+                            AdmissionId = admissionId,
+                            ReplacedByAdmissionId = replaced.ReplacedByAdmissionId
+                        };
+                        completion.TrySetResult(coalesced);
+                        lock (_inFlightLock)
+                            _refreshCompletions.Remove(admissionId);
+                        return coalesced;
                     }
                     var finished = ReadCatalog(conn => new PendingRefreshStore(conn).GetCompleted(admissionId))
                         ?? throw new InvalidOperationException($"Pending refresh marker {admissionId} disappeared before completion.");
@@ -464,7 +479,14 @@ public sealed partial class SnapshotService
                         BranchUpdate = BranchUpdateMode.None
                     };
                     request = PinEnsureRepositorySpelling(request).Request;
-                    var result = await ProduceOrAttachRefreshAsync(request, marker).ConfigureAwait(false);
+                    var outcome = await ProduceOrAttachRefreshAsync(request, marker, claimTurn).ConfigureAwait(false);
+                    if (outcome is not { } result)
+                    {
+                        // Issue #489: held back (or handed to a newer refresh) with its claim already returned.
+                        defaultTurn.UnusedReason = BranchIntentStore.IndexIntervalReason;
+                        claimed = false;
+                        continue;
+                    }
                     defaultTurn.UnusedReason = result.Attached ? $"attached_{result.Status}" : result.Status;
                     if (result.Status is SnapshotJobStatus.Complete or SnapshotJobStatus.Partial)
                     {
@@ -687,14 +709,15 @@ public sealed partial class SnapshotService
 
     // Admits a refresh with its own public admission id, replacing eligible pending work at the branch tail. Caller owns
     // the transaction.
-    private (PendingRefresh Marker, bool Created, IReadOnlyList<string> CoalescedKinds) AdmitRefreshIntent(
+    private (PendingRefresh Marker, bool Created, IReadOnlyList<BranchIntent> Coalesced) AdmitRefreshIntent(
         SqliteConnection conn, long repositoryId, string branch, string candidateId, long now)
     {
         var intent = new BranchIntentStore(conn).Admit(repositoryId, branch, "refresh", null, candidateId, null, now);
         var replaced = CoalesceReplaceableTail(conn, intent, candidateId, now);
         var refreshes = new PendingRefreshStore(conn);
         var marker = refreshes.Admit(repositoryId, branch, candidateId, now).Marker;
-        return (marker, true, replaced.Select(replacedIntent => replacedIntent.Kind).ToArray());
+        CarryIndexInterval(conn, replaced, intent.Id);
+        return (marker, true, replaced);
     }
 
     // Rule 7: settles a claimed refresh past the maximum age as expired, without effect, and removes its marker.
@@ -927,7 +950,9 @@ public sealed partial class SnapshotService
         SchedulePendingRefreshes();
     }
 
-    private async Task<EnsureSnapshotResult> ProduceOrAttachRefreshAsync(EnsureSnapshotRequest request, PendingRefresh marker)
+    // Null when the branch's minimum index interval (issue #489) holds the production back.
+    private async Task<EnsureSnapshotResult?> ProduceOrAttachRefreshAsync(
+        EnsureSnapshotRequest request, PendingRefresh marker, string claimTurn)
     {
         var hash = IdentityHashFor(request);
         var snapshots = new SnapshotStore(_conn);
@@ -975,6 +1000,10 @@ public sealed partial class SnapshotService
             jobs.Requeue(failed.Id);
         }
 
+        if (new BranchIntentStore(_conn).GetByAdmissionId(marker.AdmissionId) is { } refresh
+            && TryDeferForIndexInterval(refresh, request.RepositoryRemoteUrl, hash, claimTurn) is not null)
+            return null;
+
         var (job, existed, attached) = TryAttachTerminal(request, hash);
         if (attached is not null)
         {
@@ -983,7 +1012,8 @@ public sealed partial class SnapshotService
         }
 
         return await StartProduction(request, hash, job.Id, existed, RefreshPolicyCaller, seq: null, isRefresh: true,
-                refreshAdmittedAt: marker.AdmittedAt)
+                refreshAdmittedAt: marker.LastError == BranchIntentStore.IndexIntervalReason
+                    ? Math.Max(marker.AdmittedAt, marker.NextAttemptAt) : marker.AdmittedAt)
             .ConfigureAwait(false);
     }
 

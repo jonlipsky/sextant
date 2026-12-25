@@ -201,15 +201,16 @@ public sealed class SnapshotJobStore(SqliteConnection connection)
     /// <summary>
     /// Transitions a queued job to <c>running</c> under <paramref name="ownerToken"/> (the writer-lease
     /// token), stamping <c>started_at</c> and incrementing <c>attempts</c>. Guarded on the job not already
-    /// being terminal; returns false if it lost the race or is already done.
+    /// being terminal; returns false if it lost the race or is already done. <paramref name="startedAt"/> is the
+    /// caller's clock, which the minimum index interval (issue #489) later compares it with.
     /// </summary>
-    public bool MarkRunning(long jobId, string ownerToken, long? queuedEnsureSequence = null)
+    public bool MarkRunning(long jobId, string ownerToken, long? queuedEnsureSequence = null, long? startedAt = null)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             UPDATE snapshot_jobs
-               SET status = @running, owner_token = @owner, started_at = @now, updated_at = @now,
+               SET status = @running, owner_token = @owner, started_at = @started, updated_at = @now,
                    attempts = attempts + 1
              WHERE id = @id AND status IN (@queued, @running)
                AND (@seq IS NULL OR EXISTS (SELECT 1 FROM queued_ensures WHERE seq = @seq));
@@ -219,8 +220,34 @@ public sealed class SnapshotJobStore(SqliteConnection connection)
         cmd.Parameters.AddWithValue("@queued", SnapshotJobStatus.Queued);
         cmd.Parameters.AddWithValue("@owner", ownerToken);
         cmd.Parameters.AddWithValue("@now", now);
+        cmd.Parameters.AddWithValue("@started", startedAt ?? now);
         cmd.Parameters.AddWithValue("@id", jobId);
         return cmd.ExecuteNonQuery() == 1;
+    }
+
+    /// <summary>
+    /// When the branch's most recent production that published a snapshot started (issue #489), or null. Failed and
+    /// cancelled productions are left out, and a job that attached to a published snapshot never started. The repository
+    /// is matched on <see cref="RemoteUrlIdentity.Normalize"/>, so any spelling of its URL counts.
+    /// </summary>
+    public long? LastPublishedProductionStart(string repositoryUrl, string branch)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT repository_url, MAX(started_at) FROM snapshot_jobs
+            WHERE COALESCE(branch_name, 'main') = @branch AND status IN (@complete, @partial) AND started_at IS NOT NULL
+            GROUP BY repository_url;
+            """;
+        cmd.Parameters.AddWithValue("@branch", branch);
+        cmd.Parameters.AddWithValue("@complete", SnapshotJobStatus.Complete);
+        cmd.Parameters.AddWithValue("@partial", SnapshotJobStatus.Partial);
+        var key = RemoteUrlIdentity.Normalize(repositoryUrl);
+        long? latest = null;
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            if (RemoteUrlIdentity.Normalize(reader.GetString(0)) == key)
+                latest = Math.Max(latest ?? long.MinValue, reader.GetInt64(1));
+        return latest;
     }
 
     /// <summary>
