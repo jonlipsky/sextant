@@ -8,7 +8,8 @@ namespace Sextant.Service.Sandbox;
 /// here. It enforces:
 /// <list type="bullet">
 ///   <item>a wall-clock TIME budget (linked cancellation — a cooperative evaluation is aborted on breach);</item>
-///   <item>a MEMORY ceiling (a watchdog samples the process working set and cancels on breach);</item>
+///   <item>a MEMORY ceiling (a watchdog samples the process working set; at the ceiling it first gives back memory
+///   nobody uses, and cancels only an evaluation that still does not fit, issue #492);</item>
 ///   <item>SECRET isolation + FILESYSTEM redirection + OFFLINE toolchain via <see cref="SandboxedEnvironmentScope"/>;</item>
 ///   <item>FAIL-CLOSED filesystem confinement: the per-job scratch MUST be under the scratch root, and a persistent
 ///   package folder MUST be one repository's folder under the package cache root, else it refuses to run.</item>
@@ -34,7 +35,20 @@ namespace Sextant.Service.Sandbox;
 /// </summary>
 public sealed class EvaluationSandbox(SandboxPolicy policy, ServicePaths paths, Action<string>? log = null) : IEvaluationSandbox
 {
+    /// <summary>
+    /// What a reclaim must leave free below the memory budget for the evaluation to go on, as a fraction of the
+    /// budget. Without it an evaluation whose live memory sits just under the budget would be paused by a reclaim
+    /// at nearly every sample.
+    /// </summary>
+    internal const double ReclaimHeadroom = 0.1;
+
     public SandboxPolicy Policy => policy;
+
+    /// <summary>The process working set the watchdog compares with the budget; replaced by tests.</summary>
+    internal Func<long> WorkingSet { get; set; } = CurrentWorkingSet;
+
+    /// <summary>Gives unused memory back before the watchdog decides to abort; replaced by tests.</summary>
+    internal Func<JobMemoryReclaimer.Result> Reclaim { get; set; } = JobMemoryReclaimer.Reclaim;
 
     public TimeSpan? TimeBudget => policy.Enabled && policy.TimeBudget > TimeSpan.Zero ? policy.TimeBudget : null;
 
@@ -96,12 +110,15 @@ public sealed class EvaluationSandbox(SandboxPolicy policy, ServicePaths paths, 
             return NoopDisposable.Instance;
 
         var interval = policy.SampleInterval > TimeSpan.Zero ? policy.SampleInterval : TimeSpan.FromSeconds(2);
+        var sampling = 0;
         var timer = new Timer(_ =>
         {
+            // A reclaim outlasts the sample interval; the samples that come due meanwhile must not start another.
+            if (Interlocked.Exchange(ref sampling, 1) != 0)
+                return;
             try
             {
-                using var process = Process.GetCurrentProcess();
-                if (process.WorkingSet64 >= policy.MemoryBudgetBytes)
+                if (!linked.IsCancellationRequested && !FitsMemoryBudget())
                 {
                     onBreach();
                     linked.Cancel();
@@ -111,8 +128,43 @@ public sealed class EvaluationSandbox(SandboxPolicy policy, ServicePaths paths, 
             {
                 // Sampling failure must not crash the watchdog thread; the time budget still bounds the run.
             }
+            finally
+            {
+                Volatile.Write(ref sampling, 0);
+            }
         }, null, interval, interval);
         return timer;
+    }
+
+    /// <summary>
+    /// Whether the evaluation may go on (issue #492). The working set also counts memory nobody uses: garbage the
+    /// runtime has not collected (it sizes its heap from the container's limit, not from this budget) and pages the
+    /// native allocator keeps after a free. So a working set at the budget is reclaimed and measured again, and only
+    /// what is left decides. The reclaim pauses the process for a few seconds, which costs far less than the job.
+    /// </summary>
+    private bool FitsMemoryBudget()
+    {
+        var budget = policy.MemoryBudgetBytes;
+        var before = WorkingSet();
+        if (before < budget)
+            return true;
+
+        var reclaimed = Reclaim();
+        var after = WorkingSet();
+        var fits = after < budget * (1 - ReclaimHeadroom);
+        log?.Invoke(
+            $"sandbox memory budget of {Mib(budget)} MiB reached: reclaimed in {reclaimed.Elapsed.TotalMilliseconds:F0} ms " +
+            $"(working set {Mib(before)} -> {Mib(after)} MiB, managed heap {Mib(reclaimed.HeapAfter)} MiB; " +
+            $"{reclaimed.PhaseSummary}); {(fits ? "the evaluation continues" : "too little was freed, aborting")}.");
+        return fits;
+    }
+
+    private static long Mib(long bytes) => bytes >> 20;
+
+    private static long CurrentWorkingSet()
+    {
+        using var process = Process.GetCurrentProcess();
+        return process.WorkingSet64;
     }
 
     private enum SandboxBreach { None, Memory }

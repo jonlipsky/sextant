@@ -95,6 +95,11 @@ The container limit (7 GiB in production) covers the service process **and** its
   managed heap stays more than 256 MiB above the service's baseline is retried every 15 s, up to 4 times, see
   `docs/service.md` "Off-worker-stack continuation and the residual retry"), while a service RSS of GiBs at the start of a restore with no
   start-of-job line means the working set was under the threshold or the reclaim could not run.
+- **Memory budget reached mid-job (issue #492):** the working set also counts memory nobody uses: uncollected garbage,
+  and pages glibc's malloc arenas keep after a free. At `SEXTANT_SERVICE_SANDBOX_MEMORY_BUDGET_BYTES` the watchdog
+  reclaims once and measures again. `sandbox memory budget of <n> MiB reached: reclaimed in <n> ms (working set <a> ->
+  <b> MiB, managed heap <c> MiB; ...); the evaluation continues` is a job that was saved; `too little was freed,
+  aborting` is one that really needs more than the budget. Many saves in one job mean it runs close to the budget.
 - **Restore nodes:** each MSBuild worker of a restore adds ~200-240 MB. `SEXTANT_SERVICE_RESTORE_MAX_NODES` (default
   2) caps them for every restore invocation; raise it only if restores are time-bound and memory is spare. The
   process-tree RSS (service + `dotnet` + nodes) is what the limit sees.

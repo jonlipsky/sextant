@@ -179,6 +179,98 @@ public class EvaluationSandboxTests
     }
 
     [TestMethod]
+    public async Task MemoryBudgetReached_ByUnusedMemory_ReclaimsAndTheEvaluationFinishes()
+    {
+        long workingSet = 1000L << 20;
+        var reclaims = 0;
+        var reclaimed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var log = new List<string>();
+        var sandbox = MemorySandbox(1000L << 20, log);
+        sandbox.WorkingSet = () => Volatile.Read(ref workingSet);
+        sandbox.Reclaim = () =>
+        {
+            Interlocked.Increment(ref reclaims);
+            Volatile.Write(ref workingSet, 400L << 20);
+            reclaimed.TrySetResult();
+            return new JobMemoryReclaimer.Result(1000L << 20, 400L << 20, 300L << 20, TimeSpan.FromSeconds(1));
+        };
+
+        var result = await sandbox.RunAsync(_dataRoot, _scratch, null,
+            async token =>
+            {
+                await reclaimed.Task.WaitAsync(TimeSpan.FromSeconds(30), token);
+                await Task.Delay(200, token); // further samples, now under the budget
+                return 42;
+            },
+            CancellationToken.None);
+
+        Assert.AreEqual(42, result);
+        Assert.AreEqual(1, reclaims);
+        lock (log)
+            Assert.IsTrue(log.Any(l => l.Contains("working set 1000 -> 400 MiB, managed heap 300 MiB")
+                && l.Contains("the evaluation continues")), string.Join("\n", log));
+    }
+
+    [TestMethod]
+    [DataRow(1000, DisplayName = "nothing freed")]
+    [DataRow(950, DisplayName = "freed too little to leave headroom")]
+    public async Task MemoryBudgetReached_ByMemoryInUse_StillAborts(int leftMib)
+    {
+        long workingSet = 1000L << 20;
+        var log = new List<string>();
+        var sandbox = MemorySandbox(1000L << 20, log);
+        sandbox.WorkingSet = () => Volatile.Read(ref workingSet);
+        sandbox.Reclaim = () =>
+        {
+            Volatile.Write(ref workingSet, (long)leftMib << 20);
+            return new JobMemoryReclaimer.Result(1000L << 20, (long)leftMib << 20, 900L << 20, TimeSpan.FromSeconds(1));
+        };
+
+        var ex = await Assert.ThrowsExactlyAsync<SandboxLimitExceededException>(async () =>
+            await sandbox.RunAsync(_dataRoot, _scratch, null,
+                async token => { await Task.Delay(TimeSpan.FromSeconds(30), token); return 0; },
+                CancellationToken.None));
+
+        Assert.AreEqual("memory", ex.Kind);
+        lock (log)
+            Assert.IsTrue(log.Any(l => l.Contains($"working set 1000 -> {leftMib} MiB, managed heap 900 MiB")
+                && l.Contains("aborting")), string.Join("\n", log));
+    }
+
+    [TestMethod]
+    public async Task ASlowReclaim_IsNotStartedAgainByTheNextSample()
+    {
+        long workingSet = 1000L << 20;
+        var reclaims = 0;
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sandbox = MemorySandbox(1000L << 20, []);
+        sandbox.WorkingSet = () => Volatile.Read(ref workingSet);
+        sandbox.Reclaim = () =>
+        {
+            Interlocked.Increment(ref reclaims);
+            Thread.Sleep(200); // many sample intervals
+            Volatile.Write(ref workingSet, 400L << 20);
+            done.TrySetResult();
+            return default;
+        };
+
+        await sandbox.RunAsync(_dataRoot, _scratch, null,
+            async token => { await done.Task.WaitAsync(TimeSpan.FromSeconds(30), token); return 0; },
+            CancellationToken.None);
+
+        Assert.AreEqual(1, reclaims);
+    }
+
+    private EvaluationSandbox MemorySandbox(long budget, List<string> log) => new(
+        SandboxPolicy.Enforced with
+        {
+            TimeBudget = TimeSpan.FromMinutes(5),
+            MemoryBudgetBytes = budget,
+            SampleInterval = TimeSpan.FromMilliseconds(10)
+        },
+        _paths, line => { lock (log) log.Add(line); });
+
+    [TestMethod]
     public async Task Enforced_ScratchOutsideScratchRoot_FailsClosed()
     {
         var sandbox = new EvaluationSandbox(SandboxPolicy.Enforced, _paths);
