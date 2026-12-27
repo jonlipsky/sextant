@@ -1394,8 +1394,9 @@ public sealed class IndexOrchestrator
                 ProjectIndex = projectIndex,
                 ProjectCount = totalProjects
             });
-            // Comments need syntax only: reading the documents' trees never builds (and so never retains) a
-            // compilation, which is what the windowed phases above exist to bound (issue #388).
+            // Comments need syntax only: parsing the documents never builds (and so never retains) a compilation,
+            // which is what the windowed phases above exist to bound (issue #388), nor does it leave a tree cached
+            // on the solution for every document of the repository (issue #492).
             if (!project.SupportsCompilation) continue;
 
             if (project.FilePath == null || !projectRoslynToId.TryGetValue(project.Id, out var commentProjectId))
@@ -1416,7 +1417,7 @@ public sealed class IndexOrchestrator
 
                 // Parsing writes nothing, so a stretch of comment-free documents must not keep the write lock open.
                 session.ReleaseIfHeldTooLong();
-                var syntaxTree = await document.GetSyntaxTreeAsync(cancellationToken);
+                var syntaxTree = await CommentExtractor.ParseUncachedAsync(document, cancellationToken);
                 if (syntaxTree == null)
                     continue;
 
