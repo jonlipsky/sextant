@@ -23,7 +23,8 @@ public sealed record SandboxPolicy
     public TimeSpan TimeBudget { get; init; } = TimeSpan.FromMinutes(30);
 
     /// <summary>
-    /// Process working-set ceiling sampled by the watchdog; exceeding it aborts the evaluation cooperatively.
+    /// Process working-set ceiling sampled by the watchdog. Reaching it first gives unused memory back; an evaluation
+    /// that still does not fit, with a tenth of the budget to spare, is aborted cooperatively (issue #492).
     /// Zero disables the memory watchdog. This is a cooperative abort (the untrusted work is in-process), not
     /// an OS hard cap — the OS-enforced ceiling (job object / rlimit over an out-of-process evaluator) is
     /// tracked as issue #76; this bounds a runaway evaluation without taking the service down. See

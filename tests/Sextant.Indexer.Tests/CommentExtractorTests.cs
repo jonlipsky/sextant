@@ -1,6 +1,7 @@
 using Sextant.Indexer;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Text;
 
 namespace Sextant.Indexer.Tests;
 
@@ -154,5 +155,41 @@ public class CommentExtractorTests
         var comments = CommentExtractor.ExtractComments(tree);
         Assert.AreEqual(1, comments.Count);
         Assert.AreEqual(5, comments[0].Line);
+    }
+
+    [TestMethod]
+    public async Task ParseUncached_LeavesNoTreeOnTheSolution_AndMatchesItsTree()
+    {
+        const string code = """
+            class Foo
+            {
+            #if FEATURE
+                // TODO: active
+            #else
+                // TODO: inactive
+            #endif
+            }
+            """;
+        using var workspace = new AdhocWorkspace();
+        var project = workspace.AddProject(ProjectInfo.Create(
+            ProjectId.CreateNewId(), VersionStamp.Create(), "P", "P", LanguageNames.CSharp,
+            parseOptions: new CSharpParseOptions(LanguageVersion.Preview, preprocessorSymbols: ["FEATURE"])));
+        var id = DocumentId.CreateNewId(project.Id);
+        workspace.AddDocument(DocumentInfo.Create(id, "Foo.cs", filePath: Path.Combine("src", "Foo.cs"),
+            loader: TextLoader.From(TextAndVersion.Create(SourceText.From(code), VersionStamp.Create()))));
+        var document = workspace.CurrentSolution.GetDocument(id)!;
+
+        var parsed = await CommentExtractor.ParseUncachedAsync(document, CancellationToken.None);
+
+        Assert.IsFalse(document.TryGetSyntaxTree(out _), "the solution must not keep the tree (issue #492)");
+        var own = await document.GetSyntaxTreeAsync();
+        Assert.AreEqual(own!.FilePath, parsed!.FilePath);
+        Assert.AreEqual(own.Options, parsed.Options);
+        Assert.IsTrue(own.IsEquivalentTo(parsed));
+        var comment = CommentExtractor.ExtractComments(parsed).Single();
+        Assert.AreEqual("active", comment.Text);
+        Assert.AreEqual(4, comment.Line);
+        Assert.AreSame(own, await CommentExtractor.ParseUncachedAsync(document, CancellationToken.None),
+            "a tree the document already has is not parsed again");
     }
 }

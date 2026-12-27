@@ -18,8 +18,9 @@ public static partial class EvaluationBudgetPolicy
     /// let a previously aborted repository finish, so each recorded abort is retried once.
     /// Version 1 was the implicit pre-token behavior: a hard abort with no phase deadlines. Version 3: the multi-solution
     /// union loads in one pass (issue #268), several times faster, so a union that ran out of budget may now fit.
+    /// Version 4: the memory budget is judged after unused memory was given back (issue #492).
     /// </summary>
-    public const int Version = 3;
+    public const int Version = 4;
 
     /// <summary>The error diagnostic the worker records on a job the sandbox aborted.</summary>
     public const string ExceededCode = "evaluation_budget_exceeded";
