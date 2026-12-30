@@ -192,3 +192,18 @@ expected upgrade path.
 A compiler analyzer or source generator is deliberately **not** the default transport for contributions — an
 explicit `sextant contribute` capture + upload is. A non-blocking incremental MSBuild hook that merely
 *enqueues* a capture is a possible future addition, but it is never on the normal build's critical path.
+
+## Offline coverage comparison
+
+For a trusted, locally produced file, run
+`sextant validate-contribution result.sxc --max-bytes 536870912 > coverage.json`.
+The optional positive byte limit may lower the 512 MiB ceiling. Failure exits nonzero.
+The command checks framing and runs the service's structural validator against a
+temporary read-only payload. It never imports, publishes, calls a provider or
+verifies authorization or Git contents. The input limit bounds buffered file size,
+not total RAM or SQLite execution cost. Do not use this as a sandbox for hostile files.
+
+Compare `commit` and `tree` first, then diff `projects` (sorted path/framework pairs),
+`files` and `symbols` between captures of the same solution and profile. A null
+`verdict` means the snapshot has no recorded coverage assessment, as is typical for
+contributions. Matching counts alone cannot prove every project bound successfully.
