@@ -8,6 +8,13 @@ root:
 docker build --build-arg DOTNET_SDK_VERSION=10.0.403 -f deploy/Dockerfile -t sextant:local .
 ```
 
+The build installs the macOS workload with manifest updates disabled. It also reads the
+pinned SDK's workload manifests and fetches the .NET 10 iOS, Mac Catalyst, tvOS and
+Android API 36 reference packs from nuget.org. Only the Android reference DLLs are
+retained (about 18 MiB with SDK 10.0.403). This avoids installing an Android toolchain
+or relying on a job-time download. Rebuild the image when changing SDK versions.
+This step runs before any repository evaluation and leaves job feeds and budgets unchanged.
+
 For a multi-architecture registry image, use Buildx:
 
 ```sh

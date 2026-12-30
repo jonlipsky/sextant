@@ -34,7 +34,7 @@ public sealed class LocalPlatformPacksTests
         Assert.AreEqual(PlatformReferencePacks.SourceDownload, applied.PlatformPackBindings[0].Source);
         Assert.AreEqual(1, downloader.Calls);
         Assert.IsTrue(applied.Solution.Projects.Single().MetadataReferences.Count > 0);
-        StringAssert.Contains(LocalPlatformPacks.BindingSummary(applied.PlatformPackBindings), "compiled against the platform reference pack without the workload (a.csproj");
+        StringAssert.Contains(LocalPlatformPacks.BindingSummary(applied.PlatformPackBindings), "compiled against the platform reference pack as a design-time fallback (a.csproj");
         Assert.IsTrue(lines.Any(l => l.Contains("Compiled 'a.csproj'")));
     }
 

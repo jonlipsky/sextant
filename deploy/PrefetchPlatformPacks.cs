@@ -11,6 +11,7 @@ var http = new HttpClient();
 
 foreach (var (manifestId, prefix) in new[]
          {
+             ("microsoft.net.sdk.android", "Microsoft.Android.Ref.36"),
              ("microsoft.net.sdk.ios", "Microsoft.iOS.Ref"),
              ("microsoft.net.sdk.maccatalyst", "Microsoft.MacCatalyst.Ref"),
              ("microsoft.net.sdk.tvos", "Microsoft.tvOS.Ref")
@@ -29,7 +30,21 @@ foreach (var (manifestId, prefix) in new[]
     try
     {
         await using var package = await http.GetStreamAsync(uri);
-        ZipFile.ExtractToDirectory(package, staging);
+        if (packId == "Microsoft.Android.Ref.36")
+        {
+            // The fallback reads only assemblies. Avoid shipping ~186 MiB of Android docs and tooling.
+            using var archive = new ZipArchive(package, ZipArchiveMode.Read);
+            var destinationRef = Directory.CreateDirectory(Path.Combine(staging, "ref", "net10.0"));
+            foreach (var entry in archive.Entries.Where(e => e.FullName == $"ref/net10.0/{e.Name}"
+                                                           && e.Name.EndsWith(".dll", StringComparison.Ordinal)))
+                entry.ExtractToFile(Path.Combine(destinationRef.FullName, entry.Name));
+            if (!File.Exists(Path.Combine(destinationRef.FullName, "Mono.Android.dll")))
+                throw new InvalidDataException($"Missing Mono.Android.dll in {packId} {packVersion}.");
+        }
+        else
+        {
+            ZipFile.ExtractToDirectory(package, staging);
+        }
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         Directory.Move(staging, destination);
     }
@@ -78,6 +93,13 @@ static (string Id, string Version)? FindPack(string manifest, string prefix)
     });
     if (!document.RootElement.TryGetProperty("packs", out var packs) || packs.ValueKind != JsonValueKind.Object)
         return null;
+
+    // Android uses an API-specific ID instead of the Apple .net10.0_<version> suffix.
+    if (prefix == "Microsoft.Android.Ref.36")
+        return packs.TryGetProperty(prefix, out var android)
+            && android.TryGetProperty("version", out var versionElement)
+            && versionElement.GetString() is { Length: > 0 } androidVersion
+            ? (prefix, androidVersion) : null;
 
     var pattern = new Regex(
         $@"^{Regex.Escape(prefix)}\.net(?<major>\d+)\.0_(?<platform>\d+(?:\.\d+)*)$",

@@ -75,7 +75,7 @@ public class ProjectExclusionCoverageTests
         var load = Load(Path.Combine(_root, "App.slnx"), [ios, droid, win, mac],
             degraded:
             [
-                new DegradedProject(ios, "net10.0-ios", Unrelated),
+                new DegradedProject(ios, "net10.0-ios", Workload),
                 new DegradedProject(droid, "net10.0-android", NoHost),
                 new DegradedProject(win, "net10.0-windows10.0.19041.0", WindowsTool),
                 new DegradedProject(mac, "net10.0-macos", Workload)
@@ -100,6 +100,21 @@ public class ProjectExclusionCoverageTests
         Assert.AreEqual(3, result.Diagnostics.Count(d => d.Code == "project_excluded"));
         Assert.IsFalse(result.Diagnostics.Any(d => d.Code == "project_evaluation_degraded"));
         Assert.AreEqual(JobDiagnosticSeverity.Info, result.Diagnostics.Single(d => d.Code == "platform_reference_pack").Severity);
+    }
+
+    [TestMethod]
+    public void PackBindingDoesNotEraseAnIndependentEvaluationFailure()
+    {
+        var ios = Sdk("src/Ios/Ios.csproj");
+        var load = Load(Path.Combine(_root, "App.slnx"), [ios],
+            degraded: [new DegradedProject(ios, "net10.0-ios", Workload) { FailureMessages = [Workload, Unrelated] }],
+            packs: [new PlatformPackBinding(ios, "net10.0-ios", "Microsoft.iOS.Ref", "17.0", "packs", 10)]);
+
+        var result = Build(load, ios);
+
+        Assert.AreEqual(SnapshotCoverageVerdict.Partial, result.Coverage.Verdict);
+        Assert.AreEqual(1, result.Coverage.ProjectsDegraded);
+        Assert.IsTrue(result.Diagnostics.Any(d => d.Code == "project_evaluation_degraded"));
     }
 
     [TestMethod]

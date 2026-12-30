@@ -33,7 +33,7 @@ public static class EvaluationGlobalProperties
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
 
     private static readonly Regex AppleMarker = new(
-        @"(?:\bnet\d+(?:\.\d+)?-(?:ios|maccatalyst|tvos)(?:\d+(?:\.\d+){0,2})?\b|<\s*UseMaui\b[^>]*>\s*true\s*<)",
+        @"(?:\bnet\d+(?:\.\d+)?-(?:ios|maccatalyst|macos|tvos)(?:\d+(?:\.\d+){0,2})?\b|<\s*UseMaui\b[^>]*>\s*true\s*<)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
 
     private static readonly Regex AndroidMarker = new(

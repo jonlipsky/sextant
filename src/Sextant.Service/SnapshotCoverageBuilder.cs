@@ -28,6 +28,11 @@ namespace Sextant.Service;
 /// </summary>
 public static class SnapshotCoverageBuilder
 {
+    // A pack replaces missing workload references only. Keep independent evaluation failures visible.
+    private static bool HasRemainingFailure(DegradedProject project) =>
+        !PlatformReferencePacks.IsWorkloadFailure(project.Reason)
+        || project.FailureMessages.Any(message => !PlatformReferencePacks.IsWorkloadFailure(message));
+
     /// <summary>Caps per-item diagnostics of one kind so a huge monorepo cannot flood the job ledger.</summary>
     internal const int MaxItemDiagnosticsPerKind = 200;
 
@@ -131,7 +136,11 @@ public static class SnapshotCoverageBuilder
                 var path = file(version);
                 var bound = packBound.Contains((Path.GetFullPath(path), NormalizeTfm(tfm(version))));
                 if (bound)
+                {
+                    if (version is DegradedProject project && HasRemainingFailure(project))
+                        kept.Add(version);
                     continue;
+                }
                 var key = ReasonPath(checkoutDir, path);
                 if (ProjectExclusionClassifier.Classify(
                         key, tfm(version), path, reason(version),
@@ -267,7 +276,7 @@ public static class SnapshotCoverageBuilder
         if (packBindings.Count > 0 && !packageRestoreClean)
             reasons.Add(
                 $"{packBindings.Count} project version(s) were compiled against the platform " +
-                $"reference pack without the workload ({NameSample(packBindings.Select(b => VersionName(ReasonPath(checkoutDir, b.ProjectPath), b.TargetFramework)).ToList())}); " +
+                $"reference pack as a design-time fallback ({NameSample(packBindings.Select(b => VersionName(ReasonPath(checkoutDir, b.ProjectPath), b.TargetFramework)).ToList())}); " +
                 "their package references may still be missing; see the `platform_reference_pack` diagnostics.");
         // A pack-bound project is indexed, not excluded. A clean restore makes the diagnostic informational.
         AddCapped(diagnostics, packBindings, b => new ProjectOutcome
@@ -276,7 +285,7 @@ public static class SnapshotCoverageBuilder
             Code = "platform_reference_pack",
             ProjectPath = ReasonPath(checkoutDir, b.ProjectPath),
             Message = $"{VersionName(ReasonPath(checkoutDir, b.ProjectPath), b.TargetFramework)} was compiled against the " +
-                $"{b.PackId} {b.PackVersion} reference pack without the platform workload; package references may still be missing."
+                $"{b.PackId} {b.PackVersion} reference pack as a design-time fallback; package references may still be missing."
         }, "platform_reference_pack", "project versions compiled against a platform reference pack",
             packageRestoreClean ? JobDiagnosticSeverity.Info : JobDiagnosticSeverity.Warning);
 
@@ -612,7 +621,11 @@ public static class SnapshotCoverageBuilder
                 {
                     var path = Path.GetFullPath(file(version));
                     if (bound.Contains((path, NormalizeTfm(tfm(version)))))
+                    {
+                        if (version is DegradedProject project && HasRemainingFailure(project))
+                            kept.Add(version);
                         continue;
+                    }
                     if (ProjectExclusionClassifier.Classify(
                             Rel(path), tfm(version), path, reason(version), false, unpopulatedDirs, subtree,
                             restoreRepaired: RepairedLeftOut(ReasonPath(checkoutDir, path), tfm(version))) is { } exclusion)
@@ -647,7 +660,7 @@ public static class SnapshotCoverageBuilder
             if (packBound.Count > 0 && !packageRestoreClean)
                 reasons.Add(
                     $"{packBound.Count} project version(s) were compiled against the platform reference pack " +
-                    $"without the workload ({NameSample(packBound.Select(b => VersionName(Rel(Path.GetFullPath(b.ProjectPath)), b.TargetFramework)).ToList())}); their package references may still be missing.");
+                    $"as a design-time fallback ({NameSample(packBound.Select(b => VersionName(Rel(Path.GetFullPath(b.ProjectPath)), b.TargetFramework)).ToList())}); their package references may still be missing.");
             if (load.UnattributedFailureCount > 0)
                 reasons.Add($"{load.UnattributedFailureCount} load failure(s) could not be attributed; healthy evaluation of this repository cannot be proven.");
             if (deferred.Count > 0)

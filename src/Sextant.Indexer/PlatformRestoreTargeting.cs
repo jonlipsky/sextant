@@ -68,7 +68,21 @@ internal static class PlatformRestoreTargeting
         }
 
         foreach (var target in defaults.OrderBy(t => t.DotnetMajor).ThenBy(t => t.Platform.Tfm, StringComparer.Ordinal))
+        {
             AddTarget(target.DotnetMajor, target.Platform.Tfm, target.PlatformVersion);
+            // The Apple SDK normally generates this alias in GenerateGlobalnfloatUsing.
+            if (target.DotnetMajor >= 6)
+            {
+                var platform = target.Platform.Tfm;
+                lines.Add($"""
+                      <ItemGroup Condition="'$(Language)' == 'C#' And '$(NoNFloatUsing)' != 'true'
+                          And $([System.Text.RegularExpressions.Regex]::IsMatch('$(LangVersion)', '(?i)^(default|latest|latestMajor|preview|[1-9][0-9]+(\.0)?)?$'))
+                          And $([System.Text.RegularExpressions.Regex]::IsMatch('$(TargetFramework)', '(?i)^net{target.DotnetMajor}(\.0)?-{platform}[0-9.]*$'))">
+                        <Using Include="System.Runtime.InteropServices.NFloat" Alias="nfloat" />
+                      </ItemGroup>
+                    """);
+            }
+        }
 
         // API 36 is the .NET 10 SDK default for net10.0-android.
         if (androidDefault)

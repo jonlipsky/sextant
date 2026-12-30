@@ -230,6 +230,32 @@ public sealed class PlatformReferencePacksTests
     }
 
     [TestMethod]
+    [DataRow("ios", false)]
+    [DataRow("macos", true)]
+    public void MissingReferences_StillConsideredWhenAnotherFailureWasReportedFirst(string platform, bool installed)
+    {
+        var path = Path.Combine(_dir, "App.csproj");
+        var tfm = $"net10.0-{platform}";
+        File.WriteAllText(path, $"<Project><PropertyGroup><TargetFramework>{tfm}</TargetFramework></PropertyGroup></Project>");
+        if (installed)
+        {
+            var workloads = Directory.CreateDirectory(Path.Combine(_dir, "metadata", "workloads", "10.0.400", "InstalledWorkloads"));
+            File.WriteAllText(Path.Combine(workloads.FullName, platform), "");
+        }
+
+        using var workspace = new Microsoft.CodeAnalysis.AdhocWorkspace();
+        var project = workspace.AddProject(Microsoft.CodeAnalysis.ProjectInfo.Create(
+            Microsoft.CodeAnalysis.ProjectId.CreateNewId(), Microsoft.CodeAnalysis.VersionStamp.Create(),
+            "App", "App", Microsoft.CodeAnalysis.LanguageNames.CSharp, filePath: path));
+        var failure = new DegradedProject(path, tfm, "Missing package import") { ProjectId = project.Id };
+        var candidate = PlatformReferencePacks.FindCandidates(project.Solution, [failure], _dir).Single();
+
+        Assert.IsTrue(candidate.MissingWorkload);
+        Assert.AreEqual(failure.Reason, candidate.Reason);
+        Assert.IsFalse(failure.MissingWorkload);
+    }
+
+    [TestMethod]
     [DataRow("ios", "Microsoft.iOS.Ref.net10.0_27.0", "27.0.10722", "Microsoft.iOS.dll")]
     [DataRow("android", "Microsoft.Android.Ref.36", "36.1.69", "Mono.Android.dll")]
     public async Task Apply_AddsThePackReferences_SkipsDuplicatesByName_AndAddsTheBaseOnlyWhenMissing(

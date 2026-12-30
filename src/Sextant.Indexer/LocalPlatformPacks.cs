@@ -50,7 +50,7 @@ public static class LocalPlatformPacks
     internal static void ResetRestoreMemo() => AttemptedRestores.Clear();
 
     private static readonly System.Text.RegularExpressions.Regex AppleTfmText = new(
-        @"-(ios|maccatalyst|tvos)|<UseMaui>\s*true\s*</UseMaui>",
+        @"-(ios|maccatalyst|macos|tvos)|<UseMaui>\s*true\s*</UseMaui>",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
         TimeSpan.FromSeconds(1));
 
@@ -181,7 +181,7 @@ public static class LocalPlatformPacks
         var names = bindings.Select(b => $"{Path.GetFileName(b.ProjectPath)} ({b.TargetFramework ?? "unknown TFM"})").Take(10).ToList();
         var sample = string.Join(", ", names) + (bindings.Count > names.Count ? $", +{bindings.Count - names.Count} more" : string.Empty);
         return $"{bindings.Count} Apple-platform project version(s) were compiled against the platform " +
-            $"reference pack without the workload ({sample}); their package references may still be missing.";
+            $"reference pack as a design-time fallback ({sample}); their package references may still be missing.";
     }
 
     /// <summary>Returns <paramref name="result"/> untouched when off or when nothing degraded; else <see cref="ApplyAsync"/>.</summary>
