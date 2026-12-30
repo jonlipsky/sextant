@@ -94,7 +94,7 @@ public sealed class PlatformReferencePackIntegrationTests : IDisposable
             Assert.AreEqual(JobDiagnosticSeverity.Info, packDiagnostic.Severity);
         Assert.IsFalse(result.Projects.Any(p => p.Code == "project_excluded"), diagnostics);
         Assert.IsFalse(coverage.Exclusions?.Any(e => e.Detail?.EndsWith("platform_pack_binding", StringComparison.Ordinal) == true) == true);
-        Assert.IsFalse(coverage.Reasons.Any(r => r.Contains("reference pack without the workload", StringComparison.Ordinal)),
+        Assert.IsFalse(coverage.Reasons.Any(r => r.Contains("reference pack as a design-time fallback", StringComparison.Ordinal)),
             string.Join(" ", coverage.Reasons));
         Assert.AreEqual(SnapshotCoverageVerdict.Complete, coverage.Verdict, string.Join(" | ", coverage.Reasons));
         Assert.IsTrue(coverage.Binding is null || coverage.Binding.Projects.All(p => p.UnboundNames == 0),

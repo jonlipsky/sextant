@@ -2317,6 +2317,14 @@ reference packs; only projects whose evaluation Linux genuinely **cannot** compl
 worker. Routing keys off **demonstrated evaluation success + policy, NEVER the TFM name alone** — a
 `net8.0-windows` class library that Linux loaded cleanly is never needlessly routed.
 
+For .NET 10 the Linux image installs the macOS workload and stages the iOS, Mac Catalyst,
+tvOS and Android API 36 reference assemblies selected by the SDK manifests. If design-time
+evaluation misses a platform assembly, the loader can supply it even when another failure
+was reported first. On Apple targets without the workload, the evaluation import also
+provides the SDK's C# `nfloat` alias unless `NoNFloatUsing` is set to `true`.
+Reference assemblies cannot supply missing package targets, resources or native tooling.
+The original evaluation failures and unbound names still count toward partial coverage.
+
 **The capability model + routing decision are ProcessStack-agnostic and live in `Sextant.Core.Platform`:**
 
 - `WorkerCapability` — a stable, comparable advertisement of what a worker can faithfully evaluate (OS,

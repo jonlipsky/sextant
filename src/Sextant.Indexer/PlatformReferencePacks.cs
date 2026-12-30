@@ -12,11 +12,12 @@ public sealed record ReferencePackPlatform(string Tfm, string ManifestId, string
 {
     public static readonly ReferencePackPlatform IOS = new("ios", "microsoft.net.sdk.ios", "Microsoft.iOS.Ref");
     public static readonly ReferencePackPlatform MacCatalyst = new("maccatalyst", "microsoft.net.sdk.maccatalyst", "Microsoft.MacCatalyst.Ref");
+    public static readonly ReferencePackPlatform MacOS = new("macos", "microsoft.net.sdk.macos", "Microsoft.macOS.Ref");
     public static readonly ReferencePackPlatform TvOS = new("tvos", "microsoft.net.sdk.tvos", "Microsoft.tvOS.Ref");
 
     public static readonly ReferencePackPlatform Android = new("android", "microsoft.net.sdk.android", "Microsoft.Android.Ref.36");
 
-    public static IReadOnlyList<ReferencePackPlatform> Apple { get; } = [IOS, MacCatalyst, TvOS];
+    public static IReadOnlyList<ReferencePackPlatform> Apple { get; } = [IOS, MacCatalyst, MacOS, TvOS];
 }
 
 /// <summary>A target framework split into its .NET version and platform (<c>net10.0-ios26.0</c>).</summary>
@@ -78,7 +79,7 @@ public interface IPlatformPackDownloader
 }
 
 /// <summary>
-/// Binds iOS, Mac Catalyst, tvOS and .NET 10 Android API 36 projects against their platform reference pack when the workload is missing
+/// Binds iOS, Mac Catalyst, macOS, tvOS and .NET 10 Android API 36 projects against their platform reference pack when the workload is missing
 /// (issue #295). A project targeting a missing workload may fail evaluation or load without the
 /// platform API references. The reference pack (<c>Microsoft.iOS.Ref.net10.0_27.0</c>) is an ordinary NuGet package that
 /// holds the C# API surface, so its assemblies are added to the project's compilation as metadata references.
@@ -92,11 +93,11 @@ public static partial class PlatformReferencePacks
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    [GeneratedRegex(@"^net(?<major>\d+)(?:\.\d+)?-(?<platform>ios|maccatalyst|tvos|android)(?<version>\d+(?:\.\d+){0,2})?$",
+    [GeneratedRegex(@"^net(?<major>\d+)(?:\.\d+)?-(?<platform>ios|maccatalyst|macos|tvos|android)(?<version>\d+(?:\.\d+){0,2})?$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex TfmPattern();
 
-    [GeneratedRegex(@"^(?<prefix>Microsoft\.(?:iOS|MacCatalyst|tvOS)\.Ref)\.net(?<major>\d+)\.0_(?<version>\d+(?:\.\d+)*)$",
+    [GeneratedRegex(@"^(?<prefix>Microsoft\.(?:iOS|MacCatalyst|macOS|tvOS)\.Ref)\.net(?<major>\d+)\.0_(?<version>\d+(?:\.\d+)*)$",
         RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex PackNamePattern();
 
@@ -208,16 +209,21 @@ public static partial class PlatformReferencePacks
                 continue;
             var tfm = ProjectIdentityFactory.ResolveEvaluatedTargetFramework(project);
             var target = ParseTarget(tfm);
-            if (target is null || IsWorkloadInstalled(dotnetRoot, target.Platform))
+            if (target is null)
+                continue;
+            // A failed design-time build can stop before resolving the installed workload's references.
+            var assembly = target.Platform == ReferencePackPlatform.Android
+                ? "Mono.Android.dll" : target.Platform.PackPrefix[..^".Ref".Length] + ".dll";
+            if (IsWorkloadInstalled(dotnetRoot, target.Platform) && ExistingReferenceNames(project).Contains(assembly))
                 continue;
             var existing = candidates.FindIndex(candidate => candidate.ProjectId == project.Id);
             if (existing >= 0)
             {
-                if (target.Platform == ReferencePackPlatform.Android)
-                    candidates[existing] = candidates[existing] with { TargetFramework = tfm, MissingWorkload = true };
+                // Another evaluation error can be reported first. Preserve it in the load result.
+                candidates[existing] = candidates[existing] with { TargetFramework = tfm, MissingWorkload = true };
                 continue;
             }
-            candidates.Add(new DegradedProject(path, tfm, $"The {target.Platform.Tfm} workload is not installed.")
+            candidates.Add(new DegradedProject(path, tfm, $"The {target.Platform.Tfm} platform references are unavailable.")
             {
                 ProjectId = project.Id,
                 MissingWorkload = true
@@ -480,7 +486,7 @@ public static partial class PlatformReferencePacks
                 project.ProjectPath, project.TargetFramework, pack.Id, pack.Version, resolved.Source, additions.Count));
             onDiagnostic?.Invoke(
                 $"Compiled '{Path.GetFileName(project.ProjectPath)}' ({project.TargetFramework}) against the {pack.Id} {pack.Version} " +
-                $"reference pack ({resolved.Source}) without the {target.Platform.Tfm} workload; package references may still be missing.");
+                $"reference pack ({resolved.Source}) as a design-time fallback; package references may still be missing.");
         }
         return (solution, bindings);
     }
