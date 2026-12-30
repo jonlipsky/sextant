@@ -181,7 +181,7 @@ public class PilotReadinessTests
     {
         var report = PilotReadiness.Evaluate(FullyGreen() with
         {
-            RecentJobs = Recent(complete)
+            RecentJobs = Recent(complete) with { Unsupported = 7, Cancelled = 2 }
         }, new AlertThresholds { SuccessRateMinSamples = minimum });
         Assert.AreEqual(passed, report.Checks.Single(c => c.Id == "snapshot_completeness").Passed);
     }

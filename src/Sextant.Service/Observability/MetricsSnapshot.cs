@@ -63,10 +63,13 @@ public sealed record RecentJobMetrics
     public long Unsupported { get; init; }
     public long Cancelled { get; init; }
 
-    public long SampleCount => Complete + Partial + Failed + Unsupported + Cancelled;
-    public bool RatesAssessed => SampleCount >= Math.Max(1, MinimumSamples);
-    public double? SuccessRate => SampleCount == 0 ? null : (double)(Complete + Partial) / SampleCount;
-    public double? CompletenessRate => SampleCount == 0 ? null : (double)Complete / SampleCount;
+    public long SampleCount => RateSampleCount + Unsupported + Cancelled;
+
+    // Keep the exported terminal count intact. Only publications and failures assess service health.
+    internal long RateSampleCount => Complete + Partial + Failed;
+    public bool RatesAssessed => RateSampleCount >= Math.Max(1, MinimumSamples);
+    public double? SuccessRate => RateSampleCount == 0 ? null : (double)(Complete + Partial) / RateSampleCount;
+    public double? CompletenessRate => RateSampleCount == 0 ? null : (double)Complete / RateSampleCount;
 }
 
 /// <summary>Worker capacity signal (criterion 5): can this node index, and how many jobs are in flight.</summary>

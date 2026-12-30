@@ -72,6 +72,34 @@ public class AlertEvaluatorTests
     }
 
     [TestMethod]
+    public void RecentRates_ExcludeUnsupportedAndCancelledButKeepTerminalCount()
+    {
+        var jobs = Recent(complete: 26, partial: 29, unsupported: 7, cancelled: 2);
+        Assert.AreEqual(64L, jobs.SampleCount);
+        Assert.AreEqual(1.0, jobs.SuccessRate);
+        Assert.AreEqual(26d / 55, jobs.CompletenessRate);
+        var alerts = AlertEvaluator.Evaluate(Snapshot(new JobMetrics()) with { RecentJobs = jobs });
+        Assert.IsFalse(alerts.Any(a => a.Id == "low_success_rate"));
+        AssertCompletenessAlert(alerts, (int)AlertLevel.Critical);
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(4)]
+    public void ExcludedOutcomes_DoNotSatisfyEitherMinimum(int failed)
+    {
+        var jobs = Recent(failed: failed, unsupported: 7, cancelled: 2);
+        Assert.IsFalse(jobs.RatesAssessed);
+        if (failed == 0)
+        {
+            Assert.IsNull(jobs.SuccessRate);
+            Assert.IsNull(jobs.CompletenessRate);
+        }
+        var alerts = AlertEvaluator.Evaluate(Snapshot(new JobMetrics()) with { RecentJobs = jobs });
+        Assert.IsFalse(alerts.Any(a => a.Id is "low_success_rate" or "low_completeness_rate"));
+    }
+
+    [TestMethod]
     public void SuccessRate_RecentSamplesBelowMinimum_DoesNotAlert()
     {
         var snapshot = Snapshot(new JobMetrics { Failed = 100 }) with { RecentJobs = Recent(failed: 4) };

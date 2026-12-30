@@ -3105,10 +3105,11 @@ poll intervals old, so check the age before acting on it.
   `storage_pressure`). The existing `jobs` block retains cumulative counts/rates and the cumulative `sextant_job_success_rate`
   gauge is informational only; `low_success_rate` uses the 24 h rolling-window rate below. A separate `recent_jobs` block reports terminal jobs by `completed_at`
   over a rolling 24-hour window (`window_start_unix_ms` inclusive, `window_end_unix_ms` exclusive),
-  including bounds, sample count and recent rates. Its rates are null with no samples. `low_success_rate` (recent complete + partial / recent terminal),
-  `low_completeness_rate`
-  and pilot `snapshot_completeness` use recent complete jobs / recent terminal jobs: partial jobs still
-  count as successful publication but not as complete. The existing `AlertThresholds` programmatic
+  including bounds, sample count and recent rates. `sample_count` includes all terminal outcomes.
+  Both rates and the minimum-sample gate use only `complete + partial + failed`. Unsupported and
+  cancelled jobs remain visible separately. With no eligible jobs both rates are null.
+  `low_success_rate` counts complete and partial publications as successes. `low_completeness_rate`
+  and pilot `snapshot_completeness` count only complete publications in the numerator. The existing `AlertThresholds` programmatic
   configuration sets `CompletenessRateWarn` (default 0.90), `CompletenessRateCrit` (0.50), and the shared
   `SuccessRateMinSamples` (5). Rates strictly below a threshold fire; equality does not cross that
   threshold. With fewer than the minimum recent samples, completeness is not assessed, not proven healthy.

@@ -102,7 +102,7 @@ public static class PilotReadiness
         var untrusted = input.WorkloadClass == PilotWorkloadClass.UntrustedMultiTenant;
         var hasCritical = input.Alerts.Any(a => a.Level == AlertLevel.Critical);
         var completenessAssessed = input.RecentJobs is { } jobs &&
-                                   jobs.SampleCount >= Math.Max(1, t.SuccessRateMinSamples);
+                                   jobs.RateSampleCount >= Math.Max(1, t.SuccessRateMinSamples);
         var completenessPassed = completenessAssessed &&
                                  input.RecentJobs!.CompletenessRate >= t.CompletenessRateWarn;
 
@@ -185,7 +185,7 @@ public static class PilotReadiness
                 Blocking = untrusted,
                 Message = !completenessAssessed
                     ? $"Recent snapshot completeness is not assessed: need at least {Math.Max(1, t.SuccessRateMinSamples)} " +
-                      $"terminal jobs in the last 24 hours; observed {input.RecentJobs?.SampleCount ?? 0}."
+                      $"complete, partial or failed jobs in the last 24 hours; observed {input.RecentJobs?.RateSampleCount ?? 0}."
                     : completenessPassed
                         ? $"Recent job completeness rate {input.RecentJobs!.CompletenessRate:P0} meets threshold {t.CompletenessRateWarn:P0}."
                         : $"Recent job completeness rate {input.RecentJobs!.CompletenessRate:P0} is below threshold {t.CompletenessRateWarn:P0}. " +
