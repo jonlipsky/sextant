@@ -17,6 +17,27 @@ public sealed partial class SnapshotService
     private readonly ReportCountCache _reportCounts = new();
     private PeriodicTimer? _freshnessTimer;
 
+    private readonly StatusRefresh<MetricsSnapshot> _httpMetrics = new();
+    private readonly StatusRefresh<StatusReport> _httpReports = new();
+    internal TimeSpan StatusWait { get; set; } = TimeSpan.FromMilliseconds(1500);
+
+    internal Action? MetricsComputeHook { get; set; }
+
+    public Task<MetricsSnapshot?> ReadMetricsAsync(IReadOnlySet<string>? visible, CancellationToken ct) =>
+        _httpMetrics.ReadAsync(ReportScope(visible, []),
+            () =>
+            {
+                MetricsComputeHook?.Invoke();
+                return Task.FromResult(CollectMetrics(visibleRepositoryKeys: visible));
+            }, StatusWait, ct);
+
+    public Task<StatusReport?> ReadReportAsync(IReadOnlySet<string>? visible, IReadOnlyList<string> granted, CancellationToken ct) =>
+        _httpReports.ReadAsync(ReportScope(visible, granted), async () =>
+        {
+            var report = await BuildStatusReportAsync(visible, granted, _lifetime.Token).ConfigureAwait(false);
+            return visible is null ? report with { QueuedEnsures = CollectQueuedEnsureMetrics() } : report;
+        }, StatusWait, ct);
+
     private static readonly TimeSpan ReportCacheTtl = TimeSpan.FromMinutes(10);
     private const int ReportCacheMaxScopes = 64;
     private readonly Lock _reportLock = new();

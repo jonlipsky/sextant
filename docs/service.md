@@ -3045,6 +3045,17 @@ For the same reason a user caller (`act=user` assertion) on the control plane is
 `403 caller_not_allowed` on metrics, audit and pilot (issue #193), so it can never read other callers' audit
 rows.
 
+Metrics and reports wait up to 1.5 seconds for collection after resolving grants. Concurrent callers
+with the same visibility share the work. If it takes longer, collection continues and the endpoint
+returns the last result for that scope (up to 64 scopes per endpoint). Check `X-Sextant-Age-Seconds`
+for the age of the returned snapshot, including reports served from the ten-minute cache.
+Before the first result, HTTP 503 (with `Retry-After: 30`) carries `{"status":"incomplete","measured":false}` for JSON metrics
+or `{"status":"incomplete","counts_complete":false}` for reports. Prometheus gets only
+`sextant_metrics_measured 0` until a snapshot exists, then `sextant_metrics_measured 1` alongside
+the measured series. Use `time() - sextant_metrics_collected_timestamp_seconds` for age in PromQL.
+Volume and total byte series are omitted until all volumes have been measured. A slow refresh can leave the last result several
+poll intervals old, so check the age before acting on it.
+
 - **`GET /control/report`** is the operator status report the `sextant` app emails daily: which repositories are
   indexed and how much. Authorization is exactly `/control/metrics`: the control token; an assertion-less call
   (the operator) sees every repository; an application caller sees only the repositories its tenant holds a
@@ -3076,12 +3087,12 @@ rows.
   - `storage` (`catalog_bytes`, `catalog_free_ratio`): operator only; omitted for an application caller.
   - **Cost and bounds.** Reads only, never the write gate. At most one report computes at once; a concurrent
     request for the same caller scope shares its result, another scope waits its turn. A complete report is cached
-    whole per caller scope for 10 minutes; an incomplete one is not, so the next request continues counting. Each
+    whole per caller scope for 10 minutes; an incomplete one is only a fallback while the next request continues counting. Each
     count (`snapshot_projects`, `ix_files_path`, `ix_symbols_project_access`: covering index range counts) is its own
     short read on its own connection, so no read transaction stays open across counts. A finished count is cached by
     snapshot at once (immutable; 20,000 entries), and counting goes to the least recently attempted repository
     first, so one that never finishes cannot starve the rest. The computation belongs to the service: it stops at
-    `ReportBudget` (default 30 s) or shutdown even if the caller is gone; an overrun of the cheap reads answers
+    `ReportBudget` (default 30 s) or shutdown even if the caller is gone; an overrun of the cheap reads within the HTTP wait answers
     `503 {"status":"unavailable","reason":"report_timeout"}`. Measured on a read-only copy of the 27 GB catalog (9
     default snapshots, up to 152 projects, 9,071 documents, 147,732 symbols): every count was 0.00 to 0.08 s
     (documents at most 0.08 s, symbols at most 0.03 s, projects 0.00 s), possibly with a warm page cache.
