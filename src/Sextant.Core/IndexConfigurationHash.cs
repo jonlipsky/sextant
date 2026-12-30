@@ -118,8 +118,11 @@ public static class IndexConfigurationHash
     /// <c>"14"</c> to <c>"15"</c> (issue #454): compilation windows keep synthesized WPF code-behind,
     /// and binding coverage reports the most frequent unbound names with sample locations.
     /// </para>
+    /// <para>
+    /// 19 to 20 (#501): platform reference pack fallback now supplies workload implicit imports.
+    /// </para>
     /// </remarks>
-    public const string AnalyzerVersion = "19";
+    public const string AnalyzerVersion = "20";
 
     /// <summary>
     /// Computes the configuration hash for a resolved profile. The canonical pre-image is a fixed,
