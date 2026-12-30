@@ -47,6 +47,9 @@ public sealed class EvaluationGlobalPropertiesTests
 
         var properties = EvaluationGlobalProperties.For([project], dotnetRoot);
 
+        var imports = File.ReadAllText(properties.Single(p => p.Key == "CustomBeforeDirectoryBuildProps").Value);
+        Assert.IsFalse(imports.Contains("-ios", StringComparison.OrdinalIgnoreCase));
+        StringAssert.Contains(imports, "-maccatalyst");
         var customProps = properties.Single(p => p.Key == "BeforeTargetFrameworkInferenceTargets").Value;
         var contents = File.ReadAllText(customProps);
         Assert.IsFalse(contents.Contains("net10.0-ios'", StringComparison.Ordinal), "the installed iOS workload is not overridden");
@@ -68,8 +71,11 @@ public sealed class EvaluationGlobalPropertiesTests
         var project = Project("Android",
             "<TargetFrameworks>net10.0;net10.0-android;net10.0-android36.1;net9.0-android</TargetFrameworks>");
 
-        var import = EvaluationGlobalProperties.For([project], dotnetRoot).Single();
-        Assert.AreEqual("BeforeTargetFrameworkInferenceTargets", import.Key);
+        var properties = EvaluationGlobalProperties.For([project], dotnetRoot);
+        Assert.IsTrue(properties.Any(p => p.Key == "CustomBeforeDirectoryBuildProps"));
+        var import = properties.Single(p => p.Key == "BeforeTargetFrameworkInferenceTargets");
+        var withoutPacks = EvaluationGlobalProperties.For([project], dotnetRoot, enableAppleRestoreTargeting: false);
+        Assert.AreEqual(import, withoutPacks.Single());
         var contents = File.ReadAllText(import.Value);
         StringAssert.Contains(contents, "'$(TargetFramework)' == 'net10.0-android'");
         StringAssert.Contains(contents, "<TargetPlatformVersion Condition=\"'$(TargetPlatformVersion)' == ''\">36.0</TargetPlatformVersion>");

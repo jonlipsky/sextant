@@ -37,7 +37,7 @@ public static class EvaluationGlobalProperties
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
 
     private static readonly Regex AndroidMarker = new(
-        @"(?:\bnet10(?:\.0)?|\))-android\b|<\s*UseMaui\b[^>]*>\s*true\s*<",
+        @"(?:\bnet10(?:\.0)?|\))-android(?:36(?:\.0)?)?\b|<\s*UseMaui\b[^>]*>\s*true\s*<",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
 
     private static readonly Regex XmlComment = new(
@@ -64,7 +64,8 @@ public static class EvaluationGlobalProperties
             properties.AddRange(WindowsTargeting);
         properties.AddRange(PlatformRestoreTargeting.PropertiesFor(dotnetRoot,
             apple: enableAppleRestoreTargeting && TargetsApplePlatforms(paths),
-            android: TargetsMarker(paths, AndroidMarker)));
+            android: TargetsMarker(paths, AndroidMarker),
+            enableImplicitImports: enableAppleRestoreTargeting));
         return properties;
     }
 

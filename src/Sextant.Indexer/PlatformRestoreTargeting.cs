@@ -8,7 +8,7 @@ internal static class PlatformRestoreTargeting
     private const string BeforeTargetFrameworkInferenceTargets = "BeforeTargetFrameworkInferenceTargets";
     private static readonly object FileGate = new();
 
-    internal static IReadOnlyList<KeyValuePair<string, string>> PropertiesFor(string? dotnetRoot, bool apple, bool android)
+    internal static IReadOnlyList<KeyValuePair<string, string>> PropertiesFor(string? dotnetRoot, bool apple, bool android, bool enableImplicitImports)
     {
         if (string.IsNullOrWhiteSpace(dotnetRoot) || !Directory.Exists(dotnetRoot))
             return [];
@@ -21,9 +21,52 @@ internal static class PlatformRestoreTargeting
             return [];
 
         var props = GenerateProps(defaults, androidDefault);
-        if (props.Length == 0)
-            return [];
+        var targeting = new KeyValuePair<string, string>(BeforeTargetFrameworkInferenceTargets, WriteProps(props));
+        if (!enableImplicitImports)
+            return [targeting];
 
+        // Using items must precede project and Directory.Build.props removals. MSBuild evaluates
+        // item conditions after properties, so the final TFM and opt-outs are available here.
+        return [
+            targeting,
+            new("CustomBeforeDirectoryBuildProps", WriteProps(ImplicitImports(defaults, androidDefault)))
+        ];
+    }
+
+    private static string ImplicitImports(IReadOnlyList<PlatformPackDefaultTarget> defaults, bool android)
+    {
+        // Ref packs contain assemblies only. Mirror Microsoft.{platform}.Sdk.ImplicitNamespaceImports.props
+        // (Apple 26.0.11017) and Sdk/AutoImport.props (Microsoft.Android.Sdk 36.1.30).
+        // Bundle is an alias: importing all of Android.OS introduces ambiguous names.
+        var lines = new List<string> { "<Project>" };
+        void Add(int major, string platform, params string[] namespaces)
+        {
+            var suffix = platform == "android" ? @"(36(\.0)?)?" : "[0-9.]*";
+            lines.Add($"""
+                  <ItemGroup Condition="'$(Language)' == 'C#' And '$(DisableImplicitNamespaceImports)' != 'true'
+                      And ('$(ImplicitUsings)' == 'true' Or '$(ImplicitUsings)' == 'enable')
+                      And $([System.Text.RegularExpressions.Regex]::IsMatch('$(TargetFramework)', '(?i)^net{major}(\.0)?-{platform}{suffix}$'))">
+                """);
+            foreach (var ns in namespaces)
+                lines.Add($"    <Using Include=\"{ns}\" Platform=\"{platform}\" />");
+            if (platform == "android")
+                lines.Add("""    <Using Include="Android.OS.Bundle" Alias="Bundle" Platform="Android" />""");
+            lines.Add("  </ItemGroup>");
+        }
+
+        foreach (var target in defaults)
+        {
+            var platform = target.Platform.Tfm;
+            Add(target.DotnetMajor, platform, "CoreGraphics", "Foundation", platform == "macos" ? "AppKit" : "UIKit");
+        }
+        if (android)
+            Add(10, "android", "Android.App", "Android.Widget");
+        lines.Add("</Project>");
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    private static string WriteProps(string props)
+    {
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(props))).ToLowerInvariant();
         var directory = Path.Combine(Path.GetTempPath(), "sextant-platform-restore");
         var path = Path.Combine(directory, hash + ".props");
@@ -52,7 +95,7 @@ internal static class PlatformRestoreTargeting
             }
         }
 
-        return [new(BeforeTargetFrameworkInferenceTargets, path)];
+        return path;
     }
 
     internal static string GenerateProps(IReadOnlyList<PlatformPackDefaultTarget> defaults, bool androidDefault)
