@@ -34,8 +34,11 @@ public class ObservabilityHttpTests
         try
         {
             using var cold = await Send(host, "/control/metrics?format=prometheus", ControlToken);
+            Assert.AreEqual(System.Net.HttpStatusCode.ServiceUnavailable, cold.StatusCode);
+            Assert.AreEqual("30", cold.Headers.RetryAfter?.ToString());
             Assert.AreEqual("sextant_metrics_measured 0\n", await cold.Content.ReadAsStringAsync());
             using var json = await Send(host, "/control/metrics", ControlToken);
+            Assert.AreEqual(System.Net.HttpStatusCode.ServiceUnavailable, json.StatusCode);
             StringAssert.Contains(await json.Content.ReadAsStringAsync(), "incomplete");
         }
         finally

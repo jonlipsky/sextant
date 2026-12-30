@@ -628,10 +628,15 @@ public static class ServiceApp
         {
             var visible = MetricsRepositoryVisibility(CallerRequest.Get(req.HttpContext)?.Principal, service);
             var snapshot = await service.ReadMetricsAsync(visible, ct);
+            // Nothing measured yet for this scope (a first collection is still running): a 503, never a 200, so a poller
+            // cannot read the missing series as cleared alerts. The collection continues; a retry gets its result.
             if (snapshot is null)
+            {
+                req.HttpContext.Response.Headers.RetryAfter = "30";
                 return string.Equals(format, "prometheus", StringComparison.OrdinalIgnoreCase)
-                    ? Results.Text("sextant_metrics_measured 0\n", "text/plain; version=0.0.4")
-                    : Results.Json(new { status = "incomplete", measured = false }, ServiceJson.Options);
+                    ? Results.Text("sextant_metrics_measured 0\n", "text/plain; version=0.0.4", statusCode: StatusCodes.Status503ServiceUnavailable)
+                    : Results.Json(new { status = "incomplete", measured = false }, ServiceJson.Options, statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
             SetAge(req, DateTimeOffset.FromUnixTimeMilliseconds(snapshot.CollectedAt));
             return string.Equals(format, "prometheus", StringComparison.OrdinalIgnoreCase)
                 ? Results.Text(PrometheusExposition.Render(snapshot), "text/plain; version=0.0.4")
@@ -652,7 +657,11 @@ public static class ServiceApp
             {
                 var report = await service.ReadReportAsync(visible, granted, ct);
                 if (report is null)
-                    return Results.Json(new { status = "incomplete", counts_complete = false }, ServiceJson.Options);
+                {
+                    req.HttpContext.Response.Headers.RetryAfter = "30";
+                    return Results.Json(new { status = "incomplete", counts_complete = false }, ServiceJson.Options,
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
                 SetAge(req, DateTimeOffset.Parse(report.GeneratedAt, System.Globalization.CultureInfo.InvariantCulture));
                 return Results.Json(report, ServiceJson.Options);
             }

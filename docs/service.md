@@ -3049,7 +3049,7 @@ Metrics and reports wait up to 1.5 seconds for collection after resolving grants
 with the same visibility share the work. If it takes longer, collection continues and the endpoint
 returns the last result for that scope (up to 64 scopes per endpoint). Check `X-Sextant-Age-Seconds`
 for the age of the returned snapshot, including reports served from the ten-minute cache.
-Before the first result, HTTP 200 carries `{"status":"incomplete","measured":false}` for JSON metrics
+Before the first result, HTTP 503 (with `Retry-After: 30`) carries `{"status":"incomplete","measured":false}` for JSON metrics
 or `{"status":"incomplete","counts_complete":false}` for reports. Prometheus gets only
 `sextant_metrics_measured 0` until a snapshot exists, then `sextant_metrics_measured 1` alongside
 the measured series. Use `time() - sextant_metrics_collected_timestamp_seconds` for age in PromQL.

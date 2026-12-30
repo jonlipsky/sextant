@@ -97,7 +97,9 @@ public class StatusReportHttpTests
         host.Service.ReportComputeHook = _ => gate.Wait(TimeSpan.FromSeconds(10));
         try
         {
-            using var cold = await GetAsync(host, null);
+            using var coldResponse = await host.ControlAsync(HttpMethod.Get, "/control/report", ControlToken, null);
+            Assert.AreEqual(HttpStatusCode.ServiceUnavailable, coldResponse.StatusCode);
+            using var cold = JsonDocument.Parse(await coldResponse.Content.ReadAsStringAsync());
             Assert.IsFalse(cold.RootElement.GetProperty("counts_complete").GetBoolean());
             Assert.IsFalse(cold.RootElement.TryGetProperty("totals", out _));
         }
