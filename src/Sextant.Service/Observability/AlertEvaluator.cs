@@ -22,7 +22,7 @@ public sealed record AlertThresholds
     public long StorageWarnBytes { get; init; } = 0;
     public long StorageCritBytes { get; init; } = 0;
 
-    /// <summary>The minimum terminal-job sample size before success/completeness-rate alerts are meaningful.</summary>
+    /// <summary>The minimum number of complete, partial or failed jobs before success/completeness-rate alerts are meaningful.</summary>
     public long SuccessRateMinSamples { get; init; } = 5;
 
     public static readonly AlertThresholds Default = new();
@@ -73,10 +73,10 @@ public static class AlertEvaluator
         // Low success: evaluated over the 24 h rolling window so it clears once an incident is fixed.
         // Partial snapshots still count as successfully published.
         var recentJobs = snapshot.RecentJobs;
-        if (recentJobs.SampleCount >= Math.Max(1, t.SuccessRateMinSamples))
+        if (recentJobs.RateSampleCount >= Math.Max(1, t.SuccessRateMinSamples))
         {
             var success = recentJobs.SuccessRate!.Value;
-            var window = $"across {recentJobs.SampleCount} jobs completed from " +
+            var window = $"across {recentJobs.RateSampleCount} jobs completed from " +
                          $"{recentJobs.WindowStartUnixMs} to {recentJobs.WindowEndUnixMs} Unix ms.";
             if (success < t.SuccessRateCrit)
                 alerts.Add(new Alert
@@ -96,7 +96,7 @@ public static class AlertEvaluator
                 });
         }
 
-        if (recentJobs.SampleCount >= Math.Max(1, t.SuccessRateMinSamples))
+        if (recentJobs.RateSampleCount >= Math.Max(1, t.SuccessRateMinSamples))
         {
             var completeness = recentJobs.CompletenessRate!.Value;
             if (completeness < t.CompletenessRateCrit)
@@ -105,7 +105,7 @@ public static class AlertEvaluator
                     Id = "low_completeness_rate",
                     Level = AlertLevel.Critical,
                     Message = $"Recent job completeness rate {completeness:P0} is below critical threshold " +
-                              $"{t.CompletenessRateCrit:P0} across {recentJobs.SampleCount} jobs " +
+                              $"{t.CompletenessRateCrit:P0} across {recentJobs.RateSampleCount} jobs " +
                               $"completed from {recentJobs.WindowStartUnixMs} to {recentJobs.WindowEndUnixMs} Unix ms. " +
                               "Inspect coverage.reasons and the solutions config."
                 });
@@ -115,7 +115,7 @@ public static class AlertEvaluator
                     Id = "low_completeness_rate",
                     Level = AlertLevel.Warning,
                     Message = $"Recent job completeness rate {completeness:P0} is below warning threshold " +
-                              $"{t.CompletenessRateWarn:P0} across {recentJobs.SampleCount} jobs " +
+                              $"{t.CompletenessRateWarn:P0} across {recentJobs.RateSampleCount} jobs " +
                               $"completed from {recentJobs.WindowStartUnixMs} to {recentJobs.WindowEndUnixMs} Unix ms. " +
                               "Inspect coverage.reasons and the solutions config."
                 });
