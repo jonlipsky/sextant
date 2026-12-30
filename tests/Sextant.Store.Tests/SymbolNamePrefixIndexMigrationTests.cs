@@ -74,6 +74,7 @@ public class SymbolNamePrefixIndexMigrationTests
         Assert.Contains(42, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains(43, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains(44, IndexDatabase.IdentityNeutralMigrations);
+        Assert.Contains(45, IndexDatabase.IdentityNeutralMigrations);
         Assert.Contains("pending_refreshes", IndexDatabase.ServiceJobTables);
         Assert.Contains("completed_refresh_admissions", IndexDatabase.ServiceJobTables);
         Assert.Contains("branch_intents", IndexDatabase.ServiceJobTables);

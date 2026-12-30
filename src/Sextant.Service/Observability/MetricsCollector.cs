@@ -97,12 +97,16 @@ public sealed class MetricsCollector(
         using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             SELECT r.remote_url, b.name, MAX(0, COALESCE((
-                SELECT MAX(s.published_at)
+                SELECT s.published_at
                 FROM snapshots s
-                JOIN snapshot_jobs j ON j.snapshot_id = s.id AND COALESCE(j.branch_name, 'main') = b.name
-                WHERE s.repository_id = r.id AND j.status IN ('complete', 'partial')
+                WHERE s.repository_id = r.id
                   AND s.status = 'complete' AND s.commit_id IS NOT NULL AND s.is_overlay = 0
                   AND s.is_provider = 0 AND s.working_tree_delta IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM snapshot_jobs j
+                      WHERE j.snapshot_id = s.id AND COALESCE(j.branch_name, 'main') = b.name
+                        AND j.status IN ('complete', 'partial'))
+                ORDER BY s.published_at DESC LIMIT 1
             ) - current.published_at, 0)) / 1000.0
             FROM branches b
             JOIN repositories r ON r.id = b.repository_id

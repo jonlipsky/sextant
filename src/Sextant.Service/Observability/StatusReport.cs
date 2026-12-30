@@ -482,16 +482,19 @@ public static class StatusReportBuilder
     {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT repository_url, commit_sha FROM (
-                SELECT repository_url, commit_sha, status, last_error,
-                       ROW_NUMBER() OVER (PARTITION BY repository_url
-                                          ORDER BY COALESCE(completed_at, updated_at) DESC, id DESC) AS rn
-                FROM snapshot_jobs
-                WHERE status NOT IN (@queued, @running)
-                  AND repository_url IN (SELECT repository_url FROM snapshot_jobs WHERE status = @unsupported))
-            WHERE rn = 1 AND status = @unsupported
+            WITH candidates AS (
+                SELECT DISTINCT repository_url FROM snapshot_jobs WHERE status = @unsupported
+            )
+            SELECT j.repository_url, j.commit_sha
+            FROM candidates c
+            CROSS JOIN snapshot_jobs j
+            WHERE j.id = (
+                SELECT id FROM snapshot_jobs
+                WHERE repository_url = c.repository_url AND status NOT IN (@queued, @running)
+                ORDER BY COALESCE(completed_at, updated_at) DESC, id DESC LIMIT 1)
+              AND j.status = @unsupported
               AND (substr(last_error, 1, @len1) = @prefix1 OR substr(last_error, 1, @len2) = @prefix2)
-            ORDER BY repository_url
+            ORDER BY j.repository_url
             LIMIT @limit;
             """;
         cmd.Parameters.AddWithValue("@queued", SnapshotJobStatus.Queued);

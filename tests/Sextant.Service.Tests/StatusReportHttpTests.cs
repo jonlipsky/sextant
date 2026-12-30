@@ -89,6 +89,29 @@ public class StatusReportHttpTests
         doc.RootElement.GetProperty("repositories").EnumerateArray().Select(r => r.GetProperty("repository").GetString()!).ToList();
 
     [TestMethod]
+    public async Task SlowReport_ReturnsIncompleteThenPublishesTheSharedResult()
+    {
+        await using var host = await StartAsync();
+        using var gate = new ManualResetEventSlim();
+        host.Service.StatusWait = TimeSpan.FromMilliseconds(50);
+        host.Service.ReportComputeHook = _ => gate.Wait(TimeSpan.FromSeconds(10));
+        try
+        {
+            using var cold = await GetAsync(host, null);
+            Assert.IsFalse(cold.RootElement.GetProperty("counts_complete").GetBoolean());
+            Assert.IsFalse(cold.RootElement.TryGetProperty("totals", out _));
+        }
+        finally
+        {
+            gate.Set();
+        }
+        host.Service.StatusWait = TimeSpan.FromSeconds(5);
+        using var response = await host.ControlAsync(HttpMethod.Get, "/control/report", ControlToken, null);
+        Assert.IsTrue(response.Headers.Contains("X-Sextant-Age-Seconds"));
+        Assert.AreEqual(1, host.Service.ReportComputations);
+    }
+
+    [TestMethod]
     public async Task Operator_SeesEveryRepository_WithVerdicts_AndFixedGapCategories()
     {
         await using var host = await StartAsync();

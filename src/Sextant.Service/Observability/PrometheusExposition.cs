@@ -20,6 +20,8 @@ public static class PrometheusExposition
     public static string Render(MetricsSnapshot s)
     {
         var sb = new StringBuilder();
+        Gauge(sb, "sextant_metrics_measured", "Whether a metrics snapshot is available.", 1);
+        Gauge(sb, "sextant_metrics_collected_timestamp_seconds", "When snapshot collection started.", s.CollectedAt / 1000.0);
 
         Gauge(sb, "sextant_indexing_latency_p50_ms", "Indexing latency p50 (ms).", s.IndexingLatency.P50Ms);
         Gauge(sb, "sextant_indexing_latency_p95_ms", "Indexing latency p95 (ms).", s.IndexingLatency.P95Ms);
@@ -76,10 +78,13 @@ public static class PrometheusExposition
         if (s.Storage.DataVolumeFreeRatio is double free)
             Gauge(sb, "sextant_data_volume_free_ratio", "Available fraction of the catalog volume.", free);
         Gauge(sb, "sextant_storage_catalog_bytes", "Catalog on-disk bytes.", s.Storage.CatalogBytes);
-        Gauge(sb, "sextant_storage_artifact_bytes", "Artifact volume bytes.", s.Storage.ArtifactBytes);
-        Gauge(sb, "sextant_storage_cache_bytes", "Cache volume bytes.", s.Storage.CacheBytes);
-        Gauge(sb, "sextant_storage_checkout_bytes", "Checkout volume bytes.", s.Storage.CheckoutBytes);
-        Gauge(sb, "sextant_storage_total_bytes", "Total durable storage bytes.", s.Storage.TotalBytes);
+        if (s.Storage.VolumesMeasured)
+        {
+            Gauge(sb, "sextant_storage_artifact_bytes", "Artifact volume bytes.", s.Storage.ArtifactBytes);
+            Gauge(sb, "sextant_storage_cache_bytes", "Cache volume bytes.", s.Storage.CacheBytes);
+            Gauge(sb, "sextant_storage_checkout_bytes", "Checkout volume bytes.", s.Storage.CheckoutBytes);
+            Gauge(sb, "sextant_storage_total_bytes", "Total durable storage bytes.", s.Storage.TotalBytes);
+        }
 
         Gauge(sb, "sextant_ensure_reuse_rate", "Fraction of ensure requests that reused prior work.",
             s.CacheReuse.EnsureReuseRate);

@@ -25,6 +25,50 @@ public class ObservabilityHttpTests
     private const string QueryToken = "query-secret";
 
     [TestMethod]
+    public async Task SlowMetrics_OmitUnmeasuredSeries_AndReuseOnlyTheSameScope()
+    {
+        await using var host = await Harness.StartAsync();
+        using var gate = new ManualResetEventSlim();
+        host.Service.StatusWait = TimeSpan.FromMilliseconds(50);
+        host.Service.MetricsComputeHook = () => gate.Wait(TimeSpan.FromSeconds(10));
+        try
+        {
+            using var cold = await Send(host, "/control/metrics?format=prometheus", ControlToken);
+            Assert.AreEqual("sextant_metrics_measured 0\n", await cold.Content.ReadAsStringAsync());
+            using var json = await Send(host, "/control/metrics", ControlToken);
+            StringAssert.Contains(await json.Content.ReadAsStringAsync(), "incomplete");
+        }
+        finally
+        {
+            gate.Set();
+        }
+
+        host.Service.StatusWait = TimeSpan.FromSeconds(5);
+        var first = await host.Service.ReadMetricsAsync(null, CancellationToken.None);
+        Assert.IsNotNull(first);
+        var rendered = Sextant.Service.Observability.PrometheusExposition.Render(first with
+        {
+            Storage = first.Storage with { VolumesMeasured = false }
+        });
+        StringAssert.Contains(rendered, "sextant_metrics_collected_timestamp_seconds");
+        Assert.IsFalse(rendered.Contains("sextant_storage_total_bytes"));
+        gate.Reset();
+        host.Service.StatusWait = TimeSpan.FromMilliseconds(50);
+        try
+        {
+            Assert.AreSame(first, await host.Service.ReadMetricsAsync(null, CancellationToken.None));
+            Assert.IsNull(await host.Service.ReadMetricsAsync(new HashSet<string>(), CancellationToken.None));
+        }
+        finally
+        {
+            gate.Set();
+            host.Service.StatusWait = TimeSpan.FromSeconds(5);
+            await host.Service.ReadMetricsAsync(null, CancellationToken.None);
+            await host.Service.ReadMetricsAsync(new HashSet<string>(), CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
     public async Task Metrics_WithQueryToken_IsDenied_LeakageGuard()
     {
         await using var host = await Harness.StartAsync();

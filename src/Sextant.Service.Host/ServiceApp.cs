@@ -620,10 +620,19 @@ public static class ServiceApp
         // The per-repository freshness series name repositories of every tenant, so an application caller gets only the
         // repositories its own tenant holds a grant for. An assertion-less call is the operator's own access (all of
         // them); a caller whose tenant cannot be established, or that is not an application, gets none.
-        control.MapGet("/metrics", (string? format, HttpRequest req, SnapshotService service) =>
+        static void SetAge(HttpRequest req, DateTimeOffset at) =>
+            req.HttpContext.Response.Headers["X-Sextant-Age-Seconds"] =
+                Math.Max(0, (long)(DateTimeOffset.UtcNow - at).TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        control.MapGet("/metrics", async (string? format, HttpRequest req, SnapshotService service, CancellationToken ct) =>
         {
-            var snapshot = service.CollectMetrics(
-                visibleRepositoryKeys: MetricsRepositoryVisibility(CallerRequest.Get(req.HttpContext)?.Principal, service));
+            var visible = MetricsRepositoryVisibility(CallerRequest.Get(req.HttpContext)?.Principal, service);
+            var snapshot = await service.ReadMetricsAsync(visible, ct);
+            if (snapshot is null)
+                return string.Equals(format, "prometheus", StringComparison.OrdinalIgnoreCase)
+                    ? Results.Text("sextant_metrics_measured 0\n", "text/plain; version=0.0.4")
+                    : Results.Json(new { status = "incomplete", measured = false }, ServiceJson.Options);
+            SetAge(req, DateTimeOffset.FromUnixTimeMilliseconds(snapshot.CollectedAt));
             return string.Equals(format, "prometheus", StringComparison.OrdinalIgnoreCase)
                 ? Results.Text(PrometheusExposition.Render(snapshot), "text/plain; version=0.0.4")
                 : Results.Json(snapshot, ServiceJson.Options);
@@ -641,10 +650,10 @@ public static class ServiceApp
                 : [];
             try
             {
-                var report = await service.BuildStatusReportAsync(visible, granted, ct);
-                // The queue is node-wide, so only an operator report (no tenant caller) may include it.
-                if (caller is null)
-                    report = report with { QueuedEnsures = service.CollectQueuedEnsureMetrics() };
+                var report = await service.ReadReportAsync(visible, granted, ct);
+                if (report is null)
+                    return Results.Json(new { status = "incomplete", counts_complete = false }, ServiceJson.Options);
+                SetAge(req, DateTimeOffset.Parse(report.GeneratedAt, System.Globalization.CultureInfo.InvariantCulture));
                 return Results.Json(report, ServiceJson.Options);
             }
             catch (TimeoutException)
