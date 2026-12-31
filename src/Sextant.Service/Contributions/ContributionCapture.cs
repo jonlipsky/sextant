@@ -125,8 +125,10 @@ public static class ContributionCapture
                         "committed state may differ from the declared commit.");
             }
 
-            // The IndexDatabase is disposed (WAL checkpoint-truncated) before we open the payload afresh, so
-            // the manifest is built from the self-contained committed catalog file.
+            // The IndexDatabase is disposed (WAL checkpoint-truncated) before we open the payload afresh.
+            // Canonicalize it first so wall-clock columns, producer-local paths, and SQLite page layout do
+            // not leak machine/time identity into the payload bytes (issue #507).
+            ContributionPayloadCanonicalizer.CanonicalizeFile(payloadDbPath);
             var manifest = BuildManifest(payloadDbPath, identityHash, request);
             var payloadBytes = await File.ReadAllBytesAsync(payloadDbPath, cancellationToken).ConfigureAwait(false);
             return ContributionArtifact.Create(manifest, payloadBytes);
@@ -152,7 +154,7 @@ public static class ContributionCapture
         var content = write.Parameters.Add("@content", SqliteType.Blob);
         using var read = db.CreateCommand();
         read.Transaction = transaction;
-        read.CommandText = "SELECT DISTINCT content_hash FROM file_versions";
+        read.CommandText = "SELECT content_hash FROM file_versions GROUP BY content_hash ORDER BY content_hash;";
         using (var reader = read.ExecuteReader())
             while (reader.Read())
             {

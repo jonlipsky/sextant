@@ -59,11 +59,55 @@ public sealed class ContributionIngestTests
 
         // The manifest is a pure derivation of the committed inputs (repo/commit/capability/project graph +
         // fingerprints), so identical inputs yield a byte-identical manifest and therefore an identical
-        // ManifestHash. (The full content address also folds in the raw payload SQLite bytes, which are not
-        // guaranteed byte-stable across two independent index builds; literal-bytes idempotency is pinned
-        // separately by Re_uploading_the_same_artifact_is_a_duplicate_no_op.)
+        // canonical ManifestHash and ContentAddress (issue #507).
         Assert.AreEqual(a.Manifest.ManifestHash, b.Manifest.ManifestHash,
             "the manifest derivation must be deterministic for identical committed inputs");
+        Assert.AreEqual(a.ContentAddress, b.ContentAddress);
+        Assert.AreEqual(a.WireHash, b.WireHash);
+    }
+
+    [TestMethod]
+    public async Task Different_producers_of_identical_work_dedupe_to_one_canonical_content_hash()
+    {
+        var service = Start();
+        var spec = new[] { new PayloadProjectSpec("src/App/App.csproj", "net8.0") };
+        var local = ContributionTestFixtures.BuildArtifact(Repo, Commit, CapLinux, spec);
+        var remote = ContributionTestFixtures.BuildArtifact(
+            Repo, Commit, CapLinux, spec,
+            payloadNowUnixMs: ContributionTestFixtures.DefaultNowUnixMs + 86_400_000,
+            manifestCreatedAtUnixMs: ContributionTestFixtures.DefaultNowUnixMs + 86_400_000,
+            provenance: new ContributionProvenance
+            {
+                Tenant = "octo",
+                Producer = "other-worker",
+                CliVersion = "different-cli",
+                ExecutionProvenance = "ci-run-2"
+            });
+        Assert.AreNotEqual(local.WireHash, remote.WireHash);
+        Assert.AreEqual(local.ContentAddress, remote.ContentAddress);
+
+        var first = await service.IngestContributionAsync(new IngestContributionRequest { Artifact = local.ToArray() });
+        var second = await service.IngestContributionAsync(new IngestContributionRequest { Artifact = remote.ToArray() });
+
+        Assert.AreEqual(ContributionIngestStatus.Complete, first.Status);
+        Assert.AreEqual(ContributionIngestStatus.Duplicate, second.Status,
+            "canonical deduplication must recognize the second producer's artifact as the same work");
+        Assert.AreEqual(first.ContentHash, second.ContentHash);
+    }
+
+    [TestMethod]
+    public async Task Version_1_artifact_is_still_accepted_by_the_service()
+    {
+        var service = Start();
+        var v1 = ContributionTestFixtures.BuildArtifact(Repo, Commit, CapLinux,
+            [new PayloadProjectSpec("src/App/App.csproj", "net8.0")],
+            mutateManifest: m => m with { Version = "1" });
+
+        var result = await service.IngestContributionAsync(new IngestContributionRequest { Artifact = v1.ToArray() });
+
+        Assert.IsTrue(result.Accepted, result.Message);
+        Assert.AreEqual(ContributionIngestStatus.Complete, result.Status);
+        Assert.AreEqual(v1.ContentAddress, result.ContentHash);
     }
 
     // ---- criterion 2: re-uploading the same contribution is a content-addressed no-op --------------------

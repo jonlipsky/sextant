@@ -19,9 +19,9 @@ internal sealed record PayloadProjectSpec(string RepoRelativePath, string? Targe
 /// </summary>
 internal static class ContributionTestFixtures
 {
-    // Fixed manifest creation timestamp so the manifest derivation is byte-deterministic in tests
-    // (the only otherwise-varying manifest field is CreatedAtUnixMs).
-    private const long ManifestCreatedAtUnixMs = 1_700_000_000_000L;
+    // Fixed deterministic timestamps so the fixture payload/manifest are byte-deterministic unless a test
+    // explicitly varies the clock (the manifest creation timestamp is provenance, excluded from the digest).
+    internal const long DefaultNowUnixMs = 1_700_000_000_000L;
 
     /// <summary>
     /// Builds a content-addressed contribution artifact for <paramref name="projects"/> at the given
@@ -38,6 +38,9 @@ internal static class ContributionTestFixtures
         string producer = "ci-runner",
         bool workingTreeDirty = false,
         bool stableCanonicalIds = false,
+        long payloadNowUnixMs = DefaultNowUnixMs,
+        long manifestCreatedAtUnixMs = DefaultNowUnixMs,
+        ContributionProvenance? provenance = null,
         Func<ContributionManifest, ContributionManifest>? mutateManifest = null)
     {
         var dbPath = Path.Combine(Path.GetTempPath(), $"sextant_payload_{Guid.NewGuid():N}.db");
@@ -50,19 +53,22 @@ internal static class ContributionTestFixtures
             using (var db = new IndexDatabase(dbPath))
             {
                 db.RunMigrations();
-                identityHash = BuildCompletePayloadSnapshot(db, repository, commit, capabilityFingerprint, projects, stableCanonicalIds);
+                identityHash = BuildCompletePayloadSnapshot(
+                    db, repository, commit, capabilityFingerprint, projects, stableCanonicalIds, payloadNowUnixMs);
             }
             SqliteConnection.ClearAllPools();
 
+            ContributionPayloadCanonicalizer.CanonicalizeFile(dbPath);
+
             using (var conn = OpenReadOnly(dbPath))
             {
-                manifest = ContributionManifestBuilder.Build(conn, identityHash, new ContributionProvenance
+                manifest = ContributionManifestBuilder.Build(conn, identityHash, provenance ?? new ContributionProvenance
                 {
                     Tenant = tenant,
                     Producer = producer,
                     CliVersion = "test-cli",
                     WorkingTreeDirty = workingTreeDirty
-                }, ManifestCreatedAtUnixMs);
+                }, manifestCreatedAtUnixMs);
             }
 
             if (mutateManifest is not null)
@@ -82,11 +88,10 @@ internal static class ContributionTestFixtures
     /// <summary>Inserts a complete snapshot (repo + commit + run + snapshot + projects/symbols) and returns its identity hash.</summary>
     private static string BuildCompletePayloadSnapshot(
         IndexDatabase db, string repository, string commit, string capabilityFingerprint,
-        IReadOnlyList<PayloadProjectSpec> projects, bool stableCanonicalIds = false)
+        IReadOnlyList<PayloadProjectSpec> projects, bool stableCanonicalIds = false, long now = DefaultNowUnixMs)
     {
         var conn = db.GetConnection();
         var snapshots = new SnapshotStore(conn);
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         var identity = new SnapshotIdentity
         {
