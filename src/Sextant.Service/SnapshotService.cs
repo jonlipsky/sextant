@@ -1519,7 +1519,14 @@ public sealed partial class SnapshotService : IDisposable
             if (ensureIntent is not null
                 && ReadCatalog(conn => new BranchIntentStore(conn).Get(ensureIntent.Id))
                     is { State: "settled", Outcome: "coalesced" } replaced)
-                return CoalescedEnsureResult(replaced, hash);
+            {
+                // Issue #473: the intent settled while this ensure waited (or before a restart replayed it); its
+                // durable row ends with it, or every restart replays it again and the queue-age gauge never drains.
+                var coalescedResult = CoalescedEnsureResult(replaced, hash);
+                if (hasDurableRow)
+                    DeleteSettledQueuedEnsureLocked(seq, coalescedResult);
+                return coalescedResult;
+            }
 
             // Issue #448: cancellation is checked again at this writer turn, after all earlier queue state has had
             // its chance to change it. The durable row and intent determine whether to register a job.

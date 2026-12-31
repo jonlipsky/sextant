@@ -162,6 +162,18 @@ public sealed partial class SnapshotService
                 return RowDecision.Dropped;
             }
             request = request! with { RestrictsImplicitDefault = row.Restricts, LookupTenant = row.Tenant };
+            if (new BranchIntentStore(conn).GetByQueuedEnsureId(seq) is { State: "settled" } settledIntent)
+            {
+                // Issue #473: the row's intent already has its outcome (coalesced into a later admission, or
+                // settled before a restart), so there is nothing left to run. Drop the orphaned durable row.
+                reason = $"its branch intent already settled ({settledIntent.Outcome})";
+                using var orphan = conn.CreateCommand();
+                orphan.CommandText = "DELETE FROM queued_ensures WHERE seq = @seq;";
+                orphan.Parameters.AddWithValue("@seq", seq);
+                orphan.ExecuteNonQuery();
+                _metrics.RecordQueuedEnsureFinished(seq);
+                return RowDecision.Dropped;
+            }
             if (NeedsBranchConvergence(request))
             {
                 var intents = new BranchIntentStore(conn);
