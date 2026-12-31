@@ -114,6 +114,19 @@ public class StatusReportHttpTests
     }
 
     [TestMethod]
+    public async Task SlowReport_WithWait_AnswersWithTheReportInsteadOfIncomplete()
+    {
+        // A caller that cannot retry (the daily email) asks to wait, so a fresh service with no last report still answers.
+        await using var host = await StartAsync();
+        host.Service.StatusWait = TimeSpan.FromMilliseconds(50);
+        host.Service.ReportComputeHook = _ => Thread.Sleep(TimeSpan.FromMilliseconds(1500));
+        using var response = await host.ControlAsync(HttpMethod.Get, "/control/report?wait=20", ControlToken, null);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.IsTrue(doc.RootElement.TryGetProperty("totals", out _));
+    }
+
+    [TestMethod]
     public async Task Operator_SeesEveryRepository_WithVerdicts_AndFixedGapCategories()
     {
         await using var host = await StartAsync();

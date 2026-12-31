@@ -660,7 +660,10 @@ public static class ServiceApp
                 : [];
             try
             {
-                var report = await service.ReadReportAsync(visible, granted, ct);
+                // ?wait=<seconds>: how long to wait for a computation before answering incomplete (capped by the service).
+                TimeSpan? wait = int.TryParse(req.Query["wait"], System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out var seconds) ? TimeSpan.FromSeconds(seconds) : null;
+                var report = await service.ReadReportAsync(visible, granted, ct, wait);
                 if (report is null)
                 {
                     req.HttpContext.Response.Headers.RetryAfter = "30";
