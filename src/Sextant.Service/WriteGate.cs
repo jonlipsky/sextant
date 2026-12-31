@@ -285,9 +285,11 @@ internal sealed class WriteGate
 
     // A suspended production resumes at the back of the queue. Restore its logical
     // turn so the original caller can still verify ownership and release it once.
-    internal async Task ResumeAsync(Task original)
+    // A short continuation (publishing an uploaded external artifact) may resume as priority, so it does not wait
+    // behind every queued production for a write that takes seconds.
+    internal async Task ResumeAsync(Task original, bool priority = false)
     {
-        var replacement = WaitAsync();
+        var replacement = WaitAsync(priority: priority);
         await replacement.ConfigureAwait(false);
         lock (_lock)
         {
