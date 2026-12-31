@@ -2856,7 +2856,7 @@ of the scheduled daily pass (issue #303).
 
 **Planning and rollout (#504).** API history uses two seeks per distinct commit on
 `ix_api_surface_git_commit` to find the next commit and its newest capture. The protection closure still
-reads snapshot and run metadata. Migration `047_retention_blob_lookup` builds an identity-neutral expression
+reads snapshot and run metadata. Migration `046_retention_blob_lookup` builds an identity-neutral expression
 index over `file_versions` once, synchronously before startup completes. No snapshot rebuild is needed.
 Allow space for the index, temporary sort and WAL. A local synthetic million-row build took about 1.3 seconds
 and 25 MB of index space. Budget minutes on a large busy volume and time a copy first. File-version count
