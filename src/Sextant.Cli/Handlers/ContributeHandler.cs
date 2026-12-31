@@ -1,4 +1,6 @@
 using System.Reflection;
+using Sextant.Service;
+using System.Text.Json;
 using Sextant.Core;
 using Sextant.Core.Platform;
 using Sextant.Indexer;
@@ -11,6 +13,7 @@ internal sealed record ContributeOptions
 {
     public override string ToString() => $"ContributeOptions {{ SolutionPath = {SolutionPath}, Token = ***, other settings = [redacted] }}";
 
+    public string? PlanPath { get; init; }
     public required string SolutionPath { get; init; }
     public string? ServiceUrl { get; init; }
     public string? OutFile { get; init; }
@@ -104,7 +107,34 @@ internal static class ContributeHandler
 {
     public static async Task<int> RunAsync(ContributeOptions options, CancellationToken cancellationToken)
     {
-        var solutionPath = Path.GetFullPath(options.SolutionPath);
+        ExternalPlan? plan = null;
+        if (options.PlanPath != null)
+        {
+            if (options.ServiceUrl != null || options.SolutionPath.Length != 0 || options.AllowDirty || options.Branch != null)
+            {
+                Console.Error.WriteLine("Use --plan with --out from the clean checkout root, without a solution or branch override.");
+                return 1;
+            }
+            try
+            {
+                var json = await File.ReadAllTextAsync(options.PlanPath, cancellationToken);
+                plan = JsonSerializer.Deserialize<ExternalPlan>(json, ServiceJson.Options);
+                if (plan?.Solutions is not { Length: > 0 } || plan.Solutions.Any(p => string.IsNullOrWhiteSpace(p)
+                    || Path.IsPathRooted(p) || p.Replace('\\', '/').Split('/').Contains("..")))
+                    throw new JsonException("Expected checkout-relative solution paths.");
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"Cannot read capture plan: {ex.Message}");
+                return 1;
+            }
+        }
+        if (plan == null && options.SolutionPath.Length == 0)
+        {
+            Console.Error.WriteLine("Specify a solution file or --plan.");
+            return 1;
+        }
+        var solutionPath = Path.GetFullPath(plan?.Solutions[0] ?? options.SolutionPath);
         if (!File.Exists(solutionPath))
         {
             await Console.Error.WriteLineAsync($"Solution file not found: {solutionPath}").ConfigureAwait(false);
@@ -134,7 +164,7 @@ internal static class ContributeHandler
 
         // Resolve the branch ONCE (explicit --branch, else the checked-out branch) and thread the SAME value
         // into both capture and upload, so a default invocation still advances the current branch on publish.
-        var branchName = options.Branch ?? currentBranch;
+        var branchName = plan?.Branch ?? options.Branch ?? currentBranch;
 
         var remoteUrl = ResolveRepositoryUrl(gitRoot!);
         var config = SextantConfiguration.Load();
@@ -164,6 +194,7 @@ internal static class ContributeHandler
         {
             artifact = await ContributionCapture.CaptureAsync(new ContributionCaptureRequest
             {
+                Plan = plan, CheckoutRoot = gitRoot,
                 SolutionPath = solutionPath,
                 RepositoryRemoteUrl = remoteUrl,
                 CommitSha = commitSha,

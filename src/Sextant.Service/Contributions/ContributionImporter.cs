@@ -36,7 +36,7 @@ public sealed class ContributionImporter(SqliteConnection target)
     /// </summary>
     public ContributionImportSummary Import(
         SqliteConnection payload, long payloadSnapshotId, long targetSnapshotId, long targetRepositoryId,
-        ContributionManifest manifest, long now)
+        ContributionManifest manifest, long now, IReadOnlyList<string>? plannedSolutions = null, string? checkout = null)
     {
         var targetSnapshots = new SnapshotStore(target);
         var targetProjects = new ProjectStore(target);
@@ -74,8 +74,22 @@ public sealed class ContributionImporter(SqliteConnection target)
             projectMap[payloadProjectId] = newProjectId;
 
             CopyFilesAndVersions(payload, payloadProjectId, newProjectId, fileVersionMap);
-            symbolsImported += CopySymbols(payload, payloadProjectId, newProjectId, fileVersionMap, symbolMap);        }
+            symbolsImported += CopySymbols(payload, payloadProjectId, newProjectId, fileVersionMap, symbolMap);
+        }
 
+        if (plannedSolutions != null)
+        {
+            CopyPlanGraph(payload, projectMap, plannedSolutions, checkout!, now);
+            var sourceApi = new ApiSurfaceStore(payload);
+            var targetApi = new ApiSurfaceStore(target);
+            foreach (var (original, imported) in projectMap)
+                foreach (var entry in sourceApi.GetByProjectAndCommit(original, manifest.CommitSha))
+                {
+                    entry.ProjectId = imported;
+                    if (entry.SymbolId is long symbol) entry.SymbolId = symbolMap[symbol];
+                    targetApi.Insert(entry);
+                }
+        }
         CopyComments(payload, projectMap, fileVersionMap, symbolMap);
         var occurrencesImported = CopyOccurrences(payload, projectMap, symbolMap, fileVersionMap, occurrenceMap);
         CopyRelationships(payload, projectMap, symbolMap);
@@ -87,6 +101,33 @@ public sealed class ContributionImporter(SqliteConnection target)
             SymbolsImported = symbolsImported,
             OccurrencesImported = occurrencesImported
         };
+    }
+
+    private void CopyPlanGraph(SqliteConnection payload, Dictionary<long, long> projects,
+        IReadOnlyList<string> planned, string checkout, long now)
+    {
+        var source = new SolutionStore(payload);
+        var destination = new SolutionStore(target);
+        var solutions = source.GetAll();
+        if (solutions.Count != planned.Count) throw new InvalidDataException("Solution count mismatch.");
+        foreach (var path in planned.OrderByDescending(p => p.Length))
+        {
+            // Match the relative suffix only. Never persist the worker's absolute checkout path.
+            var match = solutions.Single(s => s.filePath.Replace('\\', '/').EndsWith("/" + path, StringComparison.Ordinal));
+            solutions.Remove(match);
+            var id = destination.Upsert(Path.Combine(checkout, path), Path.GetFileNameWithoutExtension(path), now);
+            foreach (var project in source.GetProjectIds(match.id))
+                destination.AddProjectMapping(id, projects[project]);
+        }
+        var dependencies = new ProjectDependencyStore(payload);
+        var output = new ProjectDependencyStore(target);
+        foreach (var (from, to) in projects)
+            foreach (var edge in dependencies.GetByConsumer(from))
+            {
+                edge.ConsumerProjectId = to;
+                edge.DependencyProjectId = projects[edge.DependencyProjectId];
+                output.Insert(edge);
+            }
     }
 
     /// <summary>

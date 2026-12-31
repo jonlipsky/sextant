@@ -134,6 +134,8 @@ public sealed partial class SnapshotService : IDisposable
         _options = options;
         _worker = worker;
         _paths = paths;
+        _external = new(options, timeProvider ?? TimeProvider.System);
+        _planCheckout = remoteDefaults as ICheckoutProvider ?? new PersistentVolumeCheckoutProvider(paths);
         SourceTexts = new SourceTextStore(paths.SourceTextRoot);
         _db = db;
         _writerConnection = db.GetConnection();
@@ -1547,14 +1549,15 @@ public sealed partial class SnapshotService : IDisposable
                 await ticket.Persisted.ConfigureAwait(false);
             if (!NeedsBranchConvergence(request))
                 request = ResolveLinkedSuccessor(request);
+            if (_options.ExternalRepositories.Length > 0) inFlight ??= FindInFlight(hash);
             if (inFlight is not null)
             {
-                // A production holds the writer for its whole run and deregisters before releasing it, so it has
-                // finished by the time this turn is granted. A terminal outcome is re-attached through the terminal
+                // An external production can still be waiting without the writer. A terminal outcome is re-attached through the terminal
                 // path below, so THIS request's own branch pointer is advanced/attached (the identity excludes the
                 // branch, so the producing request's branch may differ). A non-terminal (transient requeue) outcome is
                 // shared as-is rather than immediately re-running the worker.
-                var produced = await inFlight.Production.ConfigureAwait(false);
+                var produced = await (_options.ExternalRepositories.Length == 0
+                    ? inFlight.Production : AwaitProductionAsync(inFlight)).ConfigureAwait(false);
                 if (!SnapshotJobStatus.IsTerminal(produced.Status))
                 {
                     // The branch decision in `produced` was the producing request's, not this one's.
@@ -1697,8 +1700,7 @@ public sealed partial class SnapshotService : IDisposable
 
     // Starts (and registers) the identity's production on the write-gate turn the calling ensure holds. The
     // starter is the OWNER: the production runs with its request (branch,
-    // sequence) and principal. Every production runs while holding the gate and deregisters before its release, so
-    // none can be in flight while the caller holds the gate.
+    // sequence) and principal. External attempts remain registered while their writer turn is suspended.
     private Task<EnsureSnapshotResult> StartProduction(
         EnsureSnapshotRequest request, string hash, long jobId, bool existed, AuditCaller principal, long? seq,
         bool isRefresh, bool hasDurableRow = false, long? refreshAdmittedAt = null)
@@ -1706,8 +1708,7 @@ public sealed partial class SnapshotService : IDisposable
         lock (_inFlightLock)
         {
             if (_inFlight.ContainsKey(hash))
-                throw new InvalidOperationException(
-                    "An identity's production was in flight while another ensure held the write gate; productions must hold it for their whole run.");
+                throw new InvalidOperationException("Duplicate production for an active identity.");
 
             // Registered under the lock BEFORE the production can deregister itself (it takes the same lock).
             var entry = new InFlightProduction(jobId, _lifetime.Token, seq);
@@ -1747,8 +1748,8 @@ public sealed partial class SnapshotService : IDisposable
             };
     }
 
-    // One identity's shared production: runs on the write-gate turn of the ensure that started it (never waiting for
-    // the writer again, so it applies at that ensure's place in submission order, issue #158) and on the SERVICE
+    // One identity's shared production runs on its ensure's logical writer turn (suspended during external
+    // placement and capture, then reacquired before publication or local fallback) and on the SERVICE
     // lifetime (never a caller's token). It runs the worker, records the result and the owner's audit row, then
     // deregisters itself BEFORE the ensure releases the gate — so any request that can observe the new durable state (which
     // needs the gate) never attaches to this already-finished production.
@@ -1874,6 +1875,27 @@ public sealed partial class SnapshotService : IDisposable
             ? request with { IsFinalProvisioningAttempt = true }
             : request;
 
+        if (_options.ExternalRepositories.Length > 0 && current.Attempts == 0 &&
+            (queuedSequence != null || refreshAdmittedAt != null) &&
+            _external.Reserve(jobId, request.RepositoryRemoteUrl) is { } attempt)
+        {
+            var external = await TryExternalAsync(attempt, request, jobs, snapshots, existed, productionCancellation)
+                .ConfigureAwait(false);
+            if (external != null) return external;
+        }
+
+        // A different commit of this repository can use the same mutable checkout. Only
+        // provisioning and inventory need exclusion, never the external lease itself.
+        if (_options.ExternalRepositories.Length > 0 &&
+            _external.Planning(request.RepositoryRemoteUrl) is { IsCompleted: false } planning)
+        {
+            var turn = _writerTurn.Value!;
+            _writeGate.Release();
+            try { await planning.ConfigureAwait(false); }
+            finally { await _writeGate.ResumeAsync(turn).ConfigureAwait(false); }
+            EnsureLeaseHeld();
+        }
+
         // Issue #325: nothing of the previous job is reachable here, so its memory can be returned before restore/load.
         // The debt is taken only by a production that reaches its worker (attach/reuse/reselect paths returned above),
         // and a previous job's unreturned memory is carried when its post-job reclaim did not run to completion.
@@ -1886,6 +1908,7 @@ public sealed partial class SnapshotService : IDisposable
         {
             // Issue #148: the worker runs on the SERVICE lifetime, never a caller's token — a caller that
             // disconnects or times out must not throw away a long index run. Only shutdown cancels it.
+            if (_options.ExternalRepositories.Length > 0) productionCancellation.ThrowIfCancellationRequested();
             _writeGate.RecordProduction(_writerTurn.Value, jobId);
             result = await ContinueOffWorkerStack(_worker.ProduceAsync(workRequest, hash, scratch, productionCancellation)).ConfigureAwait(false);
         }

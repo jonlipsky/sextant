@@ -1,11 +1,12 @@
 ARG DOTNET_SDK_VERSION=10.0.403
 
 FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_SDK_VERSION} AS publish
+ARG SOURCE_REVISION_ID
 WORKDIR /src
 COPY src/ src/
 COPY README.md LICENSE ./
 RUN dotnet publish src/Sextant.Cli/Sextant.Cli.csproj \
-    --configuration Release \
+    -p:SourceRevisionId="$SOURCE_REVISION_ID" --configuration Release \
     --output /app/publish
 
 FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_SDK_VERSION} AS runtime

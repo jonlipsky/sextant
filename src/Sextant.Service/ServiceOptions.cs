@@ -53,6 +53,12 @@ public sealed record ServiceOptions
     /// the control token (or open, when neither is set — dev default).
     /// </summary>
     public string? ContributeToken { get; init; }
+    public string? ExternalToken { get; init; }
+    public string[] ExternalRepositories { get; init; } = [];
+    public int ExternalMaxConcurrent { get; init; } = 1;
+    public TimeSpan ExternalPlacementTimeout { get; init; } = TimeSpan.FromSeconds(120);
+    public TimeSpan ExternalLease { get; init; } = TimeSpan.FromMinutes(5);
+    public TimeSpan ExternalHardCap { get; init; } = TimeSpan.FromHours(2);
 
     /// <summary>
     /// The enforced read-authorization policy for the query plane (Phase 17, criterion 1). When
@@ -147,7 +153,7 @@ public sealed record ServiceOptions
                 "verified caller assertion. Refusing to start with an unverifiable delegate token (fail closed).");
 
         var others = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var token in new[] { ControlToken, QueryToken, ContributeToken })
+        foreach (var token in new[] { ControlToken, QueryToken, ContributeToken, ExternalToken })
         {
             if (!string.IsNullOrEmpty(token))
                 others.Add(token);
@@ -177,6 +183,10 @@ public sealed record ServiceOptions
     /// <exception cref="InvalidOperationException">The control plane is not safely configured.</exception>
     public void ValidateControlPlane()
     {
+        if (ExternalToken is not null && (string.IsNullOrWhiteSpace(ExternalToken)
+            || ExternalToken == ControlToken || ExternalToken == QueryToken || ExternalToken == ContributeToken
+            || ReadPolicy.Principals.Any(p => p.Token == ExternalToken)))
+            throw new InvalidOperationException($"{EnvPrefix}EXTERNAL_TOKEN must be nonblank and distinct from other tokens.");
         if (!string.IsNullOrEmpty(ControlToken))
         {
             if (string.IsNullOrWhiteSpace(ControlToken))
@@ -353,15 +363,15 @@ public sealed record ServiceOptions
         return TimeSpan.FromMilliseconds(ms);
     }
 
-    internal static TimeSpan ParsePositiveSeconds(string name, string? value, int defaultSeconds)
+    internal static TimeSpan ParsePositiveSeconds(string name, string? value, int defaultSeconds, int maximum = 3600)
     {
         if (value is null)
             return TimeSpan.FromSeconds(defaultSeconds);
         if (!int.TryParse(value.Trim(), System.Globalization.NumberStyles.None,
-                System.Globalization.CultureInfo.InvariantCulture, out var seconds) || seconds <= 0 || seconds > 3600)
+                System.Globalization.CultureInfo.InvariantCulture, out var seconds) || seconds <= 0 || seconds > maximum)
             throw new InvalidOperationException(
                 $"Environment variable {EnvPrefix}{name} has an invalid value '{value}'. Use a whole number of seconds " +
-                "from 1 to 3600.");
+                $"from 1 to {maximum}.");
         return TimeSpan.FromSeconds(seconds);
     }
 
@@ -634,6 +644,12 @@ public sealed record ServiceOptions
             InsecureOpenControlPlane = EnvBool("INSECURE_OPEN_CONTROL_PLANE") ?? false,
             QueryToken = SecretEnv("QUERY_TOKEN"),
             ContributeToken = SecretEnv("CONTRIBUTE_TOKEN"),
+            ExternalToken = SecretEnv("EXTERNAL_TOKEN"),
+            ExternalRepositories = (Env("EXTERNAL_REPOSITORIES") ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries),
+            ExternalMaxConcurrent = EnvInt("EXTERNAL_MAX_CONCURRENT") ?? 1,
+            ExternalPlacementTimeout = ParsePositiveSeconds("EXTERNAL_PLACEMENT_SECONDS", Env("EXTERNAL_PLACEMENT_SECONDS"), 120),
+            ExternalLease = ParsePositiveSeconds("EXTERNAL_LEASE_SECONDS", Env("EXTERNAL_LEASE_SECONDS"), 300),
+            ExternalHardCap = ParsePositiveSeconds("EXTERNAL_HARD_CAP_SECONDS", Env("EXTERNAL_HARD_CAP_SECONDS"), 7200, 86400),
             ReadPolicy = ReadAuthorizationPolicy.Parse(SecretEnv("READ_POLICY")),
             RequireRepositorySelection = EnvBool("REQUIRE_REPOSITORY_SELECTION") ?? false,
             DelegateTokens = ParseDelegateTokens(SecretEnv("DELEGATE_TOKENS")),

@@ -283,6 +283,19 @@ internal sealed class WriteGate
             _expeditedStreak = 0;
     }
 
+    // A suspended production resumes at the back of the queue. Restore its logical
+    // turn so the original caller can still verify ownership and release it once.
+    internal async Task ResumeAsync(Task original)
+    {
+        var replacement = WaitAsync();
+        await replacement.ConfigureAwait(false);
+        lock (_lock)
+        {
+            if (_holderTurn != replacement) throw new InvalidOperationException("Lost resumed turn");
+            _holderTurn = original;
+        }
+    }
+
     internal void RecordProduction(Task? turn, long jobId)
     {
         lock (_lock)

@@ -249,6 +249,11 @@ public static class ServiceApp
                 {
                     if (!AuthorizedForContribution(context, options)) { await Deny(context); return; }
                 }
+                else if (path.StartsWithSegments("/control/external"))
+                {
+                    if (!Matches(context, options.ExternalToken) && !Matches(context, options.ControlToken))
+                    { await Deny(context); return; }
+                }
                 else if (!Authorized(context, options.ControlToken)) { await Deny(context); return; }
 
                 // SVC-3: an optional caller assertion names the control call's caller (audit actor).
@@ -707,6 +712,22 @@ public static class ServiceApp
         // control token already gated entry; the authorizer sees the same token). The whole supply-chain
         // gate (authz + hash/capability verify) runs inside the service; a rejected contribution returns 422
         // with structured diagnostics and is never published (acceptance criterion 3).
+        control.MapPost("/external/claim", (SnapshotService service) =>
+            service.ClaimExternal() is { } claim ? Results.Json(claim, ServiceJson.Options) : Results.NoContent());
+        control.MapGet("/external/status", (SnapshotService service) => Results.Json(service.ExternalStatus(), ServiceJson.Options));
+        control.MapPost("/external/{id}/renew", (string id, HttpRequest req, SnapshotService service) =>
+            service.RenewExternal(id, req.Headers["X-Sextant-Fence"].ToString()) is { } deadline
+                ? Results.Ok(new { deadline }) : Results.Conflict());
+        control.MapPost("/external/{id}/fail", (string id, HttpRequest req, SnapshotService service) =>
+            service.FailExternal(id, req.Headers["X-Sextant-Fence"].ToString(), req.Query["reason"]) ? Results.NoContent() : Results.Conflict());
+        control.MapPost("/external/{id}/complete", async (string id, HttpRequest req, SnapshotService service, CancellationToken ct) =>
+        {
+            if (req.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } size)
+                size.MaxRequestBodySize = null;
+            return Results.StatusCode(await service.CompleteExternalAsync(id, req.Headers["X-Sextant-Fence"].ToString(),
+                req.Body, ExtractBearer(req), ct));
+        });
+
         control.MapPost("/contribute", async (HttpRequest req, SnapshotService service, CancellationToken ct) =>
         {
             // Let the SERVICE's own MaxArtifactBytes cap govern the untrusted upload, enforced INCREMENTALLY

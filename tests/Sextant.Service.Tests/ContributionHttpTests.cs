@@ -80,6 +80,21 @@ public class ContributionHttpTests
             "the contribution endpoint is control-token gated (a contribution is an untrusted external input)");
     }
 
+    [TestMethod]
+    public async Task ExternalTokenOnlyAccessesExternalRoutes()
+    {
+        await using var host = await Harness.StartAsync();
+        using var client = host.Client;
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await client.GetAsync("/control/external/status")).StatusCode);
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "external-test");
+        Assert.AreEqual(HttpStatusCode.OK, (await client.GetAsync("/control/external/status")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NoContent, (await client.PostAsync("/control/external/claim", null)).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await client.GetAsync("/control/queue")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await client.PostAsync("/control/contribute", null)).StatusCode);
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", ControlToken);
+        Assert.AreEqual(HttpStatusCode.OK, (await client.GetAsync("/control/external/status")).StatusCode);
+    }
+
     private sealed class Harness : IAsyncDisposable
     {
         public HttpClient Client { get; init; } = null!;
@@ -100,7 +115,7 @@ public class ContributionHttpTests
             var db = new IndexDatabase(dbPath);
             db.RunMigrations();
 
-            var options = ServiceTestFixtures.NewOptions(dbPath, controlToken: ControlToken, queryToken: "query-secret");
+            var options = ServiceTestFixtures.NewOptions(dbPath, controlToken: ControlToken, queryToken: "query-secret") with { ExternalToken = "external-test" };
             var service = SnapshotService.Start(options, new FakeSnapshotWorker(db), db);
 
             var builder = WebApplication.CreateBuilder();
