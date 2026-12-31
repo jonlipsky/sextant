@@ -117,9 +117,9 @@ public sealed partial class SnapshotService
             new ContributionProvenance { Tenant = manifest.Tenant, Producer = manifest.Producer }, manifest.CreatedAtUnixMs);
         var coverage = new SnapshotCoverageStore(payload).Get(source);
         if (manifest.CommitSha != plan.Commit || manifest.TreeSha != plan.Tree || manifest.ConfigHash != plan.ConfigHash ||
-            manifest.RepositoryRemoteUrl != plan.Repository || manifest.CliVersion != plan.SextantVersion ||
+            RemoteUrlIdentity.Normalize(manifest.RepositoryRemoteUrl) != RemoteUrlIdentity.Normalize(plan.Repository) || manifest.CliVersion != plan.SextantVersion ||
             actual.CommitSha != plan.Commit || actual.TreeSha != plan.Tree || actual.ConfigHash != plan.ConfigHash ||
-            actual.RepositoryRemoteUrl != plan.Repository || actual.SchemaVersion != plan.SchemaVersion ||
+            RemoteUrlIdentity.Normalize(actual.RepositoryRemoteUrl) != RemoteUrlIdentity.Normalize(plan.Repository) || actual.SchemaVersion != plan.SchemaVersion ||
             actual.AnalyzerVersion != plan.AnalyzerVersion || coverage is null ||
             coverage.SolutionsSelected != plan.Solutions.Length)
             return null;
