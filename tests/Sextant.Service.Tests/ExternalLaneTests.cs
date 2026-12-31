@@ -240,6 +240,23 @@ public class ExternalLaneTests
     }
 
     [TestMethod]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    public void ASubmoduleContainingProjectsMakesTheRepositoryIneligible(bool withProject, bool eligible)
+    {
+        File.WriteAllText(Path.Combine(_root, ".gitmodules"), "[submodule \"Lib\"]\n\tpath = External/Lib\n\turl = ../Lib.git\n");
+        var lib = Directory.CreateDirectory(Path.Combine(_root, "External", "Lib")).FullName;
+        File.WriteAllText(Path.Combine(lib, withProject ? "Lib.csproj" : "README.md"), "<Project />");
+        Run("git", "init", "-q", lib); // a populated submodule has its own repository
+        Run("git", "add", ".gitmodules");
+        Run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "submodule");
+        var request = _request with { CommitSha = GitStateProbe.Default.Capture(_root)!.Head };
+        var provider = new PersistentVolumeCheckoutProvider(new ServicePaths(_options.Volumes));
+        Assert.IsTrue(provider.TryResolve(request, out var resolution));
+        Assert.AreEqual(eligible, ExternalPlan.Create(request, resolution, null) != null);
+    }
+
+    [TestMethod]
     public void MissingTargetsNeedMatchingCapabilityOrSkipEvidence()
     {
         var win = new CoveredProject("App.csproj", "net10.0-windows10.0.19041.0");

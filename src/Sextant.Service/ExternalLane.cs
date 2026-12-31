@@ -82,6 +82,19 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
             pin.Head != request.CommitSha || request.TreeSha is { } expected && tree != expected)
             return null;
         string Relative(string path) => Path.GetRelativePath(root, path).Replace('\\', '/');
+        // Projects inside a submodule are indexed under the submodule's own provider snapshot, which a remote capture
+        // does not produce, so the index run would never match the plan. Refuse before offering, not after uploading.
+        var submoduleErrors = new List<string>();
+        var submodules = CheckoutInventory.FindDeclaredSubmodules(root, submoduleErrors);
+        if (submoduleErrors.Count != 0)
+            return null;
+        if (submodules.FirstOrDefault(s => s.Populated &&
+                CheckoutInventory.FindProjectFiles(Path.Combine(root, s.Path)).Count != 0) is { } providing)
+        {
+            Console.Error.WriteLine(
+                $"External plan skipped: submodule '{providing.Path}' contains projects, which remote capture cannot provide.");
+            return null;
+        }
         var projects = new List<CoveredProject>();
         var ambiguous = new List<string>();
         var pending = new Queue<string>(checkout.SelectedSolutions.SelectMany(SolutionProjectEnumerator.Enumerate));
