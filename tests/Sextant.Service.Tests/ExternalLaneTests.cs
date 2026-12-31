@@ -187,11 +187,69 @@ public class ExternalLaneTests
     }
 
     [TestMethod]
-    [DataRow("", true)]
-    [DataRow("stale-head", false)]
-    public async Task CaptureAndPublishMatchesLocal(string expected, bool advances)
+    public void FloorRequiresEveryLiteralAndOnlyAllowsAmbiguousExtras()
+    {
+        var literal = new CoveredProject("Lib.csproj", "net10.0");
+        var other = new CoveredProject("Inherited.csproj", "net9.0");
+        var plan = new ExternalPlan(Repo, "commit", "tree", "main", [], [literal], 1, "1", null, "1")
+        {
+            AmbiguousProjects = [other.Path]
+        };
+        Assert.IsTrue(plan.AcceptsProjects([literal]));
+        Assert.IsTrue(plan.AcceptsProjects([literal, other, other with { Framework = "net10.0" }]));
+        Assert.IsFalse(plan.AcceptsProjects([other]));
+        Assert.IsFalse(plan.AcceptsProjects([literal, literal with { Framework = "net8.0" }]));
+        Assert.IsFalse(plan.AcceptsProjects([literal, other with { Path = "Unexpected.csproj" }]));
+    }
+
+    [TestMethod]
+    [DataRow("<TargetFrameworks>net10.0;$(OtherFramework)</TargetFrameworks>")]
+    [DataRow("<TargetFramework>net9.0</TargetFramework><TargetFramework>net10.0</TargetFramework>")]
+    public void AmbiguousDeclarationDoesNotDiluteOtherProjects(string declaration)
+    {
+        File.WriteAllText(Path.Combine(_root, "One", "One.csproj"),
+            $"<Project><PropertyGroup>{declaration}</PropertyGroup></Project>");
+        Run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-am", "frameworks");
+        var request = _request with { CommitSha = GitStateProbe.Default.Capture(_root)!.Head };
+        var provider = new PersistentVolumeCheckoutProvider(new ServicePaths(_options.Volumes));
+        Assert.IsTrue(provider.TryResolve(request, out var resolution));
+        var plan = ExternalPlan.Create(request, resolution, null)!;
+        CollectionAssert.AreEqual(new[] { "One/One.csproj" }, plan.AmbiguousProjects);
+        CollectionAssert.AreEqual(new[] { new CoveredProject("Two/Two.csproj", "net10.0") }, plan.Projects);
+    }
+
+    private void AddAmbiguousProjects()
+    {
+        File.WriteAllText(Path.Combine(_root, "One", "Directory.Build.props"),
+            """<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+        File.WriteAllText(Path.Combine(_root, "One", "One.csproj"), """<Project Sdk="Microsoft.NET.Sdk"/>""");
+        var conditional = Path.Combine(_root, "Two", "Two.csproj");
+        File.WriteAllText(conditional, File.ReadAllText(conditional).Replace("<TargetFramework>",
+            """<TargetFramework Condition="'$(TargetFramework)' == ''">"""));
+        var legacy = Directory.CreateDirectory(Path.Combine(_root, "Legacy")).FullName;
+        File.WriteAllText(Path.Combine(legacy, "Legacy.csproj"), """
+            <Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+              <PropertyGroup><TargetFrameworkVersion>v4.8</TargetFrameworkVersion></PropertyGroup>
+              <ItemGroup><Compile Include="Legacy.cs"/></ItemGroup>
+              <Import Project="Missing.Build.targets"/>
+            </Project>
+            """);
+        File.WriteAllText(Path.Combine(legacy, "Legacy.cs"), "public class Legacy {}");
+        File.WriteAllText(Path.Combine(_root, "Legacy.slnx"),
+            """<Solution><Project Path="Legacy/Legacy.csproj"/></Solution>""");
+        Run("git", "add", ".");
+        Run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "mixed frameworks");
+        _request = _request with { CommitSha = GitStateProbe.Default.Capture(_root)!.Head };
+    }
+
+    [TestMethod]
+    [DataRow("", true, false)]
+    [DataRow("stale-head", false, false)]
+    [DataRow("", true, true)]
+    public async Task CaptureAndPublishMatchesLocal(string expected, bool advances, bool mixed)
     {
         if (!MSBuildLocator.IsRegistered) MSBuildLocator.RegisterDefaults();
+        if (mixed) AddAmbiguousProjects();
         Run("dotnet", "restore", "One.slnx");
         Run("dotnet", "restore", "Two.slnx");
         var config = new SextantConfiguration();
@@ -201,7 +259,10 @@ public class ExternalLaneTests
         using var service = SnapshotService.Start(options, worker, db);
         var job = service.EnsureSnapshotAsync(_request with { ExpectedHeadCommit = expected });
         var claim = await Claim(service);
-        Assert.AreEqual(2, claim.Plan.Projects.Length);
+        Assert.AreEqual(mixed ? 0 : 2, claim.Plan.Projects.Length);
+        if (mixed)
+            CollectionAssert.AreEquivalent(new[] { "One/One.csproj", "Two/Two.csproj", "Legacy/Legacy.csproj" },
+                claim.Plan.AmbiguousProjects);
         var artifact = await ContributionCapture.CaptureAsync(new ContributionCaptureRequest
         {
             Plan = claim.Plan, CheckoutRoot = _root, SolutionPath = Path.Combine(_root, claim.Plan.Solutions[0]),
@@ -221,7 +282,14 @@ public class ExternalLaneTests
         var indexer = new LocalIndexerSnapshotWorker(local, config, new PersistentVolumeCheckoutProvider(new ServicePaths(options.Volumes)));
         var indexed = await indexer.ProduceAsync(_request, result.IdentityHash!,
             Directory.CreateDirectory(Path.Combine(options.Volumes.ScratchRoot, "local")).FullName, default);
-        Assert.AreEqual("complete", indexed.Status, indexed.Error);
+        Assert.AreEqual(mixed ? "partial" : "complete", indexed.Status, indexed.Error);
+        Assert.AreEqual(indexed.Status, result.Status);
+        Assert.AreEqual(indexed.Status, service.GetStatus(result.JobId)!.Job.Status);
+        var localCoverage = new SnapshotCoverageStore(local.GetConnection()).Get(indexed.SnapshotId!.Value)!;
+        Assert.AreEqual(System.Text.Json.JsonSerializer.Serialize(localCoverage, ServiceJson.Options),
+            System.Text.Json.JsonSerializer.Serialize(result.Coverage, ServiceJson.Options));
+        if (mixed)
+            Assert.IsTrue(result.Coverage!.ProjectsDegraded > 0 || result.Coverage.ProjectsSkipped > 0);
         static string[] Query(IndexDatabase database)
         {
             using var cmd = database.GetConnection().CreateCommand();
@@ -234,7 +302,8 @@ public class ExternalLaneTests
         foreach (var solution in claim.Plan.Solutions)
         {
             var path = Path.Combine(_root, solution);
-            Assert.AreEqual(solution == "One.slnx" ? 1 : 2, new SolutionStore(db.GetConnection()).GetProjectIdsForSolution(path).Count);
+            Assert.AreEqual(new SolutionStore(local.GetConnection()).GetProjectIdsForSolution(path).Count,
+                new SolutionStore(db.GetConnection()).GetProjectIdsForSolution(path).Count);
         }
         using var api = db.GetConnection().CreateCommand();
         api.CommandText = "SELECT COUNT(*) FROM api_surface_snapshots";

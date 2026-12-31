@@ -96,8 +96,14 @@ public static class ContributionCapture
                     var resolution = new CheckoutResolution { CheckoutDir = root, SelectedSolutions = selection.SolutionPaths,
                         Source = selection.Source, SkippedSolutions = selection.SkippedSolutions };
                     var coverage = SnapshotCoverageBuilder.Build(root, resolution, load, SnapshotCoverageBuilder.Inventory.Scan(root)).Coverage;
-                    if (load.IsPartial || coverage.IsPartial) throw new InvalidDataException("Incomplete plan coverage.");
-                    context = context with { CheckoutDir = root, Coverage = coverage };
+                    if (!load.Solution.Projects.Any(p => p.Documents.Any()))
+                        throw new InvalidDataException("No project with source documents loaded.");
+                    context = context with
+                    {
+                        CheckoutDir = root, Coverage = coverage,
+                        IncompleteProjects = load.DegradedProjects.Select(p => p.ProjectPath)
+                            .Concat(load.SkippedProjects.Select(p => p.ProjectPath)).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                    };
                 }
                 var solution = load?.Solution ?? await SolutionLoader.LoadSolutionAsync(request.SolutionPath, cancellationToken: cancellationToken).ConfigureAwait(false);
                 using var workspace = load?.Solution.Workspace;

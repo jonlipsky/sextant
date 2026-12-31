@@ -3522,7 +3522,13 @@ Existing queue cancellation, supersession, replay age limits and transient local
 No database migration is required.
 
 Publication reacquires the writer and checks the fence again at commit. The existing contribution
-validator and the plan must both accept the artifact. The snapshot, coverage, job result, timings and
+validator and the plan must both accept the artifact. The plan requires every literal project/framework
+pair in `projects`. Only paths listed in `ambiguous_projects` can add other pairs. These paths include
+legacy projects and projects with inherited, conditional, multiple or property-based framework declarations.
+A missing ambiguous project is allowed. Unsafe paths outside the checkout or through reparse points still
+prevent placement. Partial and degraded captures that meet the required floor publish with the recorded
+coverage, including its reasons and the same partial job status as local production.
+The snapshot, coverage, job result, timings and
 guarded pointer decision commit together. A declined head CAS leaves the published commit queryable
 without moving the branch. The normal refresh and default-head verification paths still run.
 `GET /control/status/{job_id}` includes `timings.external` with attempt ID, worker-reported identity,

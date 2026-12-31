@@ -10,6 +10,17 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
     string[] Solutions, CoveredProject[] Projects, int SchemaVersion, string AnalyzerVersion,
     string? ConfigHash, string SextantVersion)
 {
+    public string[] AmbiguousProjects { get; init; } = [];
+
+    internal bool AcceptsProjects(IReadOnlyCollection<CoveredProject> observed)
+    {
+        var actual = observed.ToHashSet();
+        var required = Projects.ToHashSet();
+        var ambiguous = AmbiguousProjects.ToHashSet(StringComparer.Ordinal);
+        return actual.Count == observed.Count && required.IsSubsetOf(actual)
+            && actual.All(p => required.Contains(p) || ambiguous.Contains(p.Path));
+    }
+
     public static string BuildVersion => (Assembly.GetEntryAssembly()?.GetName().Name == "Sextant.Cli"
         ? Assembly.GetEntryAssembly()! : typeof(ExternalPlan).Assembly)
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
@@ -27,6 +38,7 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
             return null;
         string Relative(string path) => Path.GetRelativePath(root, path).Replace('\\', '/');
         var projects = new List<CoveredProject>();
+        var ambiguous = new List<string>();
         var pending = new Queue<string>(checkout.SelectedSolutions.SelectMany(SolutionProjectEnumerator.Enumerate));
         var seen = new HashSet<string>(StringComparer.Ordinal);
         while (pending.TryDequeue(out var path))
@@ -42,17 +54,22 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
                     pending.Enqueue(Path.GetFullPath(include.Replace('\\', '/'), Path.GetDirectoryName(path)!));
             var declarations = project.Descendants()
                 .Where(e => e.Name.LocalName is "TargetFramework" or "TargetFrameworks").ToArray();
-            if (declarations.Length != 1 || declarations[0].AncestorsAndSelf().Any(e => e.Attribute("Condition") != null))
-                return null;
-            foreach (var tfm in declarations[0].Value.Split(';', StringSplitOptions.TrimEntries))
-            {
-                if (tfm.Length == 0 || tfm.Contains('$')) return null;
-                projects.Add(new(relative, tfm));
-            }
+            // Classify the entire declaration before adding any pairs. A mixed
+            // literal/expression list can expand differently under MSBuild.
+            var frameworks = declarations.Length == 1
+                ? declarations[0].Value.Split(';', StringSplitOptions.TrimEntries) : [];
+            if (frameworks.Length == 0 || frameworks.Any(t => t.Length == 0 || t.Contains('$') || t.Contains("@(") || t.Contains("%("))
+                || declarations[0].AncestorsAndSelf().Any(e => e.Attribute("Condition") != null || e.Name.LocalName == "Choose"))
+                ambiguous.Add(relative);
+            else
+                projects.AddRange(frameworks.Distinct().Select(t => new CoveredProject(relative, t)));
         }
-        return projects.Count == 0 ? null : new(request.RepositoryRemoteUrl, pin.Head, tree, request.BranchName,
+        return seen.Count == 0 ? null : new(request.RepositoryRemoteUrl, pin.Head, tree, request.BranchName,
             checkout.SelectedSolutions.Select(Relative).ToArray(), projects.ToArray(),
-            request.ToIdentity().SchemaVersion, request.ToIdentity().AnalyzerVersion, request.ConfigHash ?? config, BuildVersion);
+            request.ToIdentity().SchemaVersion, request.ToIdentity().AnalyzerVersion, request.ConfigHash ?? config, BuildVersion)
+        {
+            AmbiguousProjects = ambiguous.ToArray()
+        };
     }
 }
 
@@ -160,7 +177,11 @@ internal sealed class ExternalLane(ServiceOptions options, TimeProvider clock)
             a.Claimed = Now;
             a.LeaseStarted.TrySetResult();
             var plan = a.Plan!;
-            return new(a.Id, a.Fence, Extend(a), plan with { Projects = [.. plan.Projects], Solutions = [.. plan.Solutions] });
+            return new(a.Id, a.Fence, Extend(a), plan with
+            {
+                Projects = [.. plan.Projects], Solutions = [.. plan.Solutions],
+                AmbiguousProjects = [.. plan.AmbiguousProjects]
+            });
         }
     }
 

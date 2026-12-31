@@ -229,9 +229,12 @@ sextant contribute --plan ../plan.json --out ../result.sxc
 Plan mode replaces the positional solution and disallows direct upload and dirty capture. It repeats
 the service's strict checkout configuration and solution selection, loads the union, and records coverage,
 solution membership and source bytes. Planning reads literal project targets and project references
-without evaluating MSBuild. Unresolved or conditional frameworks, missing checkout facts and unusable
-selections fall back locally. A partial capture, differing project or TFM set, changed version, config,
-commit or tree cannot publish. The normal contribution authorization and Git verification policies apply.
+without evaluating MSBuild. Every literal path/framework pair in `projects` is required.
+`ambiguous_projects` lists paths with inherited, missing, conditional, expression-based or multiple
+framework declarations. Only those paths can contribute additional frameworks, and they may be absent
+when loading fails. Partial or degraded results retain the worker's coverage verdict and reasons.
+Missing required pairs, unexpected paths or frameworks, and changed version, config, commit or tree
+prevent publication. The normal contribution authorization and Git verification policies apply.
 
 Send `X-Sextant-Fence` and the bearer to `POST /control/external/{id}/renew` every minute until
 `POST /control/external/{id}/complete` accepts the raw file. Report capture errors with

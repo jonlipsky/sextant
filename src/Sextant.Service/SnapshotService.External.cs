@@ -107,7 +107,7 @@ public sealed partial class SnapshotService
         if (!validation.Ok || validation.PayloadSnapshotId is not long source) return null;
         var run = new IndexRunStore(payload).GetLastCompleteRun();
         if (run == null || run.Id != new SnapshotStore(payload).GetById(source)?.RunId ||
-            run.ConfigHash != plan.ConfigHash || run.Projects != plan.Projects.Length) return null;
+            run.ConfigHash != plan.ConfigHash || run.Projects != manifest.Projects.Count) return null;
         var actual = ContributionManifestBuilder.Build(payload, manifest.PayloadSnapshotIdentityHash,
             new ContributionProvenance { Tenant = manifest.Tenant, Producer = manifest.Producer }, manifest.CreatedAtUnixMs);
         var coverage = new SnapshotCoverageStore(payload).Get(source);
@@ -115,12 +115,13 @@ public sealed partial class SnapshotService
             manifest.RepositoryRemoteUrl != plan.Repository || manifest.CliVersion != plan.SextantVersion ||
             actual.CommitSha != plan.Commit || actual.TreeSha != plan.Tree || actual.ConfigHash != plan.ConfigHash ||
             actual.RepositoryRemoteUrl != plan.Repository || actual.SchemaVersion != plan.SchemaVersion ||
-            actual.AnalyzerVersion != plan.AnalyzerVersion || coverage is not { Verdict: SnapshotCoverageVerdict.Complete } ||
-            coverage.SolutionsSelected != plan.Solutions.Length || coverage.ProjectsLoaded < plan.Projects.Select(p => p.Path).Distinct().Count())
+            actual.AnalyzerVersion != plan.AnalyzerVersion || coverage is null ||
+            coverage.SolutionsSelected != plan.Solutions.Length)
             return null;
-        foreach (var entries in new[] { actual.Projects, manifest.Projects })
-            if (entries.Count != plan.Projects.Length || !entries.Select(p => new CoveredProject(p.RepoRelativePath, p.TargetFramework))
-                .ToHashSet().SetEquals(plan.Projects)) return null;
+        var observed = actual.Projects.Select(p => new CoveredProject(p.RepoRelativePath, p.TargetFramework)).ToArray();
+        if (!plan.AcceptsProjects(observed) || manifest.Projects.Count != observed.Length ||
+            !observed.ToHashSet().SetEquals(manifest.Projects.Select(p => new CoveredProject(p.RepoRelativePath, p.TargetFramework))))
+            return null;
 
         // The source store is content-addressed and swept by retention. A lost fence can
         // leave unreferenced blobs, but no snapshot or pointer can expose them.
@@ -157,7 +158,7 @@ public sealed partial class SnapshotService
             if (existing) return null;
             var imported = new ContributionImporter(_conn).Import(payload, source, sid, repo, manifest, now,
                 plan.Solutions, Path.Combine(_paths.CheckoutRoot, ServicePaths.RepoDirectoryName(plan.Repository)));
-            if (imported.ProjectsImported != plan.Projects.Length || imported.SymbolsImported == 0) return null;
+            if (imported.ProjectsImported != observed.Length) return null;
             new SnapshotCoverageStore(_conn).Record(sid, coverage, now);
             if (runs.MarkComplete(runId, now, imported.ProjectsImported) != 1 ||
                 snapshots.MarkComplete(sid, now) != 1) return null;
@@ -165,7 +166,7 @@ public sealed partial class SnapshotService
             IndexOrchestrator.AdvanceBranchToSnapshot(snapshots, repo,
                 LocalIndexerSnapshotWorker.CreateSnapshotContext(request, capability: null), sid, now);
             var advanced = BranchAdvancedTo(sid, previous, RequestedBranchPointer(snapshots, request));
-            jobs.MarkResult(attempt.Job, SnapshotJobStatus.Complete, sid);
+            RecordPublishedVerdict(jobs, attempt.Job, sid, coverage);
             var elapsed = (long)(_timeProvider.GetUtcNow() - attempt.Claimed).TotalMilliseconds;
             jobs.ReplaceTimings(attempt.Job, JobTimingsJson.Serialize(new JobTimings
             {
