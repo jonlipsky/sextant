@@ -45,9 +45,8 @@ public sealed partial class SnapshotService
                 EnsureLeaseHeld();
                 var store = new RetentionService(_conn, _options.Retention) { WriteLockTracker = _writeLocks };
                 plan.ResumeSweep();
-                var tail = plan.HasEarlyTail;
-                SweepBacklogTexts(store, deadline.Token, limit, ref total);
-                var tailEnd = watch.Elapsed + limit / 10;
+                var tail = false;
+                var tailEnd = TimeSpan.Zero;
                 while (plan.RemainingSnapshots > 0)
                 {
                     var left = limit - watch.Elapsed;
@@ -61,8 +60,14 @@ public sealed partial class SnapshotService
                                 new AuditLogStore(_conn).Append(AuditAction.Retention, AuditOutcome.Complete,
                                     actor: "retention_interleave", detail: "execute_batch");
                         }, left, limit, enforceUnitStart: !SliceFitsAnotherChunk(left, total), tailOnly: tail);
-                    tail = tail && plan.HasEarlyTail && watch.Elapsed < tailEnd;
                     total = RetentionService.Combine(total, batch);
+                    if (total.Batches == 1 && batch.StopReason == null)
+                    {
+                        SweepBacklogTexts(store, deadline.Token, limit, ref total);
+                        tailEnd = watch.Elapsed + limit / 10;
+                        tail = plan.HasEarlyTail;
+                    }
+                    else tail = tail && plan.HasEarlyTail && watch.Elapsed < tailEnd;
                     foreach (var id in batch.OversizedSnapshotIds)
                         _oversizedToday[id] = _timeProvider.GetUtcNow().UtcDateTime.Date;
                     if (batch.StopReason is { } stop) { reason = stop; break; }
@@ -107,11 +112,11 @@ public sealed partial class SnapshotService
         var share = BacklogTextShare ?? TimeSpan.FromTicks(Math.Min(limit.Ticks / 12, TimeSpan.FromSeconds(10).Ticks));
         var sweep = store.SweepSourceTexts(SourceTexts, token, share, share, _scheduledTextCursor);
         if (sweep.SourceTextCycleCompleted) NoteScheduledSweepDone(files: false, texts: true);
-        // The key set is rebuilt from scratch every time, so a build that outlasts the share never gets anywhere (issue #485).
-        // Stop paying for it today; the pass that drains the backlog builds the keys with what is left of its own budget.
+        // Do not keep retrying lookup preparation if it outlasts the share.
         if (sweep.StopReason == RetentionService.KeysBudgetStopReason)
             lock (_sweepDayGate) _sweepDayTextKeysOverShare = true;
-        report = report with { SourceTextsDeleted = sweep.SourceTextsDeleted, SourceTextSweepAdvanced = sweep.SourceTextSweepAdvanced,
+        report = report with { EligibleTextsObserved = sweep.EligibleTextsObserved, SourceTextsDeleted = sweep.SourceTextsDeleted,
+            SourceTextSweepAdvanced = sweep.SourceTextSweepAdvanced,
             SourceTextCycleCompleted = sweep.SourceTextCycleCompleted };
     }
 }

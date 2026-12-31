@@ -356,6 +356,24 @@ public class RetentionProtectedSetEquivalenceTests
     }
 
     [TestMethod]
+    public void SlowChunk_RollsBackAndRetriesSmaller_WithoutSkippingTheSnapshot()
+    {
+        var (_, candidate) = OldGenerationWithCandidate();
+        var service = new RetentionService(_conn, new RetentionPolicy { KeepCompleteGenerations = 0 })
+        {
+            BeforeUnitDelete = _ => Thread.Sleep(RetentionService.BatchTimeLimit + TimeSpan.FromMilliseconds(50))
+        };
+        var plan = service.CreatePlan();
+        var slow = service.ExecuteBatch(plan);
+        Assert.AreEqual(0, slow.Oversized);
+        Assert.AreEqual(0L, slow.RowsDeleted);
+        Assert.AreEqual(candidate, plan.PeekSnapshot());
+        Assert.AreEqual(RetentionService.ProjectChunkRows / 2, plan.ChunkLimit);
+        service.BeforeUnitDelete = null;
+        Assert.AreEqual(1, service.ExecuteBatch(plan).SnapshotsDeleted);
+    }
+
+    [TestMethod]
     public void AUnit_SlowerThanTheBatchLimit_ButUnderTheCap_Completes()
     {
         var (old, candidate) = OldGenerationWithCandidate();

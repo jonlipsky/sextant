@@ -3679,7 +3679,7 @@ public sealed partial class SnapshotService : IDisposable
             var report = await RunRetentionPassCoreAsync(execute, principal, cancellationToken, passLimit, timer, scope, passBound)
                 .ConfigureAwait(false);
             return scope.Plan is { } plan
-                ? report with { FileSweepAdvanced = plan.FileSweepAdvanced, PlanMs = plan.Report.PlanMs, PlanComplete = plan.Report.PlanComplete }
+                ? report with { EligibleSnapshotsRemaining = plan.RemainingSnapshots, FileSweepAdvanced = plan.FileSweepAdvanced, PlanMs = plan.Report.PlanMs, PlanComplete = plan.Report.PlanComplete }
                 : report;
         }
         finally
@@ -3761,7 +3761,9 @@ public sealed partial class SnapshotService : IDisposable
             report = plan.Report with { OversizedDeferredSnapshotIds = deferredNow };
 
             var backlog = plan.RemainingSnapshots > 0;
-            var tailFirst = backlog && plan.HasEarlyTail;
+            // Spend the first writer turn on the snapshot, even after a long queue wait.
+            var reserveTail = backlog && plan.HasEarlyTail;
+            var tailFirst = false;
             if (timer.Priority && backlog) timer.WaitingPlan = plan;
             var batchPassBound = false;
             do
@@ -3769,7 +3771,7 @@ public sealed partial class SnapshotService : IDisposable
                 var batch = await timer.WriteAsync(this, () =>
                 {
                     pass.Token.ThrowIfCancellationRequested();
-                    if (timer.Priority && backlog)
+                    if (timer.Priority && backlog && report.Batches > 0)
                     {
                         SweepBacklogTexts(new RetentionService(_conn, _options.Retention), pass.Token, limit, ref report);
                         backlog = false;
@@ -3788,9 +3790,10 @@ public sealed partial class SnapshotService : IDisposable
                                 actor: principal.Actor, detail: principal.Detail("execute_batch"));
                     }, passRemaining: remaining, passLimit: limit,
                     // Until the pass has deleted something its first unit always starts, however long planning took.
-                    enforceUnitStart: MadeRetentionProgress(report) || report.Oversized > 0, tailOnly: tailFirst));
+                    enforceUnitStart: timer.Priority ? !SliceFitsAnotherChunk(remaining, report) : MadeRetentionProgress(report) || report.Oversized > 0, tailOnly: tailFirst));
                 }, ms => timer.DeleteMs += ms, pass.Token).ConfigureAwait(false);
-                tailFirst = false;
+                tailFirst = reserveTail && plan.RemainingSnapshots > 0;
+                reserveTail = false;
                 // A batch cut at its own cap while the pass still had time is not "the budget was spent" (issue #329).
                 if (batch.StopReason == "time_budget" && !batchPassBound)
                     batch = batch with { StopReason = "batch_budget" };
@@ -3818,7 +3821,7 @@ public sealed partial class SnapshotService : IDisposable
                 var remaining = limit - timer.BudgetElapsed();
                 sweepPassBound = remaining < RetentionService.BatchTimeLimit;
                 var sweepLimit = sweepPassBound ? remaining : RetentionService.BatchTimeLimit;
-                // The key build (it reads every referenced hash) has its own budget, so it never eats the walk's slice.
+                // Preparing the indexed lookup has its own budget, separate from the walk.
                 // It never has less than the floor, and never more than the pass budget plus the floor.
                 var keyLimit = TimeSpan.FromTicks(Math.Min(Math.Max(remaining.Ticks, RetentionService.SourceTextKeyBuildFloor.Ticks),
                     (limit + RetentionService.SourceTextKeyBuildFloor).Ticks));
@@ -3831,7 +3834,8 @@ public sealed partial class SnapshotService : IDisposable
             // A scheduled day stays open until the file-version sweep's one cycle is done, even when this pass used up its span allowance.
             var fileSweepOpen = timer.Priority && plan.FileSweepOpen;
             var sweepReason = sweep.StopReason == "time_budget" && !sweepPassBound ? "sweep_budget" : sweep.StopReason;
-            report = report with { SourceTextsDeleted = (report.SourceTextsDeleted ?? 0) + sweep.SourceTextsDeleted,
+            report = report with { EligibleTextsObserved = sweep.EligibleTextsObserved ?? report.EligibleTextsObserved,
+                SourceTextsDeleted = (report.SourceTextsDeleted ?? 0) + sweep.SourceTextsDeleted,
                 SourceTextSweepAdvanced = report.SourceTextSweepAdvanced || sweep.SourceTextSweepAdvanced,
                 SourceTextCycleCompleted = report.SourceTextCycleCompleted || sweep.SourceTextCycleCompleted,
                 MoreRemaining = sweep.MoreRemaining || plan.ApiDeferred || fileSweepOpen,

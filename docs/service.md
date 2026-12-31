@@ -114,7 +114,7 @@ control token (or the explicit dev opt-out below) to start.
 | `SEXTANT_SERVICE_REPOSITORY_RECLAIM_MAX_PER_PASS` | The most inactive repositories one tick reclaims (least active first). Clamped to `1000`; a non-numeric or non-positive value uses the default | `5` |
 | `SEXTANT_SERVICE_RETENTION_SCHEDULE` | Run the bounded retention pass once a day from the maintenance loop (issue #299). A malformed boolean **fails startup** | `true` |
 | `SEXTANT_SERVICE_RETENTION_SCHEDULE_HOUR_UTC` | The UTC hour (`0`–`23`) from which the day's scheduled retention runs: the first tick at or after it runs the pass, once per UTC day. Any other value uses the default | `3` |
-| `SEXTANT_SERVICE_RETENTION_UNIT_MAX_SECONDS` | Hard cap on one retention deletion unit (a snapshot project cascade). A unit over it is rolled back, reported as oversized and retried on a later pass (issue #303). `0` or less and invalid values use the default; larger values are capped at `600` | `60` |
+| `SEXTANT_SERVICE_RETENTION_UNIT_MAX_SECONDS` | Additional cap on a project chunk. The two-second writer budget can interrupt it earlier and retry a smaller chunk (#504). `0` or less and invalid values use the default; larger values are capped at `600` | `60` |
 | `SEXTANT_SERVICE_BRANCH_IDLE_PASS_SECONDS` | Time budget of one idle-branch retirement pass (issue #407): the pass waits for the writer at most this long, and retirements it did not apply stay queued for the next tick. Clamped to `3600`; a non-numeric or non-positive value uses the default | `120` |
 | `SEXTANT_SERVICE_REFRESH_MAX_ATTEMPTS` | Maximum attempts per refresh admission. Must be a positive integer. | `10` |
 | `SEXTANT_SERVICE_QUEUED_ENSURE_MAX_AGE_HOURS` | Age bound of a durable queued ensure (issue #406): a row admitted longer ago is dropped at startup replay. Clamped to `8760`; a non-numeric or non-positive value uses the default | `168` |
@@ -2763,7 +2763,7 @@ their snapshots forever. A service-owned loop cleans them up.
   runs on the tick even under continuous indexing; the whole pass is bounded by its budget
   (`SEXTANT_SERVICE_RETENTION_PASS_SECONDS`), and a pass that never got a turn is counted as a
   `scheduled_retention` deferral (stop reason `starved`) and retried on the next tick. A production admitted
-  meanwhile waits for the current priority hold: at most the burst B plus one unit of work (a unit is capped at 60 s),
+  meanwhile waits for the current priority hold: at most the burst B plus one unit of work (the SQLite work target is 2 s),
   so a waiting production can be delayed by up to about 3 min.
   `SEXTANT_SERVICE_RETENTION_SCHEDULE=false` turns it off. Like a manual pass, it never runs `VACUUM` (#252).
   Compaction stays an offline operator action.
@@ -2800,7 +2800,7 @@ their snapshots forever. A service-owned loop cleans them up.
   Referenced ledger rows are checked again after snapshot deletion. The slice reserves up to a tenth
   of its budget for these database batches, checked between batches. Existing unit and batch caps apply.
   A slice keeps deleting until less than one more row chunk fits (twice its longest batch, at least 2 s),
-  so it uses the seconds it is configured for (#485). If building the set of referenced source texts does not
+  so it uses the seconds it is configured for (#485). If preparing the source-text lookup does not
   fit the share, it is not tried again while snapshots remain that UTC day; the pass that drains the backlog
   does it with the rest of its own budget.
 - **Disk pressure.** `sextant_data_volume_free_ratio` measures space available to the service on the
@@ -2854,6 +2854,21 @@ service writer between transactions. The budget is 10 s by default for the inter
 raises it up to `SEXTANT_SERVICE_RETENTION_PASS_SECONDS` (default 600, capped at 3600), which is also the budget
 of the scheduled daily pass (issue #303).
 
+**Planning and rollout (#504).** API history uses two seeks per distinct commit on
+`ix_api_surface_git_commit` to find the next commit and its newest capture. The protection closure still
+reads snapshot and run metadata. Migration `047_retention_blob_lookup` builds an identity-neutral expression
+index over `file_versions` once, synchronously before startup completes. No snapshot rebuild is needed.
+Allow space for the index, temporary sort and WAL. A local synthetic million-row build took about 1.3 seconds
+and 25 MB of index space. Budget minutes on a large busy volume and time a copy first. File-version count
+and storage throughput matter more than total catalog size.
+
+The scheduled log includes `rows_deleted` (direct catalog deletes, including partial chunks),
+`reclaimed_bytes` (SQLite pages freed for reuse), `max_hold_ms` and `eligible_snapshots` (plan candidates
+left to recheck). `eligible_files_min` and `eligible_texts_min` are lower bounds from the latest sweep,
+looking ahead at most 64 entries after the delete cap. Zero can mean no further orphan in that sample.
+`unknown` means no observation. Exact totals would require scanning the catalog and blob store.
+Compare these with actual volume growth across several days, since freed pages can be reused immediately.
+
 **Plan, then batch (issue #303).** The pass first computes its plan on a read connection, with no writer held: the
 protected set (pending snapshots, branch pointers, open PRs, uncertain ownership, and everything they reach over
 `base_snapshot_id` and `snapshot_dependencies`, plus every provider a retained consumer reads) is two recursive-CTE
@@ -2873,36 +2888,33 @@ SQLite's progress handler interrupts long planning/deletion statements at a **2-
 deadline**; an interrupted batch rolls back whole.
 
 **Chunked project deletion (issue #252).** A snapshot project version is no longer deleted by one FK cascade. Each
-batch deletes at most `RetentionService.ProjectChunkRows` (5000) rows of the snapshot's first remaining project
+batch deletes at most `RetentionService.ProjectChunkRows` (512) rows of the snapshot's first remaining project
 version, in this order: its occurrences, comments and API-surface rows; then its symbols in groups of 256 (with the
 occurrences and relationships that target or originate from them); then its file versions and files; the project row
 last. A batch is one transaction, so the writer is released between chunks, and the candidate is re-verified at the
 start of every chunk. A half-deleted project version is already withdrawn (never published, never served) and its state
 is in the catalog itself (the first project still present), so the next chunk, in this or a later pass, continues it;
 the snapshot row goes only once its last project is gone. `project_chunk_rows_deleted` in the report counts the rows.
-On the production-catalog copy this took the longest single writer hold from 8-9 s to under 1 s (831 ms).
-The 60-second unit cap below is now a backstop for a single chunk.
-
-**Oversized units (issue #303).** The 2-second batch deadline does not apply to the batch's one deletion unit (one
-chunk of a snapshot project cascade): a batch always completes at least one unit, so an unusually large chunk cannot
-stall retention, but a unit is bounded by a hard cap, `SEXTANT_SERVICE_RETENTION_UNIT_MAX_SECONDS` (default 60,
-`0` or less = default, capped at 600). A unit that runs past the cap is **rolled back whole**,
-reported in the pass
-report as `oversized_snapshot_ids` / `oversized`, logged to stderr, and the pass continues with the next unit. The
-oversized snapshot stays; the service remembers it in memory and skips it for the rest of the UTC day (reported as
-`oversized_deferred`), then retries it. `max_batch_writer_hold_ms` shows the longest writer hold,
-which for a large cascade can approach the cap. Cancellation (including the end of the pass budget) still
+**Writer holds and retries (#504).** The scheduled pass and post-production slice try a snapshot chunk
+before the source-text or ledger sweep. The scheduled work budget counts time holding the gate. The tick
+deadline still bounds queue waits. If no turn is granted, the in-memory plan remains available to the next
+slice or pass. Each chunk commits and releases the SQLite writer independently, including within a gate burst.
+The SQLite progress handler bounds verification and chunk work to about two seconds in total. A lower
+`SEXTANT_SERVICE_RETENTION_UNIT_MAX_SECONDS` still applies. When the hold budget interrupts a chunk,
+retention rolls it back and halves the row limit on the same plan, down to one row. A unit still too slow at
+one row or exceeding a lower configured cap is reported as oversized and deferred until the next UTC day.
+The timer cannot preempt a blocked filesystem call, commit or rollback. Cancellation (including the end of the pass budget) still
 interrupts a unit and rolls the batch back as `time_budget`. Native lock waits are 100 ms per attempt
 with a one-second command retry limit. Request cancellation stops subsequent work and rolls back an
 in-progress batch; earlier committed batches remain applied and have `retention`/`complete` audit rows
 with detail `execute_batch`. A queued publish runs before the next retention batch.
 
-**Pass time contract (issue #321).** A pass is bounded by its budget (`?seconds=` / `SEXTANT_SERVICE_RETENTION_PASS_SECONDS`)
+**Pass time contract (issue #321).** Active work is bounded by its budget (`?seconds=` / `SEXTANT_SERVICE_RETENTION_PASS_SECONDS`)
 plus a margin. A new deletion unit starts only while its cap (the unit cap, or half the pass when shorter) still fits in
 the remaining budget, except that **the first unit of a pass always starts**, so a pass whose planning used most of its
 budget still deletes. What may overrun the budget, in the scheduled pass: the closing audit row waits at most 3 s for the
 writer, the post-vacuum WAL checkpoint at most 5 s, and a batch in flight at the limit rolls back within about 2 s, so a
-scheduled pass ends within budget + 10 s (`RetentionPassMargin`, the sum of those three). A skipped audit row leaves no
+scheduled pass allows budget + 10 s in addition to planning and gate waits (`RetentionPassMargin`, the sum of those three). A skipped audit row leaves no
 "done" row, so the day stays open like after a crash; it is reported as `audit_skipped: true` in the response and counted
 in `maintenance.retention_audit_skipped` / `sextant_retention_audit_skipped_total`. An interactive
 `POST /control/retention?execute=true` waits up to 30 s for the audit row (a human is waiting anyway), so it may run up to
@@ -2935,7 +2947,7 @@ time; the next pass does them), `sqlite_busy`, `vacuum_budget` (free pages are l
 pass deletes), `source_text_undeletable` (a blob would not delete; the scheduler closes the day), `source_text_error`
 (the source-text store could not be enumerated or an IO error cut the walk; also closes the day; after an IO error part-way
 through a shard the cursor moves past that shard, so the next slice does not stop at the same blob again),
-`source_text_keys_budget` (the source-text slice ran out of its key-build budget, which is at least one 2 s batch whatever the
+`source_text_keys_budget` (the source-text slice ran out of its lookup preparation budget, which is at least one 2 s batch whatever the
 pass has left and at most the pass budget plus that; it deletes and walks nothing, so it is not progress, but like the other
 budget stops the scheduler continues it only a bounded number of times in a row) and `work_remaining`
 (a fallback when no other reason applies). These explicitly report bounded deferral, not completion. A tail step
@@ -2946,8 +2958,8 @@ null on a dry run, and clients that do not know it can ignore it. The orphan-blo
 `file_versions` ids per pass and resumes from a shared in-memory cursor, so a very large table is swept over several
 passes without a stop reason (`left_work` then shows `files=cursor@<id>`). The source-text sweep (#336) walks the store in ordinal order (shard, then blob name) from a service-lifetime in-memory cursor
 (a restart starts at the first shard), so successive 2-second slices continue where the last stopped and wrap after the last
-shard; a slice builds the referenced-key set in the same writer turn as its deletes (own budget, so it never starves the walk;
-a blob stored ahead of its `file_versions` row is therefore never deleted). Only files inside shard directories
+shard. Each blob gets an indexed lookup of its 16-byte hash prefix in the same writer turn as its delete.
+This protects a blob written ahead of its `file_versions` row. Only files inside shard directories
 (`<root>/<2 hex>/`) are swept: blobs, `Put` temp files and the temp names `TryGet` moves a corrupt blob to all live there.
 A completed cycle with no stop reason reports `texts=0` whether or not it found an orphan. A timed-out plan also sets these fields; its empty
 counts are **not** a complete plan. Execution's `reclaimed_bytes_known: true` reports freed pages reusable

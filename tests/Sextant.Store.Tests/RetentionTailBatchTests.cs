@@ -53,6 +53,35 @@ public class RetentionTailBatchTests
         Assert.AreEqual(2, plan.RemainingSnapshots);
     }
 
+    [TestMethod]
+    public void ApiPlan_SeeksPastRepeatedCaptures_AndPreservesTieOrder()
+    {
+        Exec($"""
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+            INSERT INTO api_surface_snapshots
+                (project_id, symbol_id, symbol_key, fully_qualified_name, accessibility, signature_hash, captured_at, git_commit)
+            SELECT {_projectId}, NULL, 'key' || i, 'f', 'public', 'h', i, 'a' FROM n;
+            """);
+        SeedApi("b", 100000, 1);
+        SeedApi("c", 100001, 1);
+        // A covering GROUP BY still visits all 100k rows. Bound page visits
+        // using the connection’s cumulative cache hits and misses.
+        int PageVisits()
+        {
+            SQLitePCL.raw.sqlite3_db_status(_conn.Handle, SQLitePCL.raw.SQLITE_DBSTATUS_CACHE_HIT,
+                out var hits, out _, 0);
+            SQLitePCL.raw.sqlite3_db_status(_conn.Handle, SQLitePCL.raw.SQLITE_DBSTATUS_CACHE_MISS,
+                out var misses, out _, 0);
+            return hits + misses;
+        }
+        var before = PageVisits();
+        var plan = new RetentionService(_conn, Keep(2)).CreatePlan();
+        var reads = PageVisits() - before;
+        Assert.AreEqual("a", plan.PeekCommit());
+        Assert.AreEqual(("b", 100000L), plan.ApiHistory.Window[1]);
+        Assert.IsTrue(reads < 300, $"planning used {reads} page visits");
+    }
+
     // ---- API fast path ----
 
     [TestMethod]
@@ -215,6 +244,7 @@ public class RetentionTailBatchTests
         Assert.AreEqual(firstCursor, second.FileVersionCursor);
         var b2 = retention.ExecuteBatch(second);
         Assert.AreEqual(RetentionService.BatchRowLimit, b2.FileVersionsDeleted, "stops at the cap boundary");
+        Assert.AreEqual(44, b2.EligibleFilesObserved);
         var capCursor = second.FileVersionCursor;
         Assert.IsTrue(capCursor > firstCursor);
 

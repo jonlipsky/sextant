@@ -829,7 +829,11 @@ public sealed partial class SnapshotService
         $"maintenance: scheduled retention deleted {report.SnapshotsDeleted} snapshot(s), " +
         $"{report.FileVersionsDeleted} file version(s), {report.SourceTextsDeleted ?? 0} source text(s) in {durationMs.ToString("F0", System.Globalization.CultureInfo.InvariantCulture)} ms" +
         (report.MoreRemaining ? $"; more remaining ({report.StopReason ?? "unfinished"})" : "") +
-        $"; skipped={report.SnapshotsSkipped}" +
+        $"; skipped={report.SnapshotsSkipped} rows_deleted={report.RowsDeleted} reclaimed_bytes={report.ReclaimedBytes} " +
+        $"eligible_snapshots={report.EligibleSnapshotsRemaining?.ToString() ?? "unknown"} " +
+        $"eligible_files_min={report.EligibleFilesObserved?.ToString() ?? "unknown"} " +
+        $"eligible_texts_min={report.EligibleTextsObserved?.ToString() ?? "unknown"} " +
+        $"max_hold_ms={report.MaxBatchWriterHoldMs:F0}" +
         (report.LeftWork is { } left ? $"; left: {left}" : "") + "." +
         (report.Timings is { } t ? $" Steps: {t.ToLogText()}." : "");
 

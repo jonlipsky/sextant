@@ -176,7 +176,13 @@ public sealed class SourceTextStore
     /// </summary>
     public int DeleteUnreferenced(IReadOnlySet<UInt128> referencedKeys, int maxDeletes,
         Func<bool> shouldStop, out string? stopReason, SourceTextSweepCursor? cursor = null)
+        => DeleteUnreferenced(referencedKeys.Contains, maxDeletes, shouldStop, out stopReason, cursor, out _);
+
+    internal int DeleteUnreferenced(Func<UInt128, bool> referenced, int maxDeletes,
+        Func<bool> shouldStop, out string? stopReason, SourceTextSweepCursor? cursor, out int observed)
     {
+        observed = 0;
+        var lookahead = 0;
         stopReason = null;
         if (!Directory.Exists(Root))
             return 0;
@@ -218,6 +224,14 @@ public sealed class SourceTextStore
                 }
 
                 var name = Path.GetFileName(path);
+                if (broke)
+                {
+                    // Count a bounded sample past the cap without deleting or moving the cursor.
+                    if (name.EndsWith(BlobExtension, StringComparison.Ordinal) &&
+                        (!TryParseBlobKey(name, out var next) || !referenced(next))) observed++;
+                    if (++lookahead >= 63) break;
+                    continue;
+                }
                 if (name.EndsWith(TempExtension, StringComparison.Ordinal))
                 {
                     if (!TryDelete(path))
@@ -234,7 +248,7 @@ public sealed class SourceTextStore
                     last = relative;
                     continue;
                 }
-                if (TryParseBlobKey(name, out var key) && referencedKeys.Contains(key))
+                if (TryParseBlobKey(name, out var key) && referenced(key))
                 {
                     last = relative;
                     continue;
@@ -244,8 +258,9 @@ public sealed class SourceTextStore
                 if (deleted >= maxDeletes)
                 {
                     stopReason ??= "source_text_cap";
+                    observed = 1;
                     broke = true;
-                    break;
+                    continue;
                 }
                 if (TryDelete(path))
                     deleted++;
@@ -264,7 +279,7 @@ public sealed class SourceTextStore
             stopReason ??= "source_text_error";
             // Step past the shard that failed, so the next slice does not stop at the same blob for ever.
             var shard = failedShard ?? seen?.Split('/')[0];
-            if (shard != null) last = shard + "/\uffff";
+            if (!broke && shard != null) last = shard + "/\uffff";
         }
 
         // Only a walk that reached the end of the store completes the cycle; the next slice then starts over (wraps).
