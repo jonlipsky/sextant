@@ -1,5 +1,4 @@
 using System.Text.Json;
-using Sextant.Core;
 using Sextant.Service.Grants;
 using Sextant.Store;
 
@@ -35,8 +34,7 @@ public sealed partial class SnapshotService
         string? AdmissionId, Task<EnsureSnapshotResult> Accepted, Task<EnsureSnapshotResult> Completion,
         Task<EnsureAdmissionOutcome> Admission);
 
-    private void DeleteSettledQueuedEnsureLocked(
-        long seq, EnsureSnapshotRequest request, EnsureSnapshotResult result)
+    private void DeleteSettledQueuedEnsureLocked(long seq, EnsureSnapshotResult result)
     {
         if (_lifetime.IsCancellationRequested || LeaseLost || !SnapshotJobStatus.IsSettled(result.Status))
             return;
@@ -66,13 +64,6 @@ public sealed partial class SnapshotService
             WakeBranchIntentForQueuedEnsure(seq);
             Log($"queued_ensure_settled seq={seq} status={result.Status} removed={removed}");
             SchedulePendingRefreshes();
-        }
-        if (SnapshotJobStatus.IsSettled(result.Status)
-            && (result.Status is SnapshotJobStatus.Complete or SnapshotJobStatus.Partial))
-        {
-            var swept = SettleQueuedEnsuresSupersededByProducedHeadLocked(seq, request);
-            if (swept > 0)
-                Log($"queued_ensures_superseded count={swept} repository={RemoteUrlIdentity.Normalize(request.RepositoryRemoteUrl)} branch={request.BranchName ?? "main"}");
         }
     }
 

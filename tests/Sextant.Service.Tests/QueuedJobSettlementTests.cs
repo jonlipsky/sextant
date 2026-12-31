@@ -96,7 +96,31 @@ public class QueuedJobSettlementTests
     }
 
     [TestMethod]
-    public void Startup_SettlesQueuedEnsureWhoseCommitIsAlreadyTheIndexedHead()
+    public async Task StartupReplay_DropsQueuedEnsureWhoseIntentAlreadyCoalesced()
+    {
+        EarlierRun(db =>
+        {
+            var request = new EnsureSnapshotRequest
+            {
+                RepositoryRemoteUrl = Repo, CommitSha = "coalesced-a", BranchName = "main",
+                BranchUpdate = BranchUpdateMode.Advance
+            };
+            var intentId = InsertQueuedEnsure(db, _dbPath, 41, request,
+                DateTimeOffset.UtcNow.AddDays(-2).ToUnixTimeMilliseconds());
+            new BranchIntentStore(db.GetConnection()).Settle(
+                intentId, "coalesced", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        });
+
+        var worker = StartService();
+
+        await Task.Run(() => SpinWait.SpinUntil(() => CountQueuedEnsures() == 0, TimeSpan.FromSeconds(10)));
+        Assert.AreEqual(0, CountQueuedEnsures(), "an orphaned row whose intent already settled is dropped on replay");
+        Assert.AreEqual(0, worker.Calls, "nothing is produced for it");
+        Assert.AreEqual(0, _service!.CollectMetrics().Jobs.Queued);
+    }
+
+    [TestMethod]
+    public async Task Startup_SettlesQueuedEnsureWhoseCommitIsAlreadyTheIndexedHead()
     {
         EarlierRun(db =>
         {
@@ -112,6 +136,7 @@ public class QueuedJobSettlementTests
 
         StartService();
 
+        await Task.Run(() => SpinWait.SpinUntil(() => CountQueuedEnsures() == 0, TimeSpan.FromSeconds(10)));
         Assert.AreEqual(0, CountQueuedEnsures());
     }
 

@@ -15,215 +15,6 @@ namespace Sextant.Service;
 // due time (rule 7). One in-process guard per row keeps two callers (startup, a due-time wake) from starting it twice.
 public sealed partial class SnapshotService
 {
-    private static bool QueuedRequestCanBeLatestWinsReplaceable(EnsureSnapshotRequest request)
-    {
-        return !request.SuppressesBranchUpdate
-            && (request.BranchUpdate is null
-                || string.Equals(request.BranchUpdate, BranchUpdateMode.Advance, StringComparison.OrdinalIgnoreCase))
-            && request.TreeSha is null
-            && request.ConfigHash is null
-            && request.RebuildGeneration is null
-            && request.BranchHeadSequence is null;
-    }
-
-    private bool QueuedEnsureWasProduced(SqliteConnection conn, QueuedRow row)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT EXISTS(
-                SELECT 1 FROM snapshot_jobs
-                WHERE identity_hash = @hash
-                  AND status IN (@complete, @partial));
-            """;
-        cmd.Parameters.AddWithValue("@hash", row.IdentityHash);
-        cmd.Parameters.AddWithValue("@complete", SnapshotJobStatus.Complete);
-        cmd.Parameters.AddWithValue("@partial", SnapshotJobStatus.Partial);
-        return Convert.ToInt64(cmd.ExecuteScalar()) != 0;
-    }
-
-    private bool QueuedEnsureHasBeenSuperseded(
-        SqliteConnection conn, QueuedRow row, EnsureSnapshotRequest request)
-    {
-        var snapshots = new SnapshotStore(conn);
-        var repositoryId = snapshots.GetRepositoryId(request.RepositoryRemoteUrl);
-        if (!repositoryId.HasValue)
-            return false;
-        var branchName = request.BranchName;
-        if (branchName is null)
-        {
-            branchName = snapshots.GetDefaultBranchId(repositoryId.Value) is long defaultId
-                ? snapshots.GetBranchById(defaultId)?.Name
-                : null;
-        }
-        branchName ??= "main";
-        if (snapshots.GetBranch(repositoryId.Value, branchName) is { } branch
-            && snapshots.GetBranchHeadCommit(branch.Id) is { } head
-            && string.Equals(head, request.CommitSha, StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        using var job = conn.CreateCommand();
-        job.CommandText = """
-            SELECT repository_url, branch_name, created_at, id FROM snapshot_jobs
-            WHERE branch_name IS NOT NULL
-              AND status IN (@complete, @partial, @failed, @unsupported);
-            """;
-        job.Parameters.AddWithValue("@complete", SnapshotJobStatus.Complete);
-        job.Parameters.AddWithValue("@partial", SnapshotJobStatus.Partial);
-        job.Parameters.AddWithValue("@failed", SnapshotJobStatus.Failed);
-        job.Parameters.AddWithValue("@unsupported", SnapshotJobStatus.Unsupported);
-        using var reader = job.ExecuteReader();
-        var admittedAt = row.AdmittedAt;
-        while (reader.Read())
-        {
-            if (RemoteUrlIdentity.Normalize(reader.GetString(0)) != RemoteUrlIdentity.Normalize(request.RepositoryRemoteUrl))
-                continue;
-            if (!string.Equals(reader.GetString(1), branchName, StringComparison.Ordinal))
-                continue;
-            var createdAt = reader.GetInt64(2);
-            var jobId = reader.GetInt64(3);
-            if (createdAt > admittedAt || (createdAt == admittedAt && jobId > row.Seq))
-                return true;
-        }
-        return false;
-    }
-
-    private bool ShouldSettleStaleQueuedEnsure(
-        SqliteConnection conn, QueuedRow row, EnsureSnapshotRequest request)
-    {
-        if (request.RebuildGeneration is not null || request.SuppressesBranchUpdate)
-            return QueuedEnsureWasProduced(conn, row);
-        if (!QueuedRequestCanBeLatestWinsReplaceable(request))
-            return QueuedEnsureWasProduced(conn, row);
-        return QueuedEnsureHasBeenSuperseded(conn, row, request);
-    }
-
-    private int SettleStaleQueuedEnsuresLocked()
-    {
-        var rows = new List<QueuedRow>();
-        using (var cmd = _conn.CreateCommand())
-        {
-            cmd.CommandText = """
-                SELECT seq, identity_hash, request_json, restricts_implicit_default, lookup_tenant, hashed_actor, detail_suffix,
-                       caller_tenant, caller_subject, admitted_at
-                FROM queued_ensures ORDER BY seq;
-                """;
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                rows.Add(new QueuedRow(
-                    reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
-                    reader.GetInt64(3) != 0,
-                    reader.IsDBNull(4) ? null : reader.GetString(4),
-                    reader.IsDBNull(5) ? null : reader.GetString(5),
-                    reader.IsDBNull(6) ? null : reader.GetString(6),
-                    reader.IsDBNull(7) ? null : reader.GetString(7),
-                    reader.IsDBNull(8) ? null : reader.GetString(8),
-                    reader.GetInt64(9)));
-            }
-        }
-
-        var settled = 0;
-        foreach (var row in rows)
-        {
-            var request = TryReadQueuedRequest(row);
-            if (request is null || !ShouldSettleStaleQueuedEnsure(_conn, row, request))
-                continue;
-
-            var intents = new BranchIntentStore(_conn);
-            var intent = intents.GetByQueuedEnsureId(row.Seq);
-            var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
-            var outcome = "satisfied";
-            using (var delete = _conn.CreateCommand())
-            {
-                delete.CommandText = "DELETE FROM queued_ensures WHERE seq = @seq;";
-                delete.Parameters.AddWithValue("@seq", row.Seq);
-                delete.ExecuteNonQuery();
-            }
-            intents.SettleByQueuedEnsureId(row.Seq, outcome, now);
-            if (intent?.FollowingRefreshId is long refreshId)
-            {
-                intents.Settle(refreshId, "satisfied", now);
-                if (intents.Get(refreshId)?.AdmissionId is { } refreshAdmissionId)
-                    new PendingRefreshStore(_conn).DeleteUnclaimed(refreshAdmissionId);
-            }
-            var jobs = new SnapshotJobStore(_conn);
-            if (jobs.GetJobByIdentity(row.IdentityHash) is { Status: SnapshotJobStatus.Queued } job)
-                jobs.MarkCoalesced(job.Id, intent?.AdmissionId ?? $"startup-stale-{row.Seq}");
-            _metrics.RecordQueuedEnsureFinished(row.Seq);
-            settled++;
-        }
-        return settled;
-    }
-
-    private int SettleQueuedEnsuresSupersededByProducedHeadLocked(
-        long producedSeq, EnsureSnapshotRequest producedRequest)
-    {
-        if (producedRequest.RebuildGeneration is not null
-            || producedRequest.SuppressesBranchUpdate
-            || !QueuedRequestCanBeLatestWinsReplaceable(producedRequest))
-            return 0;
-
-        var branchName = producedRequest.BranchName ?? "main";
-        var rows = new List<QueuedRow>();
-        using (var cmd = _conn.CreateCommand())
-        {
-            cmd.CommandText = """
-                SELECT seq, identity_hash, request_json, restricts_implicit_default, lookup_tenant, hashed_actor, detail_suffix,
-                       caller_tenant, caller_subject, admitted_at
-                FROM queued_ensures WHERE seq <> @seq ORDER BY seq;
-                """;
-            cmd.Parameters.AddWithValue("@seq", producedSeq);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                rows.Add(new QueuedRow(
-                    reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
-                    reader.GetInt64(3) != 0,
-                    reader.IsDBNull(4) ? null : reader.GetString(4),
-                    reader.IsDBNull(5) ? null : reader.GetString(5),
-                    reader.IsDBNull(6) ? null : reader.GetString(6),
-                    reader.IsDBNull(7) ? null : reader.GetString(7),
-                    reader.IsDBNull(8) ? null : reader.GetString(8),
-                    reader.GetInt64(9)));
-            }
-        }
-
-        var settled = 0;
-        foreach (var row in rows)
-        {
-            var request = TryReadQueuedRequest(row);
-            if (request is null
-                || !QueuedRequestCanBeLatestWinsReplaceable(request)
-                || !string.Equals(RemoteUrlIdentity.Normalize(request.RepositoryRemoteUrl),
-                    RemoteUrlIdentity.Normalize(producedRequest.RepositoryRemoteUrl), StringComparison.Ordinal)
-                || !string.Equals(request.BranchName ?? "main", branchName, StringComparison.Ordinal))
-                continue;
-
-            var intents = new BranchIntentStore(_conn);
-            var intent = intents.GetByQueuedEnsureId(row.Seq);
-            var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
-            using (var delete = _conn.CreateCommand())
-            {
-                delete.CommandText = "DELETE FROM queued_ensures WHERE seq = @seq;";
-                delete.Parameters.AddWithValue("@seq", row.Seq);
-                delete.ExecuteNonQuery();
-            }
-            intents.SettleByQueuedEnsureId(row.Seq, "superseded", now);
-            if (intent?.FollowingRefreshId is long refreshId)
-            {
-                intents.Settle(refreshId, "superseded", now);
-                if (intents.Get(refreshId)?.AdmissionId is { } refreshAdmissionId)
-                    new PendingRefreshStore(_conn).DeleteUnclaimed(refreshAdmissionId);
-            }
-            var jobs = new SnapshotJobStore(_conn);
-            if (jobs.GetJobByIdentity(row.IdentityHash) is { Status: SnapshotJobStatus.Queued } job)
-                jobs.MarkCoalesced(job.Id, intent?.AdmissionId ?? $"head-{producedRequest.CommitSha}");
-            _metrics.RecordQueuedEnsureFinished(row.Seq);
-            settled++;
-        }
-        return settled;
-    }
-
     private static EnsureSnapshotRequest? TryReadQueuedRequest(QueuedRow row)
     {
         try
@@ -371,6 +162,18 @@ public sealed partial class SnapshotService
                 return RowDecision.Dropped;
             }
             request = request! with { RestrictsImplicitDefault = row.Restricts, LookupTenant = row.Tenant };
+            if (new BranchIntentStore(conn).GetByQueuedEnsureId(seq) is { State: "settled" } settledIntent)
+            {
+                // Issue #473: the row's intent already has its outcome (coalesced into a later admission, or
+                // settled before a restart), so there is nothing left to run. Drop the orphaned durable row.
+                reason = $"its branch intent already settled ({settledIntent.Outcome})";
+                using var orphan = conn.CreateCommand();
+                orphan.CommandText = "DELETE FROM queued_ensures WHERE seq = @seq;";
+                orphan.Parameters.AddWithValue("@seq", seq);
+                orphan.ExecuteNonQuery();
+                _metrics.RecordQueuedEnsureFinished(seq);
+                return RowDecision.Dropped;
+            }
             if (NeedsBranchConvergence(request))
             {
                 var intents = new BranchIntentStore(conn);

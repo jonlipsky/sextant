@@ -1783,9 +1783,11 @@ decision; an admitted write itself never gives up.
   snapshot job is created or started. The dequeue check uses the same replaceability rules and settlement transaction,
   so pre-existing backlogs are also reduced without skipping the branch tip or crossing a pinned, claimed, retried,
   retirement, or deletion intent.
-  A queued ensure is also settled when the indexed branch head has reached its commit or a newer replaceable ensure
-  for the branch produces the branch head. `rebuild_generation` and `branch_update: none` work is not settled by an
-  ordinary branch head; it remains queued until the exact identity has been produced.
+  A queued ensure whose intent is already settled (coalesced into a later admission while it waited, or settled
+  before a restart) ends with its intent: its durable `queued_ensures` row is deleted at its writer turn, and a
+  restart's replay step drops such a row (`queued_ensure_dropped ... its branch intent already settled`) instead of
+  replaying it (issue #473). Before this, those rows survived every restart and held
+  `sextant_queued_ensures_oldest_age_seconds` (and the `queue_delay_high` alert) up until they expired.
   **Retries and expiry (rule 7).** A failing intent keeps its place and retries on its own due time
   (`next_attempt_at`, 30 seconds doubling to one hour); there is no periodic sweep. Every intent kind expires after
   `QUEUED_ENSURE_MAX_AGE_HOURS` (default 168) with no effect: a queued ensure is dropped by its replay step, a
@@ -2300,11 +2302,6 @@ The settlement time is the audit row's. The pass is audited as `reconcile` (deta
 as one line, and counted in `sextant_startup_jobs_settled_total{kind="coalesced"|"cancelled"}`. The first start
 after this change also backfills rows that accumulated earlier. `sextant_jobs_queued` is afterwards the number of
 jobs admitted in this run, and the maintenance passes see only real work.
-
-Startup also performs a stale-durable-row cleanup. Rows whose branch head already contains the exact requested
-commit, or whose ordinary replaceable ensure is superseded by a newer ran ensure for the same branch, are removed
-and their branch intents/refresh markers are settled; the startup log reports the count. Rebuild and pinned
-`branch_update: none` identities are not removed by this pass unless their exact identity was produced.
 
 ### Structured diagnostics (criterion 5)
 

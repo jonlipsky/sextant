@@ -350,14 +350,6 @@ public sealed partial class SnapshotService : IDisposable
                 AuditAction.Reconcile, AuditOutcome.Complete,
                 detail: $"reconciled_{count};refresh_claims_released={releasedRefreshes};branch_intents_released={releasedIntents}");
             SettleOrphanedQueuedJobsLocked(jobs);
-            var staleQueued = SettleStaleQueuedEnsuresLocked();
-            if (staleQueued > 0)
-            {
-                new AuditLogStore(_conn).Append(
-                    AuditAction.Reconcile, AuditOutcome.Complete,
-                    detail: $"settled_stale_queued_ensures={staleQueued}");
-                Console.Error.WriteLine($"Startup settled {staleQueued} stale queued ensure row(s) already produced or superseded.");
-            }
             return count;
         });
 
@@ -1527,7 +1519,14 @@ public sealed partial class SnapshotService : IDisposable
             if (ensureIntent is not null
                 && ReadCatalog(conn => new BranchIntentStore(conn).Get(ensureIntent.Id))
                     is { State: "settled", Outcome: "coalesced" } replaced)
-                return CoalescedEnsureResult(replaced, hash);
+            {
+                // Issue #473: the intent settled while this ensure waited (or before a restart replayed it); its
+                // durable row ends with it, or every restart replays it again and the queue-age gauge never drains.
+                var coalescedResult = CoalescedEnsureResult(replaced, hash);
+                if (hasDurableRow)
+                    DeleteSettledQueuedEnsureLocked(seq, coalescedResult);
+                return coalescedResult;
+            }
 
             // Issue #448: cancellation is checked again at this writer turn, after all earlier queue state has had
             // its chance to change it. The durable row and intent determine whether to register a job.
@@ -1608,7 +1607,7 @@ public sealed partial class SnapshotService : IDisposable
                     : await RepairVerifiedDefaultHeadAsync(request, attached).ConfigureAwait(false);
                 attached = repaired;
                 RecordEnsureAuditLocked(request, attached, principal, refusal);
-                DeleteSettledQueuedEnsureLocked(seq, request, attached);
+                DeleteSettledQueuedEnsureLocked(seq, attached);
                 return attached with { AdmissionId = ensureIntent?.AdmissionId };
             }
 
@@ -1618,7 +1617,7 @@ public sealed partial class SnapshotService : IDisposable
                 && string.Equals(supersededBy.ExpectedHeadCommit, request.CommitSha, StringComparison.OrdinalIgnoreCase))
             {
                 var coalesced = CoalesceFeatureBranchLocked(request, job, existed, supersededBy, principal);
-                DeleteSettledQueuedEnsureLocked(seq, request, coalesced);
+                DeleteSettledQueuedEnsureLocked(seq, coalesced);
                 return coalesced;
             }
 
@@ -1779,7 +1778,7 @@ public sealed partial class SnapshotService : IDisposable
                 : await RepairVerifiedDefaultHeadAsync(request, produced).ConfigureAwait(false);
             RecordEnsureAuditLocked(request, result, principal, refusal);
             if (seq is long admissionSeq)
-                DeleteSettledQueuedEnsureLocked(admissionSeq, request, result);
+                DeleteSettledQueuedEnsureLocked(admissionSeq, result);
             return result;
         }
         finally
