@@ -353,7 +353,9 @@ public class ExternalLaneTests
     }
 
     [TestMethod]
-    public async Task PlanCapture_RunsPackageRestoreBeforeLoading()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task PlanCapture_RunsPackageRestoreBeforeLoading_AndRecordsItsOutcome(bool restored)
     {
         if (!MSBuildLocator.IsRegistered) MSBuildLocator.RegisterDefaults();
         var config = new SextantConfiguration();
@@ -365,6 +367,7 @@ public class ExternalLaneTests
         var claim = await Claim(service);
 
         var original = ContributionCapture.PlanPackageRestore;
+        ContributionArtifact? artifact = null;
         var restoreCalls = 0;
         var logLines = new List<string>();
         try
@@ -375,12 +378,13 @@ public class ExternalLaneTests
                 Assert.IsTrue(Directory.Exists(root));
                 Assert.IsTrue(solutions.Count > 0);
                 Assert.IsTrue(Directory.Exists(scratchDir));
-                var outcome = new PackageRestoreOutcome { SolutionsAttempted = solutions.Count, SolutionsSucceeded = solutions.Count };
+                var outcome = new PackageRestoreOutcome
+                    { SolutionsAttempted = solutions.Count, SolutionsSelected = solutions.Count, SolutionsSucceeded = restored ? solutions.Count : 0 };
                 log?.Invoke(outcome.Summary());
                 return Task.FromResult(outcome);
             };
 
-            await ContributionCapture.CaptureAsync(new ContributionCaptureRequest
+            artifact = await ContributionCapture.CaptureAsync(new ContributionCaptureRequest
             {
                 Plan = claim.Plan,
                 CheckoutRoot = _root,
@@ -399,6 +403,19 @@ public class ExternalLaneTests
 
         Assert.AreEqual(1, restoreCalls);
         Assert.IsTrue(logLines.Any(line => line.StartsWith("package restore summary:", StringComparison.Ordinal)));
+        // The captured coverage reflects the restore, as the service worker's does.
+        var payload = Path.Combine(_options.Volumes.CheckoutRoot, "..", $"payload-{Guid.NewGuid():N}.db");
+        await File.WriteAllBytesAsync(payload, artifact!.Payload.ToArray());
+        string summary;
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={payload};Pooling=False"))
+        {
+            connection.Open();
+            using var read = connection.CreateCommand();
+            read.CommandText = "SELECT summary_json FROM snapshot_coverage";
+            summary = (string)read.ExecuteScalar()!;
+        }
+        File.Delete(payload);
+        Assert.AreEqual(!restored, summary.Contains("package restore was incomplete", StringComparison.Ordinal), summary);
         await job;
     }
 

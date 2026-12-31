@@ -112,13 +112,17 @@ public static class ContributionCapture
                         : null;
                     if (mismatch is not null)
                         throw new InvalidDataException($"Checkout, version or profile differs from the capture plan: {mismatch}.");
-                    await PlanPackageRestore(root, selection.SolutionPaths, scratchDir, log, cancellationToken).ConfigureAwait(false);
+                    var restore = await PlanPackageRestore(root, selection.SolutionPaths, scratchDir, log, cancellationToken).ConfigureAwait(false);
                     load = await MultiSolutionLoader.LoadAsync(selection.SolutionPaths, log, cancellationToken: cancellationToken,
                         scratchDirectory: scratchDir, platformPacks: PlatformPackOptions.ForJob(null, scratchDir, null, null),
                         enableAppleRestoreTargeting: true).ConfigureAwait(false);
                     var resolution = new CheckoutResolution { CheckoutDir = root, SelectedSolutions = selection.SolutionPaths,
                         Source = selection.Source, SkippedSolutions = selection.SkippedSolutions };
-                    var coverage = SnapshotCoverageBuilder.Build(root, resolution, load, SnapshotCoverageBuilder.Inventory.Scan(root)).Coverage;
+                    // Same restore-aware coverage as the service worker: a clean restore makes a platform
+                    // reference-pack binding informational instead of a partial verdict.
+                    var built = SnapshotCoverageBuilder.Build(root, resolution, load, SnapshotCoverageBuilder.Inventory.Scan(root),
+                        platformRepairs: restore.PlatformRepairs, restore: restore);
+                    var coverage = SnapshotCoverageBuilder.WithRestoreOutcome(built.Coverage, restore, built.Exclusions, built.Versions);
                     if (!load.Solution.Projects.Any(p => p.Documents.Any()))
                         throw new InvalidDataException("No project with source documents loaded.");
                     context = context with
