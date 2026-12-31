@@ -412,6 +412,50 @@ public class RetentionSnapshotGcTests
     }
 
     [TestMethod]
+    public async Task LargeProject_ResumesAfterWriterContention_AndReleasesBetweenChunks()
+    {
+        var project = ScalarLong($"SELECT id FROM projects WHERE snapshot_id = {_consumerOld};");
+        Exec($"""
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50000)
+            INSERT INTO occurrences (in_project_id, target_symbol_id, file_version_id, line, col, kind, flags, last_indexed_at)
+            SELECT {project}, (SELECT id FROM symbols WHERE project_id = {project} LIMIT 1),
+                   {_coBlob}, i, 1, 0, 0, {_now} FROM n;
+            """);
+        using var other = new SqliteConnection($"Data Source={_dbPath};Pooling=False");
+        other.Open();
+        using var writer = other.CreateCommand();
+        writer.CommandText = "BEGIN IMMEDIATE;";
+        writer.ExecuteNonQuery();
+        using var reader = _db.OpenReadConnection();
+        var plan = new RetentionService(reader, Policy()).CreatePlan();
+        Assert.AreEqual(2, plan.RemainingSnapshots);
+        var store = new RetentionService(_conn, Policy());
+        var release = Task.Run(async () =>
+        {
+            await Task.Delay(200);
+            writer.CommandText = "COMMIT;";
+            writer.ExecuteNonQuery();
+        });
+        var total = new RetentionReport { DryRun = false };
+        while (plan.RemainingSnapshots > 0)
+        {
+            var batch = store.ExecuteBatch(plan);
+            await release;
+            Assert.IsNull(batch.StopReason);
+            Assert.IsTrue(batch.RowsDeleted > 0);
+            Assert.IsTrue(batch.ProjectChunkRowsDeleted <= 512);
+            Assert.IsTrue(batch.MaxBatchWriterHoldMs < 3000, $"hold: {batch.MaxBatchWriterHoldMs} ms");
+            total = RetentionService.Combine(total, batch);
+            writer.CommandText = "BEGIN IMMEDIATE; COMMIT;";
+            writer.ExecuteNonQuery();
+            Assert.IsTrue(total.Batches < 200);
+        }
+        Assert.IsTrue(total.Batches >= 98);
+        Assert.AreEqual(2, total.SnapshotsDeleted);
+        Assert.IsTrue(total.ReclaimedBytes > 0);
+    }
+
+    [TestMethod]
     public void ChunkedProjectDelete_MatchesUnboundedCascade_AndNeverExceedsChunkPerBatch()
     {
         var coProj = ScalarLong($"SELECT id FROM projects WHERE snapshot_id = {_consumerOld};");

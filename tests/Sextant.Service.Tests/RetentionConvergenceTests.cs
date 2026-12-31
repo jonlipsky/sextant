@@ -113,6 +113,8 @@ public class RetentionConvergenceTests
         var report = new RetentionReport
         {
             DryRun = false, MoreRemaining = true, StopReason = "sweep_budget", SnapshotsSkipped = 4,
+            ProjectChunkRowsDeleted = 512, SnapshotsDeleted = 1, ReclaimedBytes = 8192,
+            EligibleSnapshotsRemaining = 0, EligibleFilesObserved = 11, EligibleTextsObserved = 5,
             LeftWork = "snapshots=0 runs=0 api=0 files=cursor@120 texts=more"
         };
 
@@ -120,6 +122,8 @@ public class RetentionConvergenceTests
 
         StringAssert.Contains(line, "more remaining (sweep_budget)");
         StringAssert.Contains(line, "skipped=4");
+        StringAssert.Contains(line, "rows_deleted=513 reclaimed_bytes=8192");
+        StringAssert.Contains(line, "eligible_snapshots=0 eligible_files_min=11 eligible_texts_min=5");
         StringAssert.Contains(line, "left: snapshots=0 runs=0 api=0 files=cursor@120 texts=more");
 
         var done = SnapshotService.ScheduledRetentionLogLine(new RetentionReport { DryRun = false, LeftWork = "snapshots=0" }, 5);

@@ -106,6 +106,22 @@ public class SourceTextSweepCursorTests
     }
 
     [TestMethod]
+    public void IndexedSweep_ReportsBoundedLookahead_AndLeavesItForTheNextSlice()
+    {
+        var store = new SourceTextStore(_root);
+        var blobs = Seed(store, RetentionService.BatchRowLimit + 80);
+        var cursor = new SourceTextSweepCursor();
+        var service = new RetentionService(_db.GetConnection(), new RetentionPolicy());
+        var first = service.SweepSourceTexts(store, default, TimeSpan.FromSeconds(10), cursor: cursor);
+        Assert.AreEqual(64, first.EligibleTextsObserved);
+        Assert.AreEqual(80, blobs.Count(File.Exists));
+        var second = service.SweepSourceTexts(store, default, TimeSpan.FromSeconds(10), cursor: cursor);
+        Assert.AreEqual(80, second.SourceTextsDeleted);
+        Assert.AreEqual(0, second.EligibleTextsObserved);
+        Assert.IsTrue(second.SourceTextCycleCompleted);
+    }
+
+    [TestMethod]
     public void Cursor_SurvivesAcrossRetentionServiceInstances_AndCapStopsBeforeTheOrphan()
     {
         var store = new SourceTextStore(_root);

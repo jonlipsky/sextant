@@ -131,6 +131,13 @@ public sealed record RetentionReport
     /// </summary>
     public int? SourceTextsDeleted { get; init; }
 
+    public int? EligibleSnapshotsRemaining { get; init; }
+    // Lower bounds from bounded walks. Null means the walk has not observed the backlog.
+    public int? EligibleFilesObserved { get; init; }
+    public int? EligibleTextsObserved { get; init; }
+    public long RowsDeleted => DryRun ? 0 : ProjectChunkRowsDeleted + SnapshotProjectVersionsDeleted + SnapshotsDeleted
+        + FileVersionsDeleted + ApiSnapshotsDeleted + Deleted.Count;
+
     /// <summary>Where an executed service pass spent its time (issue #321). Null on a dry run and below the service.</summary>
     public RetentionPassTimings? Timings { get; init; }
 
@@ -253,6 +260,8 @@ public sealed class RetentionPlan
     public string DescribeLeft() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
         $"snapshots={_snapshots.Count - _snapshotCursor} runs={_runs.Count - _runCursor} " +
         $"api={(_apiStale ? "stale" : _commits.Count - _commitCursor)} files={(_fileVersionsDone ? "0" : $"cursor@{_filePosition}")}");
+
+    internal int ChunkLimit { get; set; } = RetentionService.ProjectChunkRows;
 
     internal bool HasWork => PeekSnapshot() != null || PeekRun() != null || (PeekCommit() != null && !_apiStale) || SweepPending;
 
@@ -521,7 +530,7 @@ public sealed class RetentionService
     /// symbols, relationships and so on, in chunks, with the project row last. Cascaded flow rows and file-version
     /// SET NULL updates ride on top of these.
     /// </summary>
-    public const int ProjectChunkRows = 5000;
+    public const int ProjectChunkRows = 512;
 
     /// <summary>Test seam: the chunk size handed to project-version deletes.</summary>
     internal int ProjectChunkRowLimit { get; set; } = ProjectChunkRows;
@@ -811,7 +820,11 @@ public sealed class RetentionService
                 }
                 // One unit always gets to finish, up to its own hard cap; a unit over the cap rolls back whole.
                 var unitMark = plan.Mark();
-                budget.BeginUnit(TimeSpan.FromSeconds(_policy.UnitMaxSeconds));
+                // Bound the whole hold, including verification. A cold chunk retries smaller
+                // on the same plan instead of putting the snapshot aside for the day.
+                var cap = TimeSpan.FromSeconds(_policy.UnitMaxSeconds);
+                var holdLeft = BatchTimeLimit - held.Elapsed;
+                budget.BeginUnit(cap < holdLeft ? cap : holdLeft);
                 try
                 {
                     BeforeUnitDelete?.Invoke(id);
@@ -819,7 +832,7 @@ public sealed class RetentionService
                     // Membership can change between planning and any interleaved batch. Transfer
                     // physical ownership before touching children, under the same writer lock.
                     new SnapshotStore(_connection).ReleaseSharedProjects(id);
-                    projectsDeleted = DeleteProjectChunk(id, out var chunkRows) ? 1 : 0;
+                    projectsDeleted = DeleteProjectChunk(id, plan.ChunkLimit, out var chunkRows) ? 1 : 0;
                     chunkRowsDeleted += chunkRows;
                     if (CountRows(RetentionCount.ProjectVersions, id) == 0)
                     {
@@ -833,6 +846,12 @@ public sealed class RetentionService
                     if (SQLitePCL.raw.sqlite3_get_autocommit(_connection.Handle) == 0) Exec("ROLLBACK;");
                     held.Stop();
                     plan.Restore(unitMark);
+                    if (cap > holdLeft && plan.ChunkLimit > 1)
+                    {
+                        plan.ChunkLimit /= 2;
+                        return plan.Report with { DryRun = false, MoreRemaining = true, Batches = 1,
+                            MaxBatchWriterHoldMs = held.Elapsed.TotalMilliseconds, SnapshotsSkipped = skipped };
+                    }
                     plan.AdvanceSnapshot();
                     return plan.Report with
                     {
@@ -873,6 +892,7 @@ public sealed class RetentionService
             // so neither starves the other; a side with nothing left yields its turn.
             var apiDeleted = 0;
             var fileDeleted = 0;
+            int? filesObserved = null;
             if (tailBatch)
             {
                 var apiWork = plan.PeekCommit() is not null && !plan.ApiStale;
@@ -903,7 +923,7 @@ public sealed class RetentionService
                     plan.ApiTurn = true;
                     tailStep = "sweep";
                     BeforeTailStep?.Invoke(tailStep);
-                    fileDeleted = PruneOrphanFileVersions(plan, protections);
+                    fileDeleted = PruneOrphanFileVersions(plan, protections, out filesObserved);
                     tailStep = null;
                     tailRan = true;
                 }
@@ -931,6 +951,7 @@ public sealed class RetentionService
                 SnapshotsSkipped = skipped,
                 ApiSnapshotsDeleted = apiDeleted,
                 FileVersionsDeleted = fileDeleted,
+                EligibleFilesObserved = filesObserved,
                 ReclaimedBytes = reclaimed,
                 ReclaimedBytesKnown = true,
                 Batches = 1,
@@ -1027,11 +1048,9 @@ public sealed class RetentionService
     internal Action<string>? BeforeTailStep { get; set; }
 
     /// <summary>
-    /// One slice of the source-text sweep. Run it only under the service writer gate, and build the key set inside that
-    /// same writer turn: an index job stores a blob before its file_versions row commits, and only the gate keeps a job
-    /// from landing a blob between the key set and the deletes (so a key set is never reused across turns). The key
-    /// build gets its own budget (<paramref name="keyBuildLimit"/>, default <paramref name="timeLimit"/>) and the walk's
-    /// <paramref name="timeLimit"/> starts after it, so building the keys never starves the walk (issue #336).
+    /// One slice of the source-text sweep. Keep the writer gate across both the indexed
+    /// checks and deletes because an index job can store a blob before its file_versions row commits.
+    /// The preparation budget is separate from the time available for the walk.
     /// With a <paramref name="cursor"/> successive slices resume where the last stopped; a walk that reaches the end of
     /// the store with no stop reason is a finished cycle: <c>MoreRemaining</c> is false.
     /// </summary>
@@ -1045,22 +1064,32 @@ public sealed class RetentionService
         var buildingKeys = true;
         try
         {
-            IReadOnlySet<UInt128> keys;
             keyBudget = new RetentionWorkBudget(_connection, keyBuildLimit ?? timeLimit, cancellationToken);
             keyBudget.Check();
-            keys = new FileStore(_connection).ReferencedSourceTextKeys();
+            using var lookup = _connection.CreateCommand();
+            lookup.CommandText = "SELECT 1 FROM file_versions WHERE substr(content_hash, 1, 16) = @key LIMIT 1;";
+            var parameter = lookup.Parameters.Add("@key", SqliteType.Blob);
+            var bytes = new byte[16];
+            parameter.Value = bytes;
+            lookup.Prepare();
+            bool Referenced(UInt128 key)
+            {
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt128BigEndian(bytes, key);
+                return lookup.ExecuteScalar() != null;
+            }
             keyBudget.Check();
             keyBudget.Dispose();
             keyBudget = null;
             buildingKeys = false;
 
             var walkBudget = budget = new RetentionWorkBudget(_connection, timeLimit, cancellationToken);
-            var deleted = texts.DeleteUnreferenced(keys, BatchRowLimit, () => walkBudget.ShouldStop, out var reason, cursor);
+            var deleted = texts.DeleteUnreferenced(Referenced, BatchRowLimit, () => walkBudget.ShouldStop, out var reason, cursor, out var observed);
             cancellationToken.ThrowIfCancellationRequested();
             // Every "more remaining" names why (issue #329), as the sweep itself saw it.
             return new RetentionReport
             {
-                DryRun = false, SourceTextsDeleted = deleted, MoreRemaining = reason != null, StopReason = reason,
+                DryRun = false, EligibleTextsObserved = observed > 0 || reason == null ? observed : null,
+                SourceTextsDeleted = deleted, MoreRemaining = reason != null, StopReason = reason,
                 SourceTextSweepAdvanced = deleted > 0 || cursor != null && cursor.Version != versionBefore,
                 SourceTextCycleCompleted = cursor != null && cursor.Cycles != cyclesBefore
             };
@@ -1114,6 +1143,8 @@ public sealed class RetentionService
 
     public static RetentionReport Combine(RetentionReport total, RetentionReport batch) => batch with
     {
+        EligibleFilesObserved = batch.EligibleFilesObserved ?? total.EligibleFilesObserved,
+        EligibleTextsObserved = batch.EligibleTextsObserved ?? total.EligibleTextsObserved,
         SourceTextsDeleted = total.SourceTextsDeleted ?? batch.SourceTextsDeleted,
         SourceTextCycleCompleted = total.SourceTextCycleCompleted || batch.SourceTextCycleCompleted,
         SourceTextSweepAdvanced = total.SourceTextSweepAdvanced || batch.SourceTextSweepAdvanced,
@@ -1460,10 +1491,17 @@ public sealed class RetentionService
         using (var cmd = _connection.CreateCommand())
         {
             cmd.CommandText = """
-                SELECT git_commit, MAX(captured_at) AS m
-                FROM api_surface_snapshots
-                GROUP BY git_commit
-                ORDER BY m DESC, git_commit DESC;
+                -- Two covering seeks per commit on ix_api_surface_git_commit. GROUP BY
+                -- walks every symbol capture, even when only a few commits exist.
+                WITH RECURSIVE commits(c) AS (
+                    SELECT MIN(git_commit) FROM api_surface_snapshots
+                    UNION ALL
+                    SELECT (SELECT git_commit FROM api_surface_snapshots
+                            WHERE git_commit > c ORDER BY git_commit LIMIT 1)
+                    FROM commits WHERE c IS NOT NULL
+                )
+                SELECT c, (SELECT MAX(captured_at) FROM api_surface_snapshots WHERE git_commit = c) AS m
+                FROM commits WHERE c IS NOT NULL ORDER BY m DESC, c DESC;
                 """;
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
@@ -1715,7 +1753,7 @@ public sealed class RetentionService
     /// left), so no plan state is needed, and every batch re-verifies the snapshot before calling this.
     /// Returns true when the project row was deleted by this call.
     /// </summary>
-    private bool DeleteProjectChunk(long snapshotId, out int rows)
+    private bool DeleteProjectChunk(long snapshotId, int limit, out int rows)
     {
         rows = 0;
         long projectId;
@@ -1731,7 +1769,7 @@ public sealed class RetentionService
             projectId = found;
         }
 
-        var remaining = Math.Max(1, ProjectChunkRowLimit);
+        var remaining = Math.Max(1, Math.Min(limit, ProjectChunkRowLimit));
         foreach (var sql in ProjectOwnedChunkSql)
         {
             var deleted = ChunkStep(sql, projectId, null, remaining);
@@ -1845,8 +1883,9 @@ public sealed class RetentionService
     /// cursor, so a sweep never rescans the referenced prefix it already passed, and its cost per batch is bounded by
     /// the span rather than by how far the next orphans lie. The orphan test itself is unchanged.
     /// </summary>
-    private int PruneOrphanFileVersions(RetentionPlan plan, RetentionProtectionSet protections)
+    private int PruneOrphanFileVersions(RetentionPlan plan, RetentionProtectionSet protections, out int? observed)
     {
+        observed = 0;
         var ids = new List<long>();
         var examined = 0;
         var span = plan.Tuning.SweepSpan;
@@ -1873,6 +1912,13 @@ public sealed class RetentionService
                 if (ids.Count >= BatchRowLimit)
                 {
                     capped = true;
+                    // Look ahead within this span only, without advancing the resume cursor.
+                    for (var i = 0; i < 64 && reader.Read(); i++)
+                    {
+                        _budget?.Check();
+                        if (reader.GetInt64(1) == 1 && !protections.IsFileVersionProtected(reader.GetInt64(0)))
+                            observed++;
+                    }
                     break;
                 }
             }
