@@ -284,6 +284,8 @@ Send `X-Sextant-Fence` and the bearer to `POST /control/external/{id}/renew` eve
 `GET /control/external/status` lists active jobs. Never send a leased file to the assembly endpoint.
 
 The service opts in with `SEXTANT_SERVICE_EXTERNAL_REPOSITORIES` (comma-separated exact HTTPS URLs or
-owner URLs ending in `/*`, empty by default). `SEXTANT_SERVICE_EXTERNAL_MAX_CONCURRENT` defaults to 1,
+owner URLs ending in `/*`, empty by default). A listed repository whose checkout has a populated submodule containing
+projects is not offered: those projects belong to the submodule's own snapshot, which a remote capture
+does not produce, so the service builds it locally. `SEXTANT_SERVICE_EXTERNAL_MAX_CONCURRENT` defaults to 1,
 `SEXTANT_SERVICE_EXTERNAL_PLACEMENT_SECONDS` to 120, `SEXTANT_SERVICE_EXTERNAL_LEASE_SECONDS` to 300 and
 `SEXTANT_SERVICE_EXTERNAL_HARD_CAP_SECONDS` to 7200. See [service settings and recovery](service.md#leased-external-jobs-503).
