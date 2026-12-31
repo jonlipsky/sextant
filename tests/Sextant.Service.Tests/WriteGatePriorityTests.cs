@@ -38,6 +38,31 @@ public class WriteGatePriorityTests
     }
 
     [TestMethod]
+    public async Task Gate_APriorityResumeGoesBeforeQueuedProductions_AndAPlainResumeAfterThem()
+    {
+        foreach (var priority in new[] { true, false })
+        {
+            var gate = new WriteGate();
+            var original = gate.WaitAsync();
+            await original;
+            gate.Release(); // the suspended production gives up its turn
+            await gate.WaitAsync(); // another production takes it
+            var order = new List<string>();
+            var queued = Take(gate, "queued", order, priority: false, expedited: true);
+            var resumed = gate.ResumeAsync(original, priority).ContinueWith(_ =>
+            {
+                lock (order) order.Add("resumed");
+                gate.Release();
+            }, TaskScheduler.Default);
+
+            gate.Release();
+            await Task.WhenAll(queued, resumed).WaitAsync(Settle);
+
+            CollectionAssert.AreEqual(priority ? new[] { "resumed", "queued" } : new[] { "queued", "resumed" }, order);
+        }
+    }
+
+    [TestMethod]
     public async Task Gate_ProductionsKeepFifoOrderAmongThemselves()
     {
         var gate = new WriteGate();
