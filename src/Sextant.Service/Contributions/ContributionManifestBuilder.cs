@@ -29,7 +29,7 @@ public sealed record ContributionProvenance
 
 /// <summary>
 /// Builds a deterministic <see cref="ContributionManifest"/> from a produced payload catalog (Phase 16).
-/// The payload is a portable Sextant catalog containing ONE complete snapshot the client produced by
+/// The payload is a portable Sextant catalog containing a complete snapshot the client produced by
 /// indexing the exact commit WITH its node capability; this reads that snapshot's identity + per-project
 /// facts and folds them, with the caller's provenance, into the manifest the server validates.
 ///
@@ -90,6 +90,26 @@ public static class ContributionManifestBuilder
             CreatedAtUnixMs = nowUnixMs
         };
     }
+
+    // A v3 section binds the canonical manifest of one provider, reconstructed from the same
+    // portable catalog on both ends. Its projects and fingerprints never enter the parent list.
+    internal static ContributionManifest[] Providers(SqliteConnection payload, ContributionManifest main)
+    {
+        using var cmd = payload.CreateCommand();
+        cmd.CommandText = "SELECT identity_hash FROM snapshots WHERE is_provider = 1 ORDER BY identity_hash";
+        var hashes = new List<string>();
+        using (var reader = cmd.ExecuteReader())
+            while (reader.Read()) hashes.Add(reader.GetString(0));
+        var provenance = new ContributionProvenance { Tenant = main.Tenant, Producer = main.Producer };
+        return hashes.Select(hash => Build(payload, hash, provenance, main.CreatedAtUnixMs)).ToArray();
+    }
+
+    internal static ContributionPayloadSection ProviderSection(ContributionManifest provider) => new()
+    {
+        Name = "provider/" + provider.PayloadSnapshotIdentityHash,
+        Count = provider.Projects.Count,
+        ContentHash = provider.ManifestHash
+    };
 
     private static ContributionProjectEntry BuildProjectEntry(
         SqliteConnection payload, long projectId, string? capabilityFingerprint)

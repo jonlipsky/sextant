@@ -242,7 +242,7 @@ public class ExternalLaneTests
     [TestMethod]
     [DataRow(true, false)]
     [DataRow(false, true)]
-    public void ASubmoduleContainingProjectsMakesTheRepositoryIneligible(bool withProject, bool eligible)
+    public void UnverifiedSubmoduleWithProjectsStillPreventsPlacement(bool withProject, bool eligible)
     {
         File.WriteAllText(Path.Combine(_root, ".gitmodules"), "[submodule \"Lib\"]\n\tpath = External/Lib\n\turl = ../Lib.git\n");
         var lib = Directory.CreateDirectory(Path.Combine(_root, "External", "Lib")).FullName;
@@ -254,6 +254,173 @@ public class ExternalLaneTests
         var provider = new PersistentVolumeCheckoutProvider(new ServicePaths(_options.Volumes));
         Assert.IsTrue(provider.TryResolve(request, out var resolution));
         Assert.AreEqual(eligible, ExternalPlan.Create(request, resolution, null) != null);
+    }
+
+    private const string Library = "https://github.com/example/library";
+
+    private void AddProvider()
+    {
+        var origin = Directory.CreateDirectory(ServiceTestFixtures.NewDataRoot()).FullName;
+        Run("git", "init", "-b", "main", origin);
+        File.WriteAllText(Path.Combine(origin, ".gitignore"), "obj/\nbin/\n");
+        File.Copy(Path.Combine(_root, "One", "One.csproj"), Path.Combine(origin, "Lib.csproj"));
+        File.WriteAllText(Path.Combine(origin, "Lib.cs"),
+            "namespace Library; public class Api { public static int Read() => 42; }");
+        Run("git", "-C", origin, "add", ".");
+        Run("git", "-C", origin, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "library");
+        Run("git", "-c", "protocol.file.allow=always", "submodule", "add", origin, "vendor/lib");
+        Run("git", "-C", "vendor/lib", "remote", "set-url", "origin", Library);
+        var app = Path.Combine(_root, "Two", "Two.csproj");
+        File.WriteAllText(app, File.ReadAllText(app).Replace("</ItemGroup>",
+            """<ProjectReference Include="../vendor/lib/Lib.csproj"/></ItemGroup>"""));
+        File.WriteAllText(Path.Combine(_root, "Two", "Demo.cs"),
+            "namespace Demo; public class Two { public int Run() => Library.Api.Read(); }");
+        File.Delete(Path.Combine(_root, "One.slnx"));
+        File.Delete(Path.Combine(_root, "Two.slnx"));
+        File.Delete(Path.Combine(_root, "Both.slnx"));
+        Directory.CreateDirectory(Path.Combine(_root, "solutions"));
+        File.WriteAllText(Path.Combine(_root, "solutions", "Both.slnx"),
+            """<Solution><Project Path="../One/One.csproj"/><Project Path="../Two/Two.csproj"/><Project Path="../vendor/lib/Lib.csproj"/></Solution>""");
+        Run("git", "add", ".");
+        Run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "use library");
+        _request = _request with { CommitSha = GitStateProbe.Default.Capture(_root)!.Head, IsDefaultBranch = true };
+    }
+
+    [TestMethod]
+    public void DirtyProviderPreventsPlacementAndInvalidatesAnExistingPlan()
+    {
+        AddProvider();
+        var checkout = new PersistentVolumeCheckoutProvider(new ServicePaths(_options.Volumes));
+        Assert.IsTrue(checkout.TryResolve(_request, out var resolution));
+        var plan = ExternalPlan.Create(_request, resolution, null)!;
+        Assert.IsTrue(plan.MatchesProviders(_root));
+        File.AppendAllText(Path.Combine(_root, "vendor", "lib", "Lib.cs"), "// local edit");
+        Assert.IsFalse(plan.MatchesProviders(_root));
+        Assert.IsNull(ExternalPlan.Create(_request, resolution, null));
+    }
+
+    private sealed class ParentOnlyAuthorizer : IContributionAuthorizer
+    {
+        public ContributionAuthorization Authorize(ContributionAuthContext context) =>
+            context.RepositoryRemoteUrl == Repo ? ContributionAuthorization.Allow() : ContributionAuthorization.Deny("provider");
+    }
+
+    [TestMethod]
+    [DataRow("publish")]
+    [DataRow("unauthorized")]
+    [DataRow("missing-edge")]
+    [DataRow("unmatched-symbol")]
+    public async Task ProviderPublicationAndFallbackMatchLocal(string scenario)
+    {
+        if (!MSBuildLocator.IsRegistered) MSBuildLocator.RegisterDefaults();
+        AddProvider();
+        var config = new SextantConfiguration();
+        var options = _options with { DefaultConfigHash = IndexProfileDescriptor.FromConfiguration(config).ConfigurationHash };
+        var checkout = new PersistentVolumeCheckoutProvider(new ServicePaths(options.Volumes));
+        using var db = new IndexDatabase(options.CatalogDbPath);
+        using var service = SnapshotService.Start(options, new LocalIndexerSnapshotWorker(db, config, checkout), db,
+            authorizer: scenario == "unauthorized" ? new ParentOnlyAuthorizer() : null);
+        using var local = new IndexDatabase(ServiceTestFixtures.NewDbPath());
+        local.RunMigrations();
+        var indexer = new LocalIndexerSnapshotWorker(local, config, checkout);
+        long? firstProvider = null;
+        var rounds = scenario is "publish" or "unmatched-symbol" ? 2 : 1;
+        for (var round = 0; round < rounds; round++)
+        {
+            if (round != 0)
+            {
+                Run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "reuse");
+                _request = _request with { CommitSha = GitStateProbe.Default.Capture(_root)!.Head };
+            }
+            var job = service.EnsureSnapshotAsync(_request);
+            var claim = await Claim(service);
+            Assert.AreEqual(2, claim.Plan.Projects.Length);
+            var pin = claim.Plan.Providers.Single();
+            Assert.AreEqual(Library, pin.Repository);
+            Assert.AreEqual(new CoveredProject("Lib.csproj", "net10.0"), pin.Projects.Single());
+            var wire = System.Text.Json.JsonSerializer.Serialize(claim.Plan, ServiceJson.Options);
+            var artifact = await ContributionCapture.CaptureAsync(new ContributionCaptureRequest
+            {
+                Plan = System.Text.Json.JsonSerializer.Deserialize<ExternalPlan>(wire, ServiceJson.Options),
+                CheckoutRoot = _root, SolutionPath = Path.Combine(_root, claim.Plan.Solutions[0]),
+                RepositoryRemoteUrl = Repo, CommitSha = claim.Plan.Commit, TreeSha = claim.Plan.Tree, BranchName = "main",
+                Provenance = new() { Tenant = Repo, Producer = "test" }
+            }, config, Console.WriteLine);
+            Assert.AreEqual("3", artifact.Manifest.Version);
+            Assert.AreEqual(2, artifact.Manifest.Projects.Count);
+            Assert.AreEqual(1L, artifact.Manifest.PayloadSections.Single().Count);
+            var tamper = scenario == "missing-edge" || scenario == "unmatched-symbol" && round == 1;
+            if (tamper)
+            {
+                var path = ServiceTestFixtures.NewDbPath();
+                File.WriteAllBytes(path, artifact.Payload.ToArray());
+                using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False"))
+                {
+                    conn.Open();
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = scenario == "missing-edge" ? "DELETE FROM snapshot_dependencies" :
+                        "UPDATE symbols SET symbol_key = 'M:Library.Api.Other' WHERE symbol_key = 'M:Library.Api.Read'";
+                    Assert.AreEqual(1, cmd.ExecuteNonQuery());
+                }
+                artifact = ContributionArtifact.Create(artifact.Manifest, File.ReadAllBytes(path));
+            }
+            var reject = tamper || scenario == "unauthorized";
+            Assert.AreEqual(reject ? 422 : 200, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
+                new MemoryStream(artifact.ToArray()), null, default));
+            var result = await job;
+            Assert.AreEqual("complete", result.Status, result.Reason);
+            Assert.AreEqual(!reject, service.GetStatus(result.JobId)!.Timings?.External != null);
+            var indexed = await indexer.ProduceAsync(_request, result.IdentityHash!,
+                Directory.CreateDirectory(Path.Combine(options.Volumes.ScratchRoot, $"local{round}")).FullName, default);
+            Assert.AreEqual("complete", indexed.Status, indexed.Error);
+            var solution = Path.Combine(_root, claim.Plan.Solutions.Single());
+            var actual = ProviderGraph(db, result.SnapshotId!.Value, solution);
+            Assert.AreEqual(ProviderGraph(local, indexed.SnapshotId!.Value, solution), actual);
+            Assert.AreEqual(3L, new IndexRunStore(db.GetConnection()).GetLastCompleteRun()!.Projects);
+            var edge = new SnapshotDependencyStore(db.GetConnection()).GetByConsumerSnapshot(result.SnapshotId.Value).Single();
+            firstProvider ??= edge.ProviderSnapshotId;
+            Assert.AreEqual(firstProvider, edge.ProviderSnapshotId);
+            Assert.AreEqual(pin.Commit, edge.ProviderCommitSha);
+            var published = new SnapshotStore(db.GetConnection()).GetSnapshotsForRetention();
+            Assert.AreEqual(1, published.Count(s => s.isProvider));
+            Assert.AreEqual(round + 2, published.Count, "a rejected import must roll back every staged snapshot");
+        }
+    }
+
+    private static string ProviderGraph(IndexDatabase db, long snapshot, string solution)
+    {
+        var conn = db.GetConnection();
+        var snapshots = new SnapshotStore(conn);
+        var links = new SnapshotDependencyStore(conn);
+        var edge = links.GetByConsumerSnapshot(snapshot).Single();
+        var provider = snapshots.GetById(edge.ProviderSnapshotId)!;
+        Assert.IsTrue(provider.IsProvider);
+        Assert.AreEqual(SnapshotStatus.Complete, provider.Status);
+        Assert.AreEqual(provider.RepositoryId, edge.ProviderRepositoryId);
+        Assert.AreEqual(edge.ProviderProjectId, snapshots.GetSnapshotProjectIds(provider.Id).Single());
+        var projects = new ProjectStore(conn);
+        string PathOf(long id) => projects.GetById(id)!.Value.project.RepoRelativePath;
+        // Solution mappings retain historical versions. A local index may share a main project
+        // across commits, so compare membership within the current snapshot and its provider.
+        var current = snapshots.GetSnapshotProjectIds(snapshot);
+        var membership = new SolutionStore(conn).GetProjectIdsForSolution(solution);
+        Assert.IsTrue(current.Append(edge.ProviderProjectId).All(membership.Contains));
+        var main = current.Select(PathOf).Order().ToArray();
+        CollectionAssert.AreEqual(new[] { "One/One.csproj", "Two/Two.csproj" }, main);
+        Assert.AreEqual("Lib.csproj", PathOf(edge.ProviderProjectId));
+        Assert.AreEqual("Two/Two.csproj", PathOf(edge.ConsumerProjectId));
+        var dep = new ProjectDependencyStore(conn).GetByConsumer(edge.ConsumerProjectId)
+            .Single(d => d.DependencyProjectId == edge.ProviderProjectId);
+        var usages = links.FindCrossRepositoryUsages(Library, "M:Library.Api.Read", CrossRepoUsageScope.DefaultHeads, null);
+        Assert.IsTrue(usages.Count > 0);
+        var coverage = new SnapshotCoverageStore(conn).Get(provider.Id);
+        Assert.IsNotNull(coverage);
+        return System.Text.Json.JsonSerializer.Serialize(new
+        {
+            main, provider.IdentityHash, edge.ProviderCommitSha, edge.SubmoduleDirty, edge.ReferenceKind,
+            consumer = PathOf(edge.ConsumerProjectId), library = PathOf(edge.ProviderProjectId),
+            dep.SubmodulePinnedCommit, kind = dep.ReferenceKind, usages, coverage
+        });
     }
 
     [TestMethod]
@@ -416,6 +583,8 @@ public class ExternalLaneTests
         }
         File.Delete(payload);
         Assert.AreEqual(!restored, summary.Contains("package restore was incomplete", StringComparison.Ordinal), summary);
+        // No upload in this capture-only test. Release the lease instead of waiting five minutes for expiry.
+        Assert.IsTrue(service.FailExternal(claim.AttemptId, claim.Fence));
         await job;
     }
 

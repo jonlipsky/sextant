@@ -40,8 +40,13 @@ public sealed class ContributionValidator(
     /// </summary>
     public ContributionValidationResult Validate(ContributionArtifact artifact, SqliteConnection payloadConnection, string? token)
     {
-        var m = artifact.Manifest;
+        if (artifact.Manifest.Version == "3")
+            return Reject(ContributionRejectionCode.ProjectGraphMismatch, "provider contributions require a leased plan.");
+        return ValidateSnapshot(artifact.Manifest, payloadConnection, token);
+    }
 
+    internal ContributionValidationResult ValidateSnapshot(ContributionManifest m, SqliteConnection payloadConnection, string? token)
+    {
         // (1) Dirty working tree: a committed, publishable contribution MUST be clean (criterion 6). The
         // client keeps a dirty tree local-only; a dirty artifact reaching the server is always rejected.
         if (m.WorkingTreeDirty)

@@ -31,6 +31,9 @@ public sealed record GitStatePin
     /// <summary>A stable token over the working-tree status (porcelain-v2 output hash).</summary>
     public required string WorkingTreeToken { get; init; }
 
+    /// <summary>Only a successful, empty porcelain status proves a clean working tree.</summary>
+    public bool IsClean => WorkingTreeToken == Convert.ToHexStringLower(SHA256.HashData([]));
+
     /// <summary>True when <paramref name="other"/> pins the identical git state (no mid-pass move).</summary>
     public bool Matches(GitStatePin other) =>
         string.Equals(Head, other.Head, StringComparison.Ordinal)

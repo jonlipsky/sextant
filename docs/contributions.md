@@ -58,8 +58,9 @@ the `GITHUB_RUN_ID` execution provenance are recorded on the contribution.
 
 ## The artifact
 
-A contribution artifact is a single content-addressed container (format **version 2**, issue #507; version 1
-artifacts remain accepted by the service):
+A contribution artifact is a single content-addressed container. Single-snapshot captures use **version 2**
+(#507), and the service still accepts version 1. Leased captures that include submodule providers use
+**version 3** (#515) with the same framing.
 
 ```
 [ magic "SEXTCTB1" + 4-byte manifest length ][ manifest (canonical JSON) ][ compact semantic payload (SQLite) ]
@@ -74,8 +75,9 @@ There is no zip/tar archive and therefore no archive entry timestamps; the frami
   **capability fingerprint**, the payload snapshot's [identity hash](service.md), and one entry per
   contributed project version carrying its canonical id, repo-relative path, TFM, per-project capability, and
   `path@git-blob-hash` **source/import/reference fingerprints**.
-- The **payload** is a compact ([migration 011](schema.md)) SQLite database holding exactly one *complete*
-  snapshot for the committed state. Before packing, the capture path canonicalizes it
+- The **payload** is a compact ([migration 011](schema.md)) SQLite database holding the complete main
+  snapshot and, for version 3, each complete provider snapshot in the same index run. Before packing, the
+  capture path canonicalizes it
   ([`ContributionPayloadCanonicalizer`](../src/Sextant.Service/Contributions/ContributionPayloadCanonicalizer.cs)):
   wall-clock `_at` columns are zeroed, runtime `_ms` / `_bytes` measurements are zeroed, producer-local
   `projects.disk_path` is cleared, `solutions.file_path` is made checkout-relative (keeping the relative
@@ -250,7 +252,10 @@ analyzer versions, configuration hash and Sextant informational version includin
 when available. Build the service image with `--build-arg SOURCE_REVISION_ID="$(git rev-parse HEAD)"`
 to include the revision when building without Git metadata. Use the same CLI build and indexing profile.
 
-On an isolated worker, check out the exact commit with the planned origin, initialize required submodules.
+On an isolated worker, check out the exact commit with the planned origin and initialize required submodules.
+Each entry in `providers` gives the checkout-relative submodule path, normalized origin, pinned commit and
+provider-relative project/framework requirements. Keep those checkouts clean through capture. The CLI checks
+the pins against the parent commit before loading and again after indexing.
 The CLI runs the same best-effort package restore used by the service for the planned solutions before loading
 the checkout. Keep the bearer outside the build environment. From the clean checkout root run the following
 command with both files outside the repository.
@@ -278,14 +283,19 @@ skip count; a bare aggregate skip count does not prove that omission. Any other 
 path or framework, or changed version, config, commit or tree prevents publication. The normal
 contribution authorization and Git verification policies apply.
 
+For a version 3 artifact, the top-level `Projects` list covers only the main snapshot. Each provider has
+a `PayloadSections` entry named `provider/<payload snapshot identity hash>` with its project count and the
+canonical manifest hash derived from its own snapshot. The service reconstructs each provider manifest
+from SQLite and applies authorization and Git verification to that repository and commit. The run count
+includes all mapped projects. The service subtracts the provider mappings before comparing it with the
+main manifest. Only the leased endpoint can publish version 3.
+
 Send `X-Sextant-Fence` and the bearer to `POST /control/external/{id}/renew` every minute until
 `POST /control/external/{id}/complete` accepts the raw file. Report capture errors with
 `POST /control/external/{id}/fail?reason=capture_failed`. Stop on 409 (stale attempt) or 422 (rejected).
 `GET /control/external/status` lists active jobs. Never send a leased file to the assembly endpoint.
 
 The service opts in with `SEXTANT_SERVICE_EXTERNAL_REPOSITORIES` (comma-separated exact HTTPS URLs or
-owner URLs ending in `/*`, empty by default). A listed repository whose checkout has a populated submodule containing
-projects is not offered: those projects belong to the submodule's own snapshot, which a remote capture
-does not produce, so the service builds it locally. `SEXTANT_SERVICE_EXTERNAL_MAX_CONCURRENT` defaults to 1,
+owner URLs ending in `/*`, empty by default). `SEXTANT_SERVICE_EXTERNAL_MAX_CONCURRENT` defaults to 1,
 `SEXTANT_SERVICE_EXTERNAL_PLACEMENT_SECONDS` to 120, `SEXTANT_SERVICE_EXTERNAL_LEASE_SECONDS` to 300 and
 `SEXTANT_SERVICE_EXTERNAL_HARD_CAP_SECONDS` to 7200. See [service settings and recovery](service.md#leased-external-jobs-503).

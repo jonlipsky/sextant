@@ -59,7 +59,13 @@ public sealed partial class SnapshotService
             {
                 if (_planCheckout.TryResolve(request, out var checkout) &&
                     ExternalPlan.Create(request, checkout, _options.DefaultConfigHash) is { } plan)
-                    upload = await _external.OfferAsync(attempt, plan, ct).ConfigureAwait(false);
+                {
+                    if (plan.Providers.Length > 0 && (request.RebuildGeneration != null ||
+                        _options.RestoreIdentityComponent != null || _options.SdkPinIdentityComponent != null))
+                        Console.Error.WriteLine($"External plan for job {attempt.Job} requires local provider rebuild or evaluation policy.");
+                    else
+                        upload = await _external.OfferAsync(attempt, plan, ct).ConfigureAwait(false);
+                }
                 else
                     Console.Error.WriteLine($"External plan for job {attempt.Job} is unavailable; producing locally.");
             }
@@ -96,6 +102,11 @@ public sealed partial class SnapshotService
                 safety.ExecuteNonQuery();
                 return PublishExternal(attempt, request, jobs, snapshots, existed, upload, payload, ct);
             }
+            catch (InvalidDataException ex) when (!LeaseLost)
+            {
+                Console.Error.WriteLine($"External attempt {attempt.Id} rejected: {ex.Message}; producing locally.");
+                return null;
+            }
             catch (Exception ex) when (ex is not OutOfMemoryException && !LeaseLost)
             {
                 Console.Error.WriteLine($"External attempt {attempt.Id} rejected ({ex.GetType().Name}).");
@@ -119,13 +130,15 @@ public sealed partial class SnapshotService
             Console.Error.WriteLine($"External attempt {attempt.Id} rejected: {why}.");
             return null;
         }
-        var validation = ContributionValidator.ForService(_contributionPolicy, _gitContent, _authorizer)
-            .Validate(artifact, payload, upload.Token);
+        var validator = ContributionValidator.ForService(_contributionPolicy, _gitContent, _authorizer);
+        var validation = validator.ValidateSnapshot(manifest, payload, upload.Token);
         if (!validation.Ok || validation.PayloadSnapshotId is not long source)
             return Reject($"contribution validation {validation.Code}: {validation.Message}");
+        var providers = ExternalProviderInput.Validate(payload, manifest, source, plan, validator, upload.Token);
+        var providerCount = providers.Sum(p => p.Projects.Count);
         var run = new IndexRunStore(payload).GetLastCompleteRun();
         if (run == null || run.Id != new SnapshotStore(payload).GetById(source)?.RunId ||
-            run.ConfigHash != plan.ConfigHash || run.Projects != manifest.Projects.Count)
+            run.ConfigHash != plan.ConfigHash || run.Projects - providerCount != manifest.Projects.Count)
             return Reject("index run does not match the snapshot, plan profile or manifest project count");
         var actual = ContributionManifestBuilder.Build(payload, manifest.PayloadSnapshotIdentityHash,
             new ContributionProvenance { Tenant = manifest.Tenant, Producer = manifest.Producer }, manifest.CreatedAtUnixMs);
@@ -179,9 +192,22 @@ public sealed partial class SnapshotService
                 run.IndexingProfile, run.Features);
             var (sid, existing, _) = snapshots.BeginPending(identity, repo, commit, runId, now);
             if (existing) return null;
-            var imported = new ContributionImporter(_conn).Import(payload, source, sid, repo, manifest, now,
+            var targets = providers.Select(p => p.Stage(snapshots, identity, runId, now)).ToArray();
+            // A fresh provider can be selected by other, locally built parents. Only store
+            // it under the service's reuse key when the toolchain and capability agree.
+            if (targets.Any(p => !p.Reused) && (actual.ToolchainFingerprint != identity.ToolchainFingerprint ||
+                identity.CapabilityFingerprint != null && actual.CapabilityFingerprint != identity.CapabilityFingerprint))
+                return Reject("new provider toolchain or capability differs from the service");
+            var imported = new ContributionImporter(_conn).ImportSnapshots(payload, source, sid, repo, manifest, now, targets,
                 plan.Solutions, Path.Combine(_paths.CheckoutRoot, ServicePaths.RepoDirectoryName(plan.Repository)));
-            if (imported.ProjectsImported != observed.Length) return null;
+            if (imported.ProjectsImported != observed.Length + providerCount)
+                return Reject("imported project count differs from the capture");
+            foreach (var provider in targets.Where(p => !p.Reused))
+            {
+                new SnapshotCoverageStore(_conn).Record(provider.Snapshot, provider.Input.Coverage, now);
+                if (snapshots.MarkComplete(provider.Snapshot, now) != 1)
+                    return Reject("provider snapshot could not be completed");
+            }
             new SnapshotCoverageStore(_conn).Record(sid, coverage, now);
             if (runs.MarkComplete(runId, now, imported.ProjectsImported) != 1 ||
                 snapshots.MarkComplete(sid, now) != 1) return null;

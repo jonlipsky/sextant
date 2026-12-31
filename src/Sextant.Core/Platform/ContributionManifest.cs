@@ -73,7 +73,8 @@ public sealed record ContributionManifest
 {
     /// <summary>
     /// Manifest format version. Version 2 (issue #507) introduces a canonical content digest that excludes
-    /// producer provenance (see <see cref="CanonicalContentBytes"/>); version 1 artifacts remain accepted.
+    /// producer provenance (see <see cref="CanonicalContentBytes"/>). Version 3 adds leased provider
+    /// sections. Single-snapshot artifacts continue to use version 2.
     /// </summary>
     public string Version { get; init; } = "2";
 
@@ -297,12 +298,10 @@ public sealed record ContributionManifest
     // rejection instead (acceptance criterion 3: rejected with a structured reason, never a server fault).
     private void ValidateShape()
     {
-        // Only the v1 and v2 wire formats are understood. v1 artifacts produced before the canonical
-        // digest (issue #507) stay accepted; an unknown (future or attacker-chosen) version must NOT be
-        // silently interpreted with v1/v2 semantics, so pin the supported versions at the parse boundary.
-        if (!string.Equals(Version, "1", StringComparison.Ordinal) &&
-            !string.Equals(Version, "2", StringComparison.Ordinal))
-            throw Malformed($"version '{Version}' (only contribution manifest versions '1' and '2' are supported)");
+        if (Version is not ("1" or "2" or "3"))
+            throw Malformed($"version '{Version}' (only contribution manifest versions '1', '2' and '3' are supported)");
+        if (Version == "3" && PayloadSections is not { Count: > 0 })
+            throw Malformed("provider sections");
         if (Workloads is null) throw Malformed("workloads");
         if (Projects is null) throw Malformed("projects");
         if (PayloadSections is null) throw Malformed("payload_sections");
