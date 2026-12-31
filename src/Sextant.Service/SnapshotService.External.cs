@@ -73,7 +73,13 @@ public sealed partial class SnapshotService
             finally
             {
                 attempt.Planned.TrySetResult();
+                var waitedFrom = _timeProvider.GetUtcNow();
+                if (upload != null)
+                    Console.Error.WriteLine($"External attempt {attempt.Id} uploaded {upload.Artifact.SizeBytes} bytes; waiting for the writer.");
                 await _writeGate.ResumeAsync(turn).ConfigureAwait(false);
+                if (upload != null)
+                    Console.Error.WriteLine($"External attempt {attempt.Id} resumed the writer after " +
+                        $"{(long)(_timeProvider.GetUtcNow() - waitedFrom).TotalSeconds} s; publishing.");
             }
 
             EnsureLeaseHeld();
@@ -107,12 +113,20 @@ public sealed partial class SnapshotService
         var artifact = upload.Artifact;
         var plan = attempt.Plan!;
         var manifest = artifact.Manifest;
+        // Each refusal names its check, so a refused upload can be diagnosed from the service log.
+        EnsureSnapshotResult? Reject(string why)
+        {
+            Console.Error.WriteLine($"External attempt {attempt.Id} rejected: {why}.");
+            return null;
+        }
         var validation = ContributionValidator.ForService(_contributionPolicy, _gitContent, _authorizer)
             .Validate(artifact, payload, upload.Token);
-        if (!validation.Ok || validation.PayloadSnapshotId is not long source) return null;
+        if (!validation.Ok || validation.PayloadSnapshotId is not long source)
+            return Reject($"contribution validation {validation.Code}: {validation.Message}");
         var run = new IndexRunStore(payload).GetLastCompleteRun();
         if (run == null || run.Id != new SnapshotStore(payload).GetById(source)?.RunId ||
-            run.ConfigHash != plan.ConfigHash || run.Projects != manifest.Projects.Count) return null;
+            run.ConfigHash != plan.ConfigHash || run.Projects != manifest.Projects.Count)
+            return Reject("index run does not match the snapshot, plan profile or manifest project count");
         var actual = ContributionManifestBuilder.Build(payload, manifest.PayloadSnapshotIdentityHash,
             new ContributionProvenance { Tenant = manifest.Tenant, Producer = manifest.Producer }, manifest.CreatedAtUnixMs);
         var coverage = new SnapshotCoverageStore(payload).Get(source);
@@ -122,11 +136,14 @@ public sealed partial class SnapshotService
             RemoteUrlIdentity.Normalize(actual.RepositoryRemoteUrl) != RemoteUrlIdentity.Normalize(plan.Repository) || actual.SchemaVersion != plan.SchemaVersion ||
             actual.AnalyzerVersion != plan.AnalyzerVersion || coverage is null ||
             coverage.SolutionsSelected != plan.Solutions.Length)
-            return null;
+            return Reject("manifest or payload differs from the plan (commit, tree, profile, repository, version or solutions)");
         var observed = actual.Projects.Select(p => new CoveredProject(p.RepoRelativePath, p.TargetFramework)).ToArray();
-        if (!plan.AcceptsProjects(observed, coverage) || manifest.Projects.Count != observed.Length ||
+        if (!plan.AcceptsProjects(observed, coverage))
+            return Reject($"captured projects do not satisfy the plan floor ({observed.Length} captured, {plan.Projects.Length} planned, " +
+                $"{plan.Projects.Except(observed).Count()} planned pairs missing, {coverage.ProjectVersionsExcluded} excluded)");
+        if (manifest.Projects.Count != observed.Length ||
             !observed.ToHashSet().SetEquals(manifest.Projects.Select(p => new CoveredProject(p.RepoRelativePath, p.TargetFramework))))
-            return null;
+            return Reject("manifest projects differ from the payload");
 
         // The source store is content-addressed and swept by retention. A lost fence can
         // leave unreferenced blobs, but no snapshot or pointer can expose them.
@@ -142,7 +159,8 @@ public sealed partial class SnapshotService
             {
                 var bytes = (byte[])reader[1];
                 var hash = (byte[])reader[0];
-                if (!System.Security.Cryptography.SHA256.HashData(bytes).AsSpan().SequenceEqual(hash)) return null;
+                if (!System.Security.Cryptography.SHA256.HashData(bytes).AsSpan().SequenceEqual(hash))
+                    return Reject("a source blob does not match its hash");
                 SourceTexts.Put(hash, bytes);
             }
         }
