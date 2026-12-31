@@ -1,0 +1,245 @@
+using System.Diagnostics;
+using Microsoft.Build.Locator;
+using Sextant.Core;
+using Sextant.Indexer;
+using Sextant.Service.Contributions;
+using Sextant.Store;
+
+namespace Sextant.Service.Tests;
+
+[TestClass]
+public class ExternalLaneTests
+{
+    private const string Repo = "https://github.com/example/demo";
+    private readonly ServiceOptions _options = ServiceTestFixtures.NewOptions(ServiceTestFixtures.NewDbPath()) with
+    {
+        ExternalRepositories = ["https://github.com/example/*"]
+    };
+    private string _root = null!;
+    private EnsureSnapshotRequest _request = null!;
+
+    private void Run(string tool, params string[] args)
+    {
+        var info = new ProcessStartInfo(tool) { WorkingDirectory = _root };
+        foreach (var arg in args) info.ArgumentList.Add(arg);
+        using var process = Process.Start(info)!;
+        process.WaitForExit();
+        Assert.AreEqual(0, process.ExitCode);
+    }
+
+    [TestInitialize]
+    public void Init()
+    {
+        _root = Directory.CreateDirectory(Path.Combine(_options.Volumes.CheckoutRoot, ServicePaths.RepoDirectoryName(Repo))).FullName;
+        Run("git", "init", "-b", "main");
+        Run("git", "remote", "add", "origin", Repo);
+        File.WriteAllText(Path.Combine(_root, ".gitignore"), "obj/\nbin/\n");
+        foreach (var name in new[] { "One", "Two" })
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(_root, name)).FullName;
+            File.WriteAllText(Path.Combine(dir, name + ".csproj"),
+                """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+            File.WriteAllText(Path.Combine(dir, "Demo.cs"), $"namespace Demo; public class {name} {{ public void Run() {{ }} }}");
+            File.WriteAllText(Path.Combine(_root, name + ".slnx"), $"<Solution><Project Path=\"{name}/{name}.csproj\" /></Solution>");
+        }
+        var consumer = Path.Combine(_root, "Two", "Two.csproj");
+        File.WriteAllText(consumer, File.ReadAllText(consumer).Replace("</Project>",
+            """<ItemGroup><ProjectReference Include="../One/One.csproj"/></ItemGroup></Project>"""));
+        File.WriteAllText(Path.Combine(_root, "Both.slnx"),
+            """<Solution><Project Path="One/One.csproj"/><Project Path="Two/Two.csproj"/></Solution>""");
+        Run("git", "add", ".");
+        Run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "fixture");
+        _request = ServiceTestFixtures.Request(Repo, GitStateProbe.Default.Capture(_root)!.Head, "main");
+    }
+
+    private static async Task<ExternalClaim> Claim(SnapshotService service)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (true)
+        {
+            if (service.ClaimExternal() is { } claim) return claim;
+            await Task.Delay(10, timeout.Token);
+        }
+    }
+
+    [TestMethod]
+    public async Task OtherRepositoryProgressesAndDuplicatesShareFallback()
+    {
+        using var db = new IndexDatabase(_options.CatalogDbPath);
+        var worker = new FakeSnapshotWorker(db);
+        using var service = SnapshotService.Start(_options, worker, db);
+        var first = service.EnsureSnapshotAsync(_request);
+        var claim = await Claim(service);
+        var duplicate = service.EnsureSnapshotAsync(_request with { BranchName = "other" });
+        Assert.IsNull(service.ClaimExternal());
+        Assert.IsNull(service.RenewExternal(claim.AttemptId, "wrong"));
+        Assert.IsNotNull(service.RenewExternal(claim.AttemptId, claim.Fence));
+        var other = await service.EnsureSnapshotAsync(ServiceTestFixtures.Request()).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("complete", other.Status);
+        Assert.IsTrue(service.FailExternal(claim.AttemptId, claim.Fence));
+        Assert.IsFalse(service.FailExternal(claim.AttemptId, claim.Fence));
+        Assert.AreEqual((await first).JobId, (await duplicate).JobId);
+        Assert.AreEqual(2, worker.Calls);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task TimeoutFallsBackOnce(bool claimIt)
+    {
+        using var db = new IndexDatabase(_options.CatalogDbPath);
+        var worker = new FakeSnapshotWorker(db);
+        using var service = SnapshotService.Start(_options with
+        {
+            ExternalLease = TimeSpan.FromMilliseconds(100),
+            ExternalPlacementTimeout = claimIt ? TimeSpan.FromMinutes(2) : TimeSpan.FromMilliseconds(500)
+        }, worker, db);
+        var job = service.EnsureSnapshotAsync(_request);
+        var claim = claimIt ? await Claim(service) : null;
+        Assert.AreEqual("complete", (await job.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        if (claim != null)
+            Assert.AreEqual(409, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence, Stream.Null, null, default));
+        Assert.AreEqual(1, worker.Calls);
+    }
+
+    [TestMethod]
+    public void ExactOwnerAndCapacity()
+    {
+        var lane = new ExternalLane(_options with { ExternalMaxConcurrent = 2 }, TimeProvider.System);
+        Assert.IsNull(lane.Reserve(1, "https://github.com/example-other/demo"));
+        Assert.IsNull(lane.Reserve(1, "https://github.com/example/demo/extra"));
+        Assert.IsNotNull(lane.Reserve(1, Repo));
+        Assert.IsNull(lane.Reserve(2, Repo));
+        Assert.IsNotNull(lane.Reserve(3, Repo + "2"));
+        Assert.IsNull(lane.Reserve(4, Repo + "3"));
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    [TestMethod]
+    public async Task PublicationAfterHardCapLosesFence()
+    {
+        var clock = new ManualClock();
+        var lane = new ExternalLane(_options, clock);
+        var attempt = lane.Reserve(1, Repo)!;
+        var plan = new ExternalPlan(Repo, "commit", "tree", "main", [], [], 1, "1", null, "1");
+        var offered = lane.OfferAsync(attempt, plan, default);
+        var claim = lane.Claim()!;
+        var cap = clock.Now + _options.ExternalHardCap;
+        while (clock.Now + TimeSpan.FromMinutes(4) < cap)
+        {
+            clock.Now += TimeSpan.FromMinutes(4);
+            Assert.IsTrue(lane.Renew(claim.AttemptId, claim.Fence) <= cap);
+        }
+        var artifact = ContributionTestFixtures.BuildArtifact(Repo, new string('a', 40), "linux",
+            [new PayloadProjectSpec("One/One.csproj", "net10.0")]);
+        var result = lane.Submit(claim.AttemptId, claim.Fence, new ExternalUpload(artifact, null))!;
+        Assert.IsNotNull(await offered);
+        clock.Now = cap;
+        Assert.IsFalse(lane.Commit(attempt, () => Assert.Fail("expired attempt committed")));
+        lane.Finish(attempt);
+        Assert.IsFalse(await result);
+    }
+
+    [TestMethod]
+    public async Task MismatchedContributionFallsBack()
+    {
+        using var db = new IndexDatabase(_options.CatalogDbPath);
+        var worker = new FakeSnapshotWorker(db);
+        using var service = SnapshotService.Start(_options, worker, db);
+        var job = service.EnsureSnapshotAsync(_request);
+        var claim = await Claim(service);
+        var wrong = ContributionTestFixtures.BuildArtifact(Repo, new string('a', 40), "linux",
+            [new PayloadProjectSpec("One/One.csproj", "net10.0")]);
+        Assert.AreEqual(422, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
+            new MemoryStream(wrong.ToArray()), null, default));
+        Assert.AreEqual("complete", (await job).Status);
+        Assert.AreEqual(1, worker.Calls);
+        Assert.IsNull(service.RenewExternal(claim.AttemptId, claim.Fence));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RestartReplaysLocally(bool disable)
+    {
+        using var db = new IndexDatabase(_options.CatalogDbPath);
+        var worker = new FakeSnapshotWorker(db);
+        ExternalClaim claim;
+        using (var service = SnapshotService.Start(_options, worker, db))
+        {
+            var job = service.EnsureSnapshotAsync(_request);
+            claim = await Claim(service);
+            service.StopProduction();
+            try { await job; } catch (OperationCanceledException) { }
+        }
+        Assert.AreEqual(0, worker.Calls);
+        using var restarted = SnapshotService.Start(disable ? _options with { ExternalRepositories = [] } : _options, worker, db);
+        Assert.IsNull(restarted.RenewExternal(claim.AttemptId, claim.Fence));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        while (worker.Calls == 0) await Task.Delay(20, timeout.Token);
+        Assert.AreEqual("complete", (await restarted.EnsureSnapshotAsync(_request)).Status);
+        Assert.AreEqual(1, worker.Calls);
+    }
+
+    [TestMethod]
+    [DataRow("", true)]
+    [DataRow("stale-head", false)]
+    public async Task CaptureAndPublishMatchesLocal(string expected, bool advances)
+    {
+        if (!MSBuildLocator.IsRegistered) MSBuildLocator.RegisterDefaults();
+        Run("dotnet", "restore", "One.slnx");
+        Run("dotnet", "restore", "Two.slnx");
+        var config = new SextantConfiguration();
+        var options = _options with { DefaultConfigHash = IndexProfileDescriptor.FromConfiguration(config).ConfigurationHash };
+        using var db = new IndexDatabase(options.CatalogDbPath);
+        var worker = new FakeSnapshotWorker(db);
+        using var service = SnapshotService.Start(options, worker, db);
+        var job = service.EnsureSnapshotAsync(_request with { ExpectedHeadCommit = expected });
+        var claim = await Claim(service);
+        Assert.AreEqual(2, claim.Plan.Projects.Length);
+        var artifact = await ContributionCapture.CaptureAsync(new ContributionCaptureRequest
+        {
+            Plan = claim.Plan, CheckoutRoot = _root, SolutionPath = Path.Combine(_root, claim.Plan.Solutions[0]),
+            RepositoryRemoteUrl = Repo, CommitSha = claim.Plan.Commit, TreeSha = claim.Plan.Tree, BranchName = "main",
+            Provenance = new() { Tenant = Repo, Producer = "test" }
+        }, config, Console.WriteLine);
+        Assert.AreEqual(200, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
+            new MemoryStream(artifact.ToArray()), null, default));
+        var result = await job;
+        Assert.AreEqual(advances, result.BranchAdvanced);
+        Assert.AreEqual(0, worker.Calls);
+        var bytes = File.ReadAllBytes(Path.Combine(_root, "One", "Demo.cs"));
+        CollectionAssert.AreEqual(bytes, service.SourceTexts.TryGet(System.Security.Cryptography.SHA256.HashData(bytes)));
+        Assert.AreEqual(claim.AttemptId, service.GetStatus(result.JobId)!.Timings!.External!.AttemptId);
+        using var local = new IndexDatabase(ServiceTestFixtures.NewDbPath());
+        local.RunMigrations();
+        var indexer = new LocalIndexerSnapshotWorker(local, config, new PersistentVolumeCheckoutProvider(new ServicePaths(options.Volumes)));
+        var indexed = await indexer.ProduceAsync(_request, result.IdentityHash!,
+            Directory.CreateDirectory(Path.Combine(options.Volumes.ScratchRoot, "local")).FullName, default);
+        Assert.AreEqual("complete", indexed.Status, indexed.Error);
+        static string[] Query(IndexDatabase database)
+        {
+            using var cmd = database.GetConnection().CreateCommand();
+            cmd.CommandText = "SELECT fully_qualified_name FROM symbols ORDER BY fully_qualified_name";
+            using var reader = cmd.ExecuteReader();
+            var names = new List<string>();
+            while (reader.Read()) names.Add(reader.GetString(0));
+            return names.ToArray();
+        }
+        foreach (var solution in claim.Plan.Solutions)
+        {
+            var path = Path.Combine(_root, solution);
+            Assert.AreEqual(solution == "One.slnx" ? 1 : 2, new SolutionStore(db.GetConnection()).GetProjectIdsForSolution(path).Count);
+        }
+        using var api = db.GetConnection().CreateCommand();
+        api.CommandText = "SELECT COUNT(*) FROM api_surface_snapshots";
+        Assert.IsTrue((long)api.ExecuteScalar()! > 0);
+        Assert.IsTrue(Query(local).Length >= 4);
+        CollectionAssert.AreEqual(Query(local), Query(db));
+    }
+}

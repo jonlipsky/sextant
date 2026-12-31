@@ -13,6 +13,8 @@ namespace Sextant.Service;
 /// </summary>
 public sealed record JobTimings
 {
+    public ExternalProvenance? External { get; init; }
+
     /// <summary>Wall-clock time of the whole job on the worker, in milliseconds.</summary>
     public long TotalMs { get; init; }
 

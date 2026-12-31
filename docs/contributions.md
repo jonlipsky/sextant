@@ -40,7 +40,7 @@ sextant contribute path/to/Solution.slnx --service "$SEXTANT_SERVICE" --require
 
 | Option | Purpose |
 | --- | --- |
-| `<solution-path>` | The `.sln`/`.slnx` to index (positional, required). |
+| `<solution-path>` | The `.sln`/`.slnx` to index (positional, required unless using `--plan`). |
 | `--service <url>` | Index service base URL to upload to. Omit to capture only. |
 | `--out, -o <file>` | Write the artifact to a file instead of uploading. |
 | `--token <token>` | Contributor bearer token. Prefer `SEXTANT_CONTRIB_TOKEN`: a `--token` value is visible in the process list. |
@@ -207,3 +207,38 @@ Compare `commit` and `tree` first, then diff `projects` (sorted path/framework p
 `files` and `symbols` between captures of the same solution and profile. A null
 `verdict` means the snapshot has no recorded coverage assessment, as is typical for
 contributions. Matching counts alone cannot prove every project bound successfully.
+
+## Capture from a leased plan
+
+A trusted coordinator polls `POST /control/external/claim` with the control bearer or a dedicated
+`SEXTANT_SERVICE_EXTERNAL_TOKEN`. A 204 means no work. Save only the response's `plan` object
+outside the checkout. Keep the attempt ID and fence with the coordinator. The plan gives the repository,
+commit, tree, branch, ordered relative solution paths, required project/framework pairs, schema and
+analyzer versions, configuration hash and Sextant informational version including the source commit
+when available. Build the service image with `--build-arg SOURCE_REVISION_ID="$(git rev-parse HEAD)"`
+to include the revision when building without Git metadata. Use the same CLI build and indexing profile.
+
+On an isolated worker, check out the exact commit with the planned origin, initialize required submodules
+and restore the selected solutions. Keep the bearer outside the build environment. From the clean checkout
+root run the following command with both files outside the repository.
+
+```sh
+sextant contribute --plan ../plan.json --out ../result.sxc
+```
+
+Plan mode replaces the positional solution and disallows direct upload and dirty capture. It repeats
+the service's strict checkout configuration and solution selection, loads the union, and records coverage,
+solution membership and source bytes. Planning reads literal project targets and project references
+without evaluating MSBuild. Unresolved or conditional frameworks, missing checkout facts and unusable
+selections fall back locally. A partial capture, differing project or TFM set, changed version, config,
+commit or tree cannot publish. The normal contribution authorization and Git verification policies apply.
+
+Send `X-Sextant-Fence` and the bearer to `POST /control/external/{id}/renew` every minute until
+`POST /control/external/{id}/complete` accepts the raw file. Report capture errors with
+`POST /control/external/{id}/fail?reason=capture_failed`. Stop on 409 (stale attempt) or 422 (rejected).
+`GET /control/external/status` lists active jobs. Never send a leased file to the assembly endpoint.
+
+The service opts in with `SEXTANT_SERVICE_EXTERNAL_REPOSITORIES` (comma-separated exact HTTPS URLs or
+owner URLs ending in `/*`, empty by default). `SEXTANT_SERVICE_EXTERNAL_MAX_CONCURRENT` defaults to 1,
+`SEXTANT_SERVICE_EXTERNAL_PLACEMENT_SECONDS` to 120, `SEXTANT_SERVICE_EXTERNAL_LEASE_SECONDS` to 300 and
+`SEXTANT_SERVICE_EXTERNAL_HARD_CAP_SECONDS` to 7200. See [service settings and recovery](service.md#leased-external-jobs-503).

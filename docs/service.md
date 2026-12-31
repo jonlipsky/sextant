@@ -3484,3 +3484,47 @@ from its gitlink refused with its own reason while the root pin is still overrid
 
 The demonstrated-not-TFM rule is unit-tested by `LinuxEvaluationAnalyzerTests`; criteria 2/3 native legs run
 through a substitutable fake placement on Linux (real native execution is Phase 14).
+
+## Leased external jobs (#503)
+
+This lane is off by default. Enable it only for repositories and coordinators you trust. The normal
+repository URL policy, branch intent ordering and repository queue priorities still apply. An eligible
+first production reserves capacity at its writer turn, then releases the writer during checkout planning,
+placement and capture. Offers, planning and leases count toward the limit. At capacity, including when the
+repository already has an attempt, work runs locally. An ensure for the same identity shares production.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `SEXTANT_SERVICE_EXTERNAL_REPOSITORIES` | empty | Comma-separated HTTPS URLs such as `https://github.com/example/library` or `https://github.com/example/*`. Only a whole repository segment can be a wildcard. |
+| `SEXTANT_SERVICE_EXTERNAL_TOKEN` | unset | Dedicated bearer for external endpoints only. Use a distinct secret. The control bearer also works. |
+| `SEXTANT_SERVICE_EXTERNAL_MAX_CONCURRENT` | 1 | Maximum active attempts, with at most one per repository. Zero disables placement. |
+| `SEXTANT_SERVICE_EXTERNAL_PLACEMENT_SECONDS` | 120 | Claim window after planning, 1–3600 seconds. |
+| `SEXTANT_SERVICE_EXTERNAL_LEASE_SECONDS` | 300 | Lease from claim or last renewal, 1–3600 seconds. |
+| `SEXTANT_SERVICE_EXTERNAL_HARD_CAP_SECONDS` | 7200 | Absolute lifetime from claim, 1–86400 seconds. |
+
+Give the coordinator only the external bearer. The routes require a bearer even on an open development
+plane. Use TLS and keep credentials and fences out of URLs and logs. All times are UTC. Supply
+`X-Sextant-Fence: <fence>` for every operation on an attempt.
+
+| Method and path | Result |
+| --- | --- |
+| `POST /control/external/claim` | 204 if empty, otherwise 200 with `attempt_id`, `fence`, `deadline` and `plan`. |
+| `POST /control/external/{id}/renew` | 200 with `deadline`. Renew every minute, including while complete waits for the writer. |
+| `POST /control/external/{id}/complete` | Send raw .sxc bytes within the contribution size limit. 200 after commit, 422 on rejection or loss of the lease during publication. |
+| `POST /control/external/{id}/fail?reason=restore_failed` | 204 and local fallback. Optional diagnostic code uses up to 64 ASCII letters, digits, hyphens or underscores. |
+| `GET /control/external/status` | Active attempts with job ID, state and deadline. Planning has no live deadline yet. |
+
+A stale, unknown or already submitted fence returns 409 on submission. Renewals remain valid during
+publication until the cap. A missing claim, timeout, failure or invalid artifact resumes the original
+production locally once. A restart discards all fences. The durable queued ensure or refresh replays,
+and the job's persisted attempt count prevents another offer, including after disabling the lane.
+Existing queue cancellation, supersession, replay age limits and transient local retry rules still apply.
+No database migration is required.
+
+Publication reacquires the writer and checks the fence again at commit. The existing contribution
+validator and the plan must both accept the artifact. The snapshot, coverage, job result, timings and
+guarded pointer decision commit together. A declined head CAS leaves the published commit queryable
+without moving the branch. The normal refresh and default-head verification paths still run.
+`GET /control/status/{job_id}` includes `timings.external` with attempt ID, worker-reported identity,
+placement and elapsed milliseconds, and artifact bytes excluding framing. The metrics phase is
+`external`. See [capture from a plan](contributions.md#capture-from-a-leased-plan) for worker setup.

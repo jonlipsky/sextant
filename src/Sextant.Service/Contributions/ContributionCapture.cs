@@ -13,6 +13,8 @@ namespace Sextant.Service.Contributions;
 /// </summary>
 public sealed record ContributionCaptureRequest
 {
+    public ExternalPlan? Plan { get; init; }
+    public string? CheckoutRoot { get; init; }
     public required string SolutionPath { get; init; }
     public required string RepositoryRemoteUrl { get; init; }
     public required string CommitSha { get; init; }
@@ -76,16 +78,40 @@ public static class ContributionCapture
             using (var db = new IndexDatabase(payloadDbPath, IndexWriteOptions.FromConfiguration(configuration)))
             {
                 db.RunMigrations();
-                var solution = await SolutionLoader.LoadSolutionAsync(request.SolutionPath, cancellationToken: cancellationToken).ConfigureAwait(false);
+                MultiSolutionLoadResult? load = null;
+                if (request.Plan is { } plan)
+                {
+                    var root = request.CheckoutRoot!;
+                    if (!SextantConfiguration.TryReadCheckoutSolutions(root, out var configured, out _))
+                        throw new InvalidDataException("Invalid solution configuration.");
+                    var selection = SolutionSelector.Select(root, configured);
+                    if (!selection.SolutionPaths.Select(p => Path.GetRelativePath(root, p).Replace('\\', '/')).SequenceEqual(plan.Solutions)
+                        || plan.Commit != request.CommitSha || plan.Tree != request.TreeSha || plan.Repository != request.RepositoryRemoteUrl
+                        || plan.SextantVersion != ExternalPlan.BuildVersion || request.WorkingTreeDirty
+                        || plan.SchemaVersion != IndexDatabase.SnapshotSchemaVersion || plan.AnalyzerVersion != IndexConfigurationHash.AnalyzerVersion
+                        || plan.ConfigHash != IndexProfileDescriptor.FromConfiguration(configuration).ConfigurationHash)
+                        throw new InvalidDataException("Checkout, version or profile differs from the capture plan.");
+                    load = await MultiSolutionLoader.LoadAsync(selection.SolutionPaths, log, cancellationToken: cancellationToken,
+                        scratchDirectory: scratchDir).ConfigureAwait(false);
+                    var resolution = new CheckoutResolution { CheckoutDir = root, SelectedSolutions = selection.SolutionPaths,
+                        Source = selection.Source, SkippedSolutions = selection.SkippedSolutions };
+                    var coverage = SnapshotCoverageBuilder.Build(root, resolution, load, SnapshotCoverageBuilder.Inventory.Scan(root)).Coverage;
+                    if (load.IsPartial || coverage.IsPartial) throw new InvalidDataException("Incomplete plan coverage.");
+                    context = context with { CheckoutDir = root, Coverage = coverage };
+                }
+                var solution = load?.Solution ?? await SolutionLoader.LoadSolutionAsync(request.SolutionPath, cancellationToken: cancellationToken).ConfigureAwait(false);
+                using var workspace = load?.Solution.Workspace;
+                var sources = load == null ? null : new SourceTextStore(Path.Combine(scratchDir, "sources"));
                 var orchestrator = new IndexOrchestrator(
                     db, log, configuration.DocumentExtractor,
                     ExtractionParallelismOptions.FromConfiguration(configuration),
-                    IndexProfileDescriptor.FromConfiguration(configuration));
+                    IndexProfileDescriptor.FromConfiguration(configuration)) { SourceTexts = sources };
 
                 await orchestrator.IndexSolutionAsync(
                     solution, progress: null, metrics: null, cancellationToken: cancellationToken,
-                    snapshotContext: context).ConfigureAwait(false);
+                    snapshotContext: context, solutionMembership: load?.Membership).ConfigureAwait(false);
 
+                if (sources != null) PackSources(db.GetConnection(), sources);
                 identityHash = ResolvePublishedIdentity(db.GetConnection(), context)
                     ?? throw new InvalidOperationException(
                         "indexing produced no complete snapshot for the requested commit; the checkout's " +
@@ -105,11 +131,39 @@ public static class ContributionCapture
         }
     }
 
+    // A payload-only table keeps the service catalog and its schema identity unchanged.
+    // Use the indexer's captured bytes, never paths supplied by an uploading worker.
+    private static void PackSources(SqliteConnection db, SourceTextStore sources)
+    {
+        using var transaction = db.BeginTransaction();
+        using var write = db.CreateCommand();
+        write.Transaction = transaction;
+        write.CommandText = "CREATE TABLE external_sources (hash BLOB PRIMARY KEY, content BLOB NOT NULL)";
+        write.ExecuteNonQuery();
+        write.CommandText = "INSERT INTO external_sources VALUES (@hash, @content)";
+        var hash = write.Parameters.Add("@hash", SqliteType.Blob);
+        var content = write.Parameters.Add("@content", SqliteType.Blob);
+        using var read = db.CreateCommand();
+        read.Transaction = transaction;
+        read.CommandText = "SELECT DISTINCT content_hash FROM file_versions";
+        using (var reader = read.ExecuteReader())
+            while (reader.Read())
+            {
+                var key = (byte[])reader[0];
+                if (sources.TryGet(key) is not { } bytes) continue;
+                hash.Value = key;
+                content.Value = bytes;
+                write.ExecuteNonQuery();
+            }
+        transaction.Commit();
+    }
+
     private static ContributionManifest BuildManifest(
         string payloadDbPath, string identityHash, ContributionCaptureRequest request)
     {
         using var conn = OpenReadOnly(payloadDbPath);
-        var provenance = request.Provenance with { WorkingTreeDirty = request.WorkingTreeDirty };
+        var provenance = request.Provenance with { WorkingTreeDirty = request.WorkingTreeDirty,
+            CliVersion = request.Plan?.SextantVersion ?? request.Provenance.CliVersion };
         return ContributionManifestBuilder.Build(
             conn, identityHash, provenance, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     }

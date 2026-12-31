@@ -1020,6 +1020,9 @@ public sealed partial class SnapshotService
             return attached;
         }
 
+        if (_options.ExternalRepositories.Length > 0 && FindInFlight(hash) is { } active)
+            return await AwaitProductionAsync(active).ConfigureAwait(false);
+
         return await StartProduction(request, hash, job.Id, existed, RefreshPolicyCaller, seq: null, isRefresh: true,
                 refreshAdmittedAt: marker.LastError == BranchIntentStore.IndexIntervalReason
                     ? Math.Max(marker.AdmittedAt, marker.NextAttemptAt) : marker.AdmittedAt)

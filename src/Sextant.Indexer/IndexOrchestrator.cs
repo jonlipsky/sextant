@@ -2068,7 +2068,7 @@ public sealed class IndexOrchestrator
     /// previously pointed at is superseded (never mutated — criterion 2), leaving exactly one complete,
     /// selected snapshot for the branch.
     /// </summary>
-    private static void AdvanceBranchToSnapshot(
+    public static void AdvanceBranchToSnapshot(
         SnapshotStore snapshotStore, long repositoryId, SnapshotContext ctx, long snapshotId, long completedAt)
     {
         // SVC-7: `branch_update: none` publishes (or re-selects) the snapshot but creates or moves NO branch

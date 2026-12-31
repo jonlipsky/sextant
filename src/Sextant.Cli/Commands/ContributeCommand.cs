@@ -18,7 +18,8 @@ internal static class ContributeCommand
 {
     public static Command Build(Option<string?> dbOption, Option<string?> profileOption)
     {
-        var solutionArg = new Argument<string>("solution-path") { Description = "Path to the .sln/.slnx to index" };
+        var planOption = new Option<string?>("--plan") { Description = "Capture a leased plan from the checkout root" };
+        var solutionArg = new Argument<string>("solution-path") { Arity = ArgumentArity.ZeroOrOne, Description = "Path to the .sln/.slnx to index" };
 
         var serviceOption = new Option<string?>("--service") { Description = "Index service base URL to upload to" };
         var outOption = new Option<string?>("--out", "-o") { Description = "Write the contribution artifact to this file instead of uploading" };
@@ -32,14 +33,15 @@ internal static class ContributeCommand
 
         var command = new Command("contribute", "Produce and upload a semantic contribution for committed source")
         {
-            solutionArg, serviceOption, outOption, tokenOption, tenantOption,
+            solutionArg, planOption, serviceOption, outOption, tokenOption, tenantOption,
             branchOption, defaultBranchOption, allowDirtyOption, requireOption, noFinalizeOption
         };
 
         command.SetAction(async (parseResult, cancellationToken) =>
             await Handlers.ContributeHandler.RunAsync(new Handlers.ContributeOptions
             {
-                SolutionPath = parseResult.GetValue(solutionArg)!,
+                SolutionPath = parseResult.GetValue(solutionArg) ?? "",
+                PlanPath = parseResult.GetValue(planOption),
                 ServiceUrl = parseResult.GetValue(serviceOption),
                 OutFile = parseResult.GetValue(outOption),
                 Token = parseResult.GetValue(tokenOption),
