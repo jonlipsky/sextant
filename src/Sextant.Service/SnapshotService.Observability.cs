@@ -31,12 +31,21 @@ public sealed partial class SnapshotService
                 return Task.FromResult(CollectMetrics(visibleRepositoryKeys: visible));
             }, StatusWait, ct);
 
-    public Task<StatusReport?> ReadReportAsync(IReadOnlySet<string>? visible, IReadOnlyList<string> granted, CancellationToken ct) =>
+    /// <summary>The longest a report caller may ask to wait (<c>?wait=</c>); below common 60-second client timeouts.</summary>
+    internal static readonly TimeSpan MaxReportWait = TimeSpan.FromSeconds(55);
+
+    /// <summary>
+    /// The report for this caller scope, waiting at most <paramref name="wait"/> (default <see cref="StatusWait"/>, capped at
+    /// <see cref="MaxReportWait"/>) for a computation before serving the last report or null. A caller that cannot retry
+    /// (a once-a-day email) asks for a longer wait, so a fresh service still answers with a report.
+    /// </summary>
+    public Task<StatusReport?> ReadReportAsync(IReadOnlySet<string>? visible, IReadOnlyList<string> granted, CancellationToken ct,
+        TimeSpan? wait = null) =>
         _httpReports.ReadAsync(ReportScope(visible, granted), async () =>
         {
             var report = await BuildStatusReportAsync(visible, granted, _lifetime.Token).ConfigureAwait(false);
             return visible is null ? report with { QueuedEnsures = CollectQueuedEnsureMetrics() } : report;
-        }, StatusWait, ct);
+        }, wait is { } w && w > StatusWait ? (w < MaxReportWait ? w : MaxReportWait) : StatusWait, ct);
 
     private static readonly TimeSpan ReportCacheTtl = TimeSpan.FromMinutes(10);
     private const int ReportCacheMaxScopes = 64;

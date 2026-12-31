@@ -3078,6 +3078,10 @@ Before the first result, HTTP 503 (with `Retry-After: 30`) carries `{"status":"i
 or `{"status":"incomplete","counts_complete":false}` for reports. Prometheus gets only
 `sextant_metrics_measured 0` until a snapshot exists, then `sextant_metrics_measured 1` alongside
 the measured series. Use `time() - sextant_metrics_collected_timestamp_seconds` for age in PromQL.
+
+A report caller that cannot retry (a once-a-day email) can pass `GET /control/report?wait=<seconds>` to wait
+longer for the computation, up to 55 seconds, so a freshly started service still answers with a report
+instead of the incomplete 503.
 Volume and total byte series are omitted until all volumes have been measured. A slow refresh can leave the last result several
 poll intervals old, so check the age before acting on it.
 
