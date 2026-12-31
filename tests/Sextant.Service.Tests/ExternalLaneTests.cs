@@ -3,6 +3,7 @@ using Microsoft.Build.Locator;
 using Sextant.Core;
 using Sextant.Indexer;
 using Sextant.Service.Contributions;
+using Sextant.Service.Restore;
 using Sextant.Store;
 
 namespace Sextant.Service.Tests;
@@ -332,6 +333,56 @@ public class ExternalLaneTests
         if (OperatingSystem.IsWindows()) return;
         AddUnavailableTargets();
         await VerifyPublication("", true, mixed: false, unavailable: true);
+    }
+
+    [TestMethod]
+    public async Task PlanCapture_RunsPackageRestoreBeforeLoading()
+    {
+        if (!MSBuildLocator.IsRegistered) MSBuildLocator.RegisterDefaults();
+        var config = new SextantConfiguration();
+        var options = _options with { DefaultConfigHash = IndexProfileDescriptor.FromConfiguration(config).ConfigurationHash };
+        using var db = new IndexDatabase(options.CatalogDbPath);
+        var worker = new FakeSnapshotWorker(db);
+        using var service = SnapshotService.Start(options, worker, db);
+        var job = service.EnsureSnapshotAsync(_request);
+        var claim = await Claim(service);
+
+        var original = ContributionCapture.PlanPackageRestore;
+        var restoreCalls = 0;
+        var logLines = new List<string>();
+        try
+        {
+            ContributionCapture.PlanPackageRestore = (root, solutions, scratchDir, log, cancellationToken) =>
+            {
+                restoreCalls++;
+                Assert.IsTrue(Directory.Exists(root));
+                Assert.IsTrue(solutions.Count > 0);
+                Assert.IsTrue(Directory.Exists(scratchDir));
+                var outcome = new PackageRestoreOutcome { SolutionsAttempted = solutions.Count, SolutionsSucceeded = solutions.Count };
+                log?.Invoke(outcome.Summary());
+                return Task.FromResult(outcome);
+            };
+
+            await ContributionCapture.CaptureAsync(new ContributionCaptureRequest
+            {
+                Plan = claim.Plan,
+                CheckoutRoot = _root,
+                SolutionPath = Path.Combine(_root, claim.Plan.Solutions[0]),
+                RepositoryRemoteUrl = Repo,
+                CommitSha = claim.Plan.Commit,
+                TreeSha = claim.Plan.Tree,
+                BranchName = "main",
+                Provenance = new() { Tenant = Repo, Producer = "test" }
+            }, config, logLines.Add);
+        }
+        finally
+        {
+            ContributionCapture.PlanPackageRestore = original;
+        }
+
+        Assert.AreEqual(1, restoreCalls);
+        Assert.IsTrue(logLines.Any(line => line.StartsWith("package restore summary:", StringComparison.Ordinal)));
+        await job;
     }
 
     private async Task VerifyPublication(string expected, bool advances, bool mixed, bool unavailable)
