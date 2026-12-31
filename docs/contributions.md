@@ -233,8 +233,13 @@ without evaluating MSBuild. Every literal path/framework pair in `projects` is r
 `ambiguous_projects` lists paths with inherited, missing, conditional, expression-based or multiple
 framework declarations. Only those paths can contribute additional frameworks, and they may be absent
 when loading fails. Partial or degraded results retain the worker's coverage verdict and reasons.
-Missing required pairs, unexpected paths or frameworks, and changed version, config, commit or tree
-prevent publication. The normal contribution authorization and Git verification policies apply.
+Missing required pairs are accepted only when the payload's coverage records the exact project path and
+framework in `exclusions` with the same capability-based reason the local indexer recorded
+(`platform_unavailable` with evidence, or `legacy_project_format`). A locally skipped project may also
+account for a missing pair only through a matching, documentless `evaluation_gaps` entry with a recorded
+skip count; a bare aggregate skip count does not prove that omission. Any other missing pair, unexpected
+path or framework, or changed version, config, commit or tree prevents publication. The normal
+contribution authorization and Git verification policies apply.
 
 Send `X-Sextant-Fence` and the bearer to `POST /control/external/{id}/renew` every minute until
 `POST /control/external/{id}/complete` accepts the raw file. Report capture errors with

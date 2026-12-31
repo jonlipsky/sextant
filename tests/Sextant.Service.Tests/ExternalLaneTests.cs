@@ -231,6 +231,7 @@ public class ExternalLaneTests
         Assert.IsFalse(plan.AcceptsProjects([], coverage));
         foreach (var invalid in new[] { excluded with { Project = "Other.csproj" }, excluded with { TargetFramework = null },
                      excluded with { TargetFramework = portable.Framework }, excluded with { Reason = "unknown" },
+                     excluded with { Detail = null }, excluded with { Detail = "windows; unknown_evidence" },
                      excluded with { Reason = ProjectExclusionReason.ProjectFileMissing } })
             Assert.IsFalse(plan.AcceptsProjects([portable], coverage with { Exclusions = [invalid] }));
         var skipped = new ProjectEvaluationGap(win.Path, win.Framework, false, "declared target framework did not load");
@@ -261,8 +262,9 @@ public class ExternalLaneTests
             File.WriteAllText(Path.Combine(dir, name + ".csproj"), $"""
                 <Project>
                   <PropertyGroup><TargetFramework>{tfm}</TargetFramework></PropertyGroup>
-                  <Target Name="Restore"/>
-                  <Target Name="Compile"><Error Text="{error}"/></Target>
+                  <Target Name="Restore" />
+                  <Target Name="Compile"><Error Text="{error}" /></Target>
+                  <Target Name="CoreCompile"><Error Text="{error}" /></Target>
                 </Project>
                 """);
             File.WriteAllText(Path.Combine(_root, name + ".slnx"),

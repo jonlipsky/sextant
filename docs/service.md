@@ -3525,9 +3525,15 @@ Publication reacquires the writer and checks the fence again at commit. The exis
 validator and the plan must both accept the artifact. The plan requires every literal project/framework
 pair in `projects`. Only paths listed in `ambiguous_projects` can add other pairs. These paths include
 legacy projects and projects with inherited, conditional, multiple or property-based framework declarations.
-A missing ambiguous project is allowed. Unsafe paths outside the checkout or through reparse points still
-prevent placement. Partial and degraded captures that meet the required floor publish with the recorded
-coverage, including its reasons and the same partial job status as local production.
+A missing ambiguous project is allowed. A required literal pair may be absent from the worker's payload
+when the captured coverage records the exact repository-relative project path and framework in `exclusions`
+with a local capability-based reason (`platform_unavailable` with platform evidence, or
+`legacy_project_format`). Projects that fail to load are allowed only when the matching project/TFM is
+recorded in `evaluation_gaps` and `projects_skipped` is nonzero; an aggregate skip count alone is never
+evidence. A missing required pair with no matching exclusion or evaluation gap is rejected. Unsafe paths
+outside the checkout or through reparse points still prevent placement. Partial and degraded captures that
+meet the required floor publish with the recorded coverage, including its reasons and the same partial job
+status as local production.
 The snapshot, coverage, job result, timings and
 guarded pointer decision commit together. A declined head CAS leaves the published commit queryable
 without moving the branch. The normal refresh and default-head verification paths still run.

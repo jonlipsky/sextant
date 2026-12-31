@@ -36,13 +36,34 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
         }
 
         foreach (var exclusion in coverage.Exclusions ?? [])
-            if (exclusion.Reason is ProjectExclusionReason.PlatformUnavailable or ProjectExclusionReason.LegacyProjectFormat)
+        {
+            if (exclusion.Reason == ProjectExclusionReason.LegacyProjectFormat)
+            {
                 AccountFor(exclusion.Project, exclusion.TargetFramework);
+                continue;
+            }
+            if (exclusion.Reason == ProjectExclusionReason.PlatformUnavailable &&
+                HasPlatformExclusionEvidence(exclusion.Detail))
+                AccountFor(exclusion.Project, exclusion.TargetFramework);
+        }
         if (coverage.IsPartial && coverage.ProjectsSkipped > 0)
             foreach (var gap in coverage.EvaluationGaps ?? [])
                 if (!gap.HasDocuments && !string.IsNullOrWhiteSpace(gap.Reason))
                     AccountFor(gap.Project, gap.TargetFramework);
         return missing.Count == 0;
+    }
+
+    private static bool HasPlatformExclusionEvidence(string? detail)
+    {
+        if (string.IsNullOrWhiteSpace(detail))
+            return false;
+        var evidence = detail.Split(';', 2).ElementAtOrDefault(1)?.Trim();
+        return evidence is PlatformEvidence.WorkloadMissing
+            or PlatformEvidence.NoApplicationHost
+            or PlatformEvidence.WindowsTooling
+            or PlatformEvidence.DesktopMsbuildRequired
+            or PlatformEvidence.RestoreRepaired
+            or PlatformEvidence.ReferenceAssembliesMissing;
     }
 
     public static string BuildVersion => (Assembly.GetEntryAssembly()?.GetName().Name == "Sextant.Cli"
