@@ -60,10 +60,15 @@ public sealed partial class SnapshotService
                 if (_planCheckout.TryResolve(request, out var checkout) &&
                     ExternalPlan.Create(request, checkout, _options.DefaultConfigHash) is { } plan)
                     upload = await _external.OfferAsync(attempt, plan, ct).ConfigureAwait(false);
+                else
+                    Console.Error.WriteLine($"External plan for job {attempt.Job} is unavailable; producing locally.");
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                // Planning is optional. The local worker owns provisioning diagnostics and cancellation.
+                // Planning is optional: the local worker produces the job and owns provisioning diagnostics and
+                // cancellation. Say why it fell back, or an ineligible repository looks like an idle lane.
+                if (ex is not OperationCanceledException)
+                    Console.Error.WriteLine($"External plan for job {attempt.Job} failed ({ex.GetType().Name}); producing locally.");
             }
             finally
             {

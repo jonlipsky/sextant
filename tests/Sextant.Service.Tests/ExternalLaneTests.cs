@@ -219,6 +219,26 @@ public class ExternalLaneTests
     }
 
     [TestMethod]
+    [DataRow("$(LibraryPath)/Lib/Lib.csproj")]
+    [DataRow("@(Libraries)")]
+    [DataRow("../Missing/Missing.csproj")]
+    [DataRow("../../../Outside/Outside.csproj")]
+    public void AnUnfollowableProjectReferenceMakesItsProjectAmbiguousInsteadOfVoidingThePlan(string include)
+    {
+        File.WriteAllText(Path.Combine(_root, "One", "One.csproj"),
+            $"<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>" +
+            $"<ItemGroup><ProjectReference Include=\"{include}\" /></ItemGroup></Project>");
+        Run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-am", "reference");
+        var request = _request with { CommitSha = GitStateProbe.Default.Capture(_root)!.Head };
+        var provider = new PersistentVolumeCheckoutProvider(new ServicePaths(_options.Volumes));
+        Assert.IsTrue(provider.TryResolve(request, out var resolution));
+        var plan = ExternalPlan.Create(request, resolution, null);
+        Assert.IsNotNull(plan, "one unfollowable reference must not void the whole plan");
+        CollectionAssert.AreEqual(new[] { "One/One.csproj" }, plan.AmbiguousProjects);
+        CollectionAssert.AreEqual(new[] { new CoveredProject("Two/Two.csproj", "net10.0") }, plan.Projects);
+    }
+
+    [TestMethod]
     public void MissingTargetsNeedMatchingCapabilityOrSkipEvidence()
     {
         var win = new CoveredProject("App.csproj", "net10.0-windows10.0.19041.0");

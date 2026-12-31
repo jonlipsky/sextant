@@ -91,12 +91,41 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
             var relative = Relative(path);
             if (!seen.Add(relative)) continue;
             if (relative.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(relative)) return null;
+            // A project the solution lists but the commit lacks (or that does not parse) has no static graph; MSBuild
+            // reports it locally, so the plan just leaves it out of the floor.
+            if (!File.Exists(path)) { ambiguous.Add(relative); continue; }
             for (var current = path; current != root; current = Path.GetDirectoryName(current)!)
                 if (current == null || (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return null;
-            var project = XDocument.Load(path);
+            XDocument project;
+            try { project = XDocument.Load(path); }
+            catch (System.Xml.XmlException) { ambiguous.Add(relative); continue; }
+            var unresolvedReference = false;
             foreach (var reference in project.Descendants().Where(e => e.Name.LocalName == "ProjectReference"))
-                if (reference.Attribute("Include")?.Value is { } include)
-                    pending.Enqueue(Path.GetFullPath(include.Replace('\\', '/'), Path.GetDirectoryName(path)!));
+            {
+                if (reference.Attribute("Include")?.Value is not { } include) continue;
+                // An include built from MSBuild properties or items (e.g. "$(LibraryPath)/Lib.csproj") only resolves under
+                // evaluation, and a literal one may point outside the checkout or at a file the commit lacks. None of them
+                // can be followed statically, so the referencing project is ambiguous instead of voiding the plan.
+                if (include.Contains('$') || include.Contains("@(") || include.Contains("%("))
+                {
+                    unresolvedReference = true;
+                    continue;
+                }
+                var target = Path.GetFullPath(include.Replace('\\', '/'), Path.GetDirectoryName(path)!);
+                var targetRelative = Relative(target);
+                if (targetRelative.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(targetRelative) ||
+                    !File.Exists(target))
+                {
+                    unresolvedReference = true;
+                    continue;
+                }
+                pending.Enqueue(target);
+            }
+            if (unresolvedReference)
+            {
+                ambiguous.Add(relative);
+                continue;
+            }
             var declarations = project.Descendants()
                 .Where(e => e.Name.LocalName is "TargetFramework" or "TargetFrameworks").ToArray();
             // Classify the entire declaration before adding any pairs. A mixed
