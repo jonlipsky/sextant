@@ -30,6 +30,10 @@ public sealed record ContributionImportSummary
 /// </summary>
 public sealed class ContributionImporter(SqliteConnection target)
 {
+    // Issue #507: canonical payloads carry no wall-clock time (their `_at` columns are zeroed so artifacts are
+    // byte-stable across producers), so imported rows are stamped with the catalog's own import time.
+    private readonly long _importedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
     /// <summary>
     /// Imports the payload snapshot's project versions + compact rows into <paramref name="targetSnapshotId"/>
     /// (a pending snapshot), stamping each project's capability from the manifest. Returns import counts.
@@ -247,7 +251,7 @@ public sealed class ContributionImporter(SqliteConnection target)
                 ins.Parameters.AddWithValue("@hash", reader.GetValue(1));
                 ins.Parameters.AddWithValue("@git", reader.IsDBNull(2) ? DBNull.Value : reader.GetValue(2));
                 ins.Parameters.AddWithValue("@ref", reader.IsDBNull(3) ? DBNull.Value : reader.GetString(3));
-                ins.Parameters.AddWithValue("@now", reader.GetInt64(4));
+                ins.Parameters.AddWithValue("@now", _importedAt);
                 fileVersionMap[oldFvId] = (long)ins.ExecuteScalar()!;
             }
         }
@@ -298,7 +302,7 @@ public sealed class ContributionImporter(SqliteConnection target)
             ins.Parameters.AddWithValue("@ls", reader.GetInt64(14));
             ins.Parameters.AddWithValue("@le", reader.GetInt64(15));
             ins.Parameters.AddWithValue("@attr", reader.IsDBNull(16) ? DBNull.Value : reader.GetString(16));
-            ins.Parameters.AddWithValue("@now", reader.GetInt64(17));
+            ins.Parameters.AddWithValue("@now", _importedAt);
             ins.Parameters.AddWithValue("@decl", reader.IsDBNull(18) ? DBNull.Value : reader.GetString(18));
             symbolMap[oldId] = (long)ins.ExecuteScalar()!;
             count++;
@@ -340,7 +344,7 @@ public sealed class ContributionImporter(SqliteConnection target)
             ins.Parameters.AddWithValue("@col", reader.GetInt64(6));
             ins.Parameters.AddWithValue("@kind", reader.GetInt64(7));
             ins.Parameters.AddWithValue("@flags", reader.GetInt64(8));
-            ins.Parameters.AddWithValue("@now", reader.GetInt64(9));
+            ins.Parameters.AddWithValue("@now", _importedAt);
             occurrenceMap[oldId] = (long)ins.ExecuteScalar()!;
             count++;
         }
@@ -363,7 +367,7 @@ public sealed class ContributionImporter(SqliteConnection target)
             ins.Parameters.AddWithValue("@f", from);
             ins.Parameters.AddWithValue("@t", to);
             ins.Parameters.AddWithValue("@k", reader.GetInt64(2));
-            ins.Parameters.AddWithValue("@now", reader.GetInt64(3));
+            ins.Parameters.AddWithValue("@now", _importedAt);
             ins.ExecuteNonQuery();
         }
     }
@@ -392,7 +396,7 @@ public sealed class ContributionImporter(SqliteConnection target)
             ins.Parameters.AddWithValue("@tag", reader.GetString(3));
             ins.Parameters.AddWithValue("@text", reader.GetString(4));
             ins.Parameters.AddWithValue("@sym", (object?)enclosing ?? DBNull.Value);
-            ins.Parameters.AddWithValue("@now", reader.GetInt64(6));
+            ins.Parameters.AddWithValue("@now", _importedAt);
             ins.ExecuteNonQuery();
         }
     }
@@ -423,7 +427,7 @@ public sealed class ContributionImporter(SqliteConnection target)
                 ins.Parameters.AddWithValue("@expr", reader.GetString(3));
                 ins.Parameters.AddWithValue("@kind", reader.GetString(4));
                 ins.Parameters.AddWithValue("@fqn", reader.IsDBNull(5) ? DBNull.Value : reader.GetString(5));
-                ins.Parameters.AddWithValue("@now", reader.GetInt64(6));
+                ins.Parameters.AddWithValue("@now", _importedAt);
                 ins.ExecuteNonQuery();
             }
         }
@@ -447,7 +451,7 @@ public sealed class ContributionImporter(SqliteConnection target)
                 ins.Parameters.AddWithValue("@kind", reader.GetString(1));
                 ins.Parameters.AddWithValue("@var", reader.IsDBNull(2) ? DBNull.Value : reader.GetString(2));
                 ins.Parameters.AddWithValue("@fqn", reader.IsDBNull(3) ? DBNull.Value : reader.GetString(3));
-                ins.Parameters.AddWithValue("@now", reader.GetInt64(4));
+                ins.Parameters.AddWithValue("@now", _importedAt);
                 ins.ExecuteNonQuery();
             }
         }

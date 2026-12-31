@@ -177,35 +177,31 @@ public static class ContributionPayloadCanonicalizer
             HashAppendInt(sha, columns.Length);
             foreach (var column in columns) HashAppendString(sha, column);
 
-            var rows = new List<byte[]>();
+            // Stream the rows in a value order SQLite computes (spilling to its temp store), so the digest depends on
+            // the SET of rows, not insertion order or rowids, without buffering a large payload's rows in memory.
             var sql = columns.Length == 0
                 ? $"SELECT COUNT(*) FROM \"{Escape(table)}\";"
-                : $"SELECT {string.Join(", ", columns.Select(c => $"\"{Escape(c)}\""))} FROM \"{Escape(table)}\";";
+                : $"SELECT {string.Join(", ", columns.Select(c => $"\"{Escape(c)}\""))} FROM \"{Escape(table)}\" " +
+                  $"ORDER BY {string.Join(", ", columns.Select(c => $"\"{Escape(c)}\""))};";
+            long count = 0;
             using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = sql;
                 using var reader = cmd.ExecuteReader();
+                using var row = new MemoryStream();
                 while (reader.Read())
                 {
-                    using var row = new MemoryStream();
+                    row.SetLength(0);
                     if (columns.Length == 0)
-                    {
                         AppendInt(row, reader.GetInt64(0));
-                    }
                     else
-                    {
                         for (var i = 0; i < columns.Length; i++)
                             AppendValue(row, reader, i);
-                    }
-                    rows.Add(row.ToArray());
+                    HashAppendBytes(sha, row.GetBuffer().AsSpan(0, (int)row.Length));
+                    count++;
                 }
             }
-
-            // Sort the row encodings so the digest depends on the SET of rows, not insertion order / rowids.
-            rows.Sort(CompareBytes);
-            HashAppendInt(sha, rows.Count);
-            foreach (var row in rows)
-                HashAppendBytes(sha, row);
+            HashAppendInt(sha, count);
         }
 
         return Convert.ToHexStringLower(sha.GetHashAndReset());
@@ -395,15 +391,5 @@ public static class ContributionPayloadCanonicalizer
         Span<byte> buf = stackalloc byte[8];
         BinaryPrimitives.WriteInt64BigEndian(buf, value);
         sha.AppendData(buf);
-    }
-
-    private static int CompareBytes(byte[] a, byte[] b)
-    {
-        var shared = Math.Min(a.Length, b.Length);
-        for (var i = 0; i < shared; i++)
-        {
-            if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
-        }
-        return a.Length.CompareTo(b.Length);
     }
 }
