@@ -92,7 +92,8 @@ public static class ContributionCapture
                         || plan.ConfigHash != IndexProfileDescriptor.FromConfiguration(configuration).ConfigurationHash)
                         throw new InvalidDataException("Checkout, version or profile differs from the capture plan.");
                     load = await MultiSolutionLoader.LoadAsync(selection.SolutionPaths, log, cancellationToken: cancellationToken,
-                        scratchDirectory: scratchDir).ConfigureAwait(false);
+                        scratchDirectory: scratchDir, platformPacks: PlatformPackOptions.ForJob(null, scratchDir, null, null),
+                        enableAppleRestoreTargeting: true).ConfigureAwait(false);
                     var resolution = new CheckoutResolution { CheckoutDir = root, SelectedSolutions = selection.SolutionPaths,
                         Source = selection.Source, SkippedSolutions = selection.SkippedSolutions };
                     var coverage = SnapshotCoverageBuilder.Build(root, resolution, load, SnapshotCoverageBuilder.Inventory.Scan(root)).Coverage;

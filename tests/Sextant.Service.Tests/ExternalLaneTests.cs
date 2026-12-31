@@ -218,6 +218,61 @@ public class ExternalLaneTests
         CollectionAssert.AreEqual(new[] { new CoveredProject("Two/Two.csproj", "net10.0") }, plan.Projects);
     }
 
+    [TestMethod]
+    public void MissingTargetsNeedMatchingCapabilityOrSkipEvidence()
+    {
+        var win = new CoveredProject("App.csproj", "net10.0-windows10.0.19041.0");
+        var portable = new CoveredProject(win.Path, "net10.0");
+        var plan = new ExternalPlan(Repo, "commit", "tree", "main", [], [portable, win], 1, "1", null, "1");
+        var excluded = new ProjectExclusion(win.Path, win.Framework, ProjectExclusionReason.PlatformUnavailable,
+            "windows; windows_tooling");
+        var coverage = new SnapshotCoverage { Verdict = "complete", Exclusions = [excluded], ProjectVersionsExcluded = 1 };
+        Assert.IsTrue(plan.AcceptsProjects([portable], coverage));
+        Assert.IsFalse(plan.AcceptsProjects([], coverage));
+        foreach (var invalid in new[] { excluded with { Project = "Other.csproj" }, excluded with { TargetFramework = null },
+                     excluded with { TargetFramework = portable.Framework }, excluded with { Reason = "unknown" },
+                     excluded with { Reason = ProjectExclusionReason.ProjectFileMissing } })
+            Assert.IsFalse(plan.AcceptsProjects([portable], coverage with { Exclusions = [invalid] }));
+        var skipped = new ProjectEvaluationGap(win.Path, win.Framework, false, "declared target framework did not load");
+        var partial = new SnapshotCoverage { Verdict = "partial", ProjectsSkipped = 1, EvaluationGaps = [skipped] };
+        Assert.IsTrue(plan.AcceptsProjects([portable], partial));
+        Assert.IsFalse(plan.AcceptsProjects([portable], partial with { EvaluationGaps = null }));
+        Assert.IsFalse(plan.AcceptsProjects([portable], partial with { EvaluationGaps = [skipped with { HasDocuments = true }] }));
+        Assert.IsFalse(plan.AcceptsProjects([portable], partial with { EvaluationGaps = [skipped with { Reason = "" }] }));
+        var single = plan with { Projects = [win] };
+        Assert.IsTrue(single.AcceptsProjects([], partial with { EvaluationGaps = [skipped with { TargetFramework = null }] }));
+        Assert.IsTrue(single.AcceptsProjects([], coverage with
+        {
+            Exclusions = [excluded with { Reason = ProjectExclusionReason.LegacyProjectFormat }]
+        }));
+    }
+
+    private void AddUnavailableTargets()
+    {
+        // Reproduce design-time failures without requiring a platform workload or downloading packages.
+        foreach (var (name, tfm, error) in new[]
+        {
+            ("Desktop", "net10.0-windows10.0.19041.0", "WindowsAppSDKSelfContained requires a supported Windows architecture."),
+            ("Mobile", "net10.0-android", "There is no application host available for the specified RuntimeIdentifier 'android-arm64'."),
+            ("Broken", "net10.0", "The design-time build failed.")
+        })
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(_root, name)).FullName;
+            File.WriteAllText(Path.Combine(dir, name + ".csproj"), $"""
+                <Project>
+                  <PropertyGroup><TargetFramework>{tfm}</TargetFramework></PropertyGroup>
+                  <Target Name="Restore"/>
+                  <Target Name="Compile"><Error Text="{error}"/></Target>
+                </Project>
+                """);
+            File.WriteAllText(Path.Combine(_root, name + ".slnx"),
+                $"""<Solution><Project Path="{name}/{name}.csproj"/></Solution>""");
+        }
+        Run("git", "add", ".");
+        Run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "unavailable targets");
+        _request = _request with { CommitSha = GitStateProbe.Default.Capture(_root)!.Head };
+    }
+
     private void AddAmbiguousProjects()
     {
         File.WriteAllText(Path.Combine(_root, "One", "Directory.Build.props"),
@@ -246,7 +301,18 @@ public class ExternalLaneTests
     [DataRow("", true, false)]
     [DataRow("stale-head", false, false)]
     [DataRow("", true, true)]
-    public async Task CaptureAndPublishMatchesLocal(string expected, bool advances, bool mixed)
+    public Task CaptureAndPublishMatchesLocal(string expected, bool advances, bool mixed) =>
+        VerifyPublication(expected, advances, mixed, unavailable: false);
+
+    [TestMethod]
+    public async Task CapabilityExclusionsAndSkippedTargetsPublishLikeLocal()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        AddUnavailableTargets();
+        await VerifyPublication("", true, mixed: false, unavailable: true);
+    }
+
+    private async Task VerifyPublication(string expected, bool advances, bool mixed, bool unavailable)
     {
         if (!MSBuildLocator.IsRegistered) MSBuildLocator.RegisterDefaults();
         if (mixed) AddAmbiguousProjects();
@@ -259,7 +325,7 @@ public class ExternalLaneTests
         using var service = SnapshotService.Start(options, worker, db);
         var job = service.EnsureSnapshotAsync(_request with { ExpectedHeadCommit = expected });
         var claim = await Claim(service);
-        Assert.AreEqual(mixed ? 0 : 2, claim.Plan.Projects.Length);
+        Assert.AreEqual(mixed ? 0 : unavailable ? 5 : 2, claim.Plan.Projects.Length);
         if (mixed)
             CollectionAssert.AreEquivalent(new[] { "One/One.csproj", "Two/Two.csproj", "Legacy/Legacy.csproj" },
                 claim.Plan.AmbiguousProjects);
@@ -269,6 +335,12 @@ public class ExternalLaneTests
             RepositoryRemoteUrl = Repo, CommitSha = claim.Plan.Commit, TreeSha = claim.Plan.Tree, BranchName = "main",
             Provenance = new() { Tenant = Repo, Producer = "test" }
         }, config, Console.WriteLine);
+        if (unavailable)
+        {
+            var report = await ContributionReport.InspectAsync(new MemoryStream(artifact.ToArray()),
+                ContributionPolicy.Default.MaxArtifactBytes, default);
+            Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(report));
+        }
         Assert.AreEqual(200, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
             new MemoryStream(artifact.ToArray()), null, default));
         var result = await job;
@@ -282,12 +354,21 @@ public class ExternalLaneTests
         var indexer = new LocalIndexerSnapshotWorker(local, config, new PersistentVolumeCheckoutProvider(new ServicePaths(options.Volumes)));
         var indexed = await indexer.ProduceAsync(_request, result.IdentityHash!,
             Directory.CreateDirectory(Path.Combine(options.Volumes.ScratchRoot, "local")).FullName, default);
-        Assert.AreEqual(mixed ? "partial" : "complete", indexed.Status, indexed.Error);
+        Assert.AreEqual(mixed || unavailable ? "partial" : "complete", indexed.Status, indexed.Error);
         Assert.AreEqual(indexed.Status, result.Status);
         Assert.AreEqual(indexed.Status, service.GetStatus(result.JobId)!.Job.Status);
         var localCoverage = new SnapshotCoverageStore(local.GetConnection()).Get(indexed.SnapshotId!.Value)!;
         Assert.AreEqual(System.Text.Json.JsonSerializer.Serialize(localCoverage, ServiceJson.Options),
             System.Text.Json.JsonSerializer.Serialize(result.Coverage, ServiceJson.Options));
+        if (unavailable)
+        {
+            var coverage = result.Coverage!;
+            Assert.IsTrue(coverage.Exclusions!.Any(e => e.Project == "Desktop/Desktop.csproj"
+                && e.TargetFramework == "net10.0-windows10.0.19041.0" && e.Reason == ProjectExclusionReason.PlatformUnavailable));
+            Assert.IsTrue(coverage.Exclusions.Any(e => e.Project == "Mobile/Mobile.csproj"
+                && e.Reason == ProjectExclusionReason.PlatformUnavailable));
+            Assert.IsTrue(coverage.EvaluationGaps!.Any(g => g.Project == "Broken/Broken.csproj" && !g.HasDocuments));
+        }
         if (mixed)
             Assert.IsTrue(result.Coverage!.ProjectsDegraded > 0 || result.Coverage.ProjectsSkipped > 0);
         static string[] Query(IndexDatabase database)

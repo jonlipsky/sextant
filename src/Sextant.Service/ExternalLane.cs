@@ -12,13 +12,37 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
 {
     public string[] AmbiguousProjects { get; init; } = [];
 
-    internal bool AcceptsProjects(IReadOnlyCollection<CoveredProject> observed)
+    internal bool AcceptsProjects(IReadOnlyCollection<CoveredProject> observed, SnapshotCoverage? coverage = null)
     {
         var actual = observed.ToHashSet();
         var required = Projects.ToHashSet();
         var ambiguous = AmbiguousProjects.ToHashSet(StringComparer.Ordinal);
-        return actual.Count == observed.Count && required.IsSubsetOf(actual)
-            && actual.All(p => required.Contains(p) || ambiguous.Contains(p.Path));
+        if (actual.Count != observed.Count || actual.Any(p => !required.Contains(p) && !ambiguous.Contains(p.Path)))
+            return false;
+
+        // The local loader can fail before it knows the TFM. A path-only reason is
+        // unambiguous only for a project with one required target and no surviving version.
+        var missing = required.Except(actual).ToHashSet();
+        if (missing.Count == 0) return true;
+        if (coverage == null) return false;
+        var single = required.GroupBy(p => p.Path).Where(g => g.Count() == 1)
+            .ToDictionary(g => g.Key, g => g.Single(), StringComparer.Ordinal);
+        void AccountFor(string path, string? framework)
+        {
+            if (!string.IsNullOrWhiteSpace(framework))
+                missing.Remove(new CoveredProject(path, framework));
+            else if (single.TryGetValue(path, out var only))
+                missing.Remove(only);
+        }
+
+        foreach (var exclusion in coverage.Exclusions ?? [])
+            if (exclusion.Reason is ProjectExclusionReason.PlatformUnavailable or ProjectExclusionReason.LegacyProjectFormat)
+                AccountFor(exclusion.Project, exclusion.TargetFramework);
+        if (coverage.IsPartial && coverage.ProjectsSkipped > 0)
+            foreach (var gap in coverage.EvaluationGaps ?? [])
+                if (!gap.HasDocuments && !string.IsNullOrWhiteSpace(gap.Reason))
+                    AccountFor(gap.Project, gap.TargetFramework);
+        return missing.Count == 0;
     }
 
     public static string BuildVersion => (Assembly.GetEntryAssembly()?.GetName().Name == "Sextant.Cli"

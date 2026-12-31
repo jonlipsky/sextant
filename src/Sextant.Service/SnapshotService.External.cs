@@ -119,7 +119,7 @@ public sealed partial class SnapshotService
             coverage.SolutionsSelected != plan.Solutions.Length)
             return null;
         var observed = actual.Projects.Select(p => new CoveredProject(p.RepoRelativePath, p.TargetFramework)).ToArray();
-        if (!plan.AcceptsProjects(observed) || manifest.Projects.Count != observed.Length ||
+        if (!plan.AcceptsProjects(observed, coverage) || manifest.Projects.Count != observed.Length ||
             !observed.ToHashSet().SetEquals(manifest.Projects.Select(p => new CoveredProject(p.RepoRelativePath, p.TargetFramework))))
             return null;
 
