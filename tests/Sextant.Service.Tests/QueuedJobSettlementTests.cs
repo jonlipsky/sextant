@@ -53,6 +53,150 @@ public class QueuedJobSettlementTests
     private static long Job(IndexDatabase db, string identity, string repoUrl, string commit, string? branch) =>
         new SnapshotJobStore(db.GetConnection()).EnsureJob(identity, repoUrl, commit, branch).job.Id;
 
+    private static long InsertQueuedEnsure(
+        IndexDatabase db, string dbPath, long seq, EnsureSnapshotRequest request, long admittedAt)
+    {
+        var options = ServiceTestFixtures.NewOptions(dbPath);
+        using var cmd = db.GetConnection().CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO queued_ensures(seq, identity_hash, request_json, admitted_at)
+            VALUES (@seq, @hash, @json, @at);
+            """;
+        cmd.Parameters.AddWithValue("@seq", seq);
+        cmd.Parameters.AddWithValue("@hash", request.ToIdentity(
+            options.DefaultConfigHash, options.DefaultCapabilityFingerprint,
+            options.SdkPinIdentityComponent, options.RestoreIdentityComponent).Hash);
+        cmd.Parameters.AddWithValue("@json", System.Text.Json.JsonSerializer.Serialize(request, ServiceJson.Options));
+        cmd.Parameters.AddWithValue("@at", admittedAt);
+        cmd.ExecuteNonQuery();
+
+        var repository = new SnapshotStore(db.GetConnection()).EnsureRepository(
+            request.RepositoryRemoteUrl, admittedAt);
+        return new BranchIntentStore(db.GetConnection()).Admit(
+            repository, request.BranchName ?? "main", "ensure", seq, null,
+            System.Text.Json.JsonSerializer.Serialize(request, ServiceJson.Options), admittedAt).Id;
+    }
+
+    private long CountQueuedEnsures() => CountRows("queued_ensures");
+
+    private long CountRows(string table)
+    {
+        using var cmd = _db!.GetConnection().CreateCommand();
+        cmd.CommandText = $"SELECT COUNT(*) FROM {table};";
+        return Convert.ToInt64(cmd.ExecuteScalar());
+    }
+
+    private static void SetBranchHead(IndexDatabase db, EnsureSnapshotRequest request, long snapshotId)
+    {
+        var snapshots = new SnapshotStore(db.GetConnection());
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var repository = snapshots.EnsureRepository(request.RepositoryRemoteUrl, now);
+        var branch = snapshots.EnsureBranch(repository, request.BranchName ?? "main", true, now);
+        snapshots.SetBranchPointer(branch, snapshotId, now);
+    }
+
+    [TestMethod]
+    public void Startup_SettlesQueuedEnsureWhoseCommitIsAlreadyTheIndexedHead()
+    {
+        EarlierRun(db =>
+        {
+            var request = new EnsureSnapshotRequest
+            {
+                RepositoryRemoteUrl = Repo, CommitSha = "head-a", BranchName = "main",
+                BranchUpdate = BranchUpdateMode.Advance
+            };
+            var snapshotId = ServiceTestFixtures.PublishComplete(db, request, recordCommit: true);
+            SetBranchHead(db, request, snapshotId);
+            InsertQueuedEnsure(db, _dbPath, 42, request, DateTimeOffset.UtcNow.AddDays(-2).ToUnixTimeMilliseconds());
+        });
+
+        StartService();
+
+        Assert.AreEqual(0, CountQueuedEnsures());
+    }
+
+    [TestMethod]
+    public async Task Startup_SettlesOlderQueuedEnsureWhenNewerBranchHeadAlreadyRan()
+    {
+        EarlierRun(db =>
+        {
+            var old = new EnsureSnapshotRequest
+            {
+                RepositoryRemoteUrl = Repo, CommitSha = "head-a", BranchName = "main",
+                BranchUpdate = BranchUpdateMode.Advance
+            };
+            var newer = old with { CommitSha = "head-b" };
+            InsertQueuedEnsure(db, _dbPath, 43, old, DateTimeOffset.UtcNow.AddDays(-2).ToUnixTimeMilliseconds());
+            var newerSnapshot = ServiceTestFixtures.PublishComplete(db, newer, recordCommit: true);
+            SetBranchHead(db, newer, newerSnapshot);
+            var newerJob = Job(db, "newer-head-job", Repo, "head-b", "main");
+            new SnapshotJobStore(db.GetConnection()).MarkResult(
+                newerJob, SnapshotJobStatus.Complete, null, null);
+        });
+
+        StartService();
+
+        await Task.Run(() => SpinWait.SpinUntil(() => CountQueuedEnsures() == 0, TimeSpan.FromSeconds(10)));
+        Assert.AreEqual(0, CountQueuedEnsures());
+    }
+
+    [TestMethod]
+    public async Task StartupReplay_SettlesExactHeadAndSupersededRowsTogether()
+    {
+        EarlierRun(db =>
+        {
+            var exact = new EnsureSnapshotRequest
+            {
+                RepositoryRemoteUrl = Repo, CommitSha = "exact-a", BranchName = "main"
+            };
+            var superseded = new EnsureSnapshotRequest
+            {
+                RepositoryRemoteUrl = Repo, CommitSha = "old-a", BranchName = "main"
+            };
+            InsertQueuedEnsure(db, _dbPath, 44, exact, DateTimeOffset.UtcNow.AddDays(-3).ToUnixTimeMilliseconds());
+            InsertQueuedEnsure(db, _dbPath, 45, superseded, DateTimeOffset.UtcNow.AddDays(-2).ToUnixTimeMilliseconds());
+            var exactSnapshot = ServiceTestFixtures.PublishComplete(db, exact, recordCommit: true);
+            SetBranchHead(db, exact, exactSnapshot);
+            var newer = superseded with { CommitSha = "new-a" };
+            var newerSnapshot = ServiceTestFixtures.PublishComplete(db, newer, recordCommit: true);
+            SetBranchHead(db, newer, newerSnapshot);
+            var newerJob = Job(db, "newer-a-job", Repo, "new-a", "main");
+            new SnapshotJobStore(db.GetConnection()).MarkResult(
+                newerJob, SnapshotJobStatus.Complete, null, null);
+        });
+
+        StartService();
+
+        await Task.Run(() => SpinWait.SpinUntil(() => CountQueuedEnsures() == 0, TimeSpan.FromSeconds(10)));
+        Assert.AreEqual(0, CountQueuedEnsures());
+    }
+
+    [TestMethod]
+    public async Task RebuildGeneration_IsNotSettledByOrdinaryIndexedHead()
+    {
+        EarlierRun(db =>
+        {
+            var ordinary = new EnsureSnapshotRequest
+            {
+                RepositoryRemoteUrl = Repo, CommitSha = "ordinary-a", BranchName = "main"
+            };
+            var snapshotId = ServiceTestFixtures.PublishComplete(db, ordinary, recordCommit: true);
+            SetBranchHead(db, ordinary, snapshotId);
+            var rebuild = ordinary with
+            {
+                RebuildGeneration = "repair-473",
+                ExpectedHeadCommit = "ordinary-a"
+            };
+            InsertQueuedEnsure(db, _dbPath, 46, rebuild,
+                DateTimeOffset.UtcNow.AddDays(-1).ToUnixTimeMilliseconds());
+        });
+
+        var worker = StartService();
+        await Task.Run(() => SpinWait.SpinUntil(() => CountQueuedEnsures() == 0, TimeSpan.FromSeconds(10)));
+
+        Assert.AreEqual(1, worker.Calls, "the rebuild is replayed and produced instead of settled by the ordinary head");
+    }
+
     [TestMethod]
     public void Startup_SettlesSupersededAsCoalesced_OthersAsCancelled_AndLeavesLaterRowsAlone()
     {

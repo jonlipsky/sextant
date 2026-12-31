@@ -350,6 +350,14 @@ public sealed partial class SnapshotService : IDisposable
                 AuditAction.Reconcile, AuditOutcome.Complete,
                 detail: $"reconciled_{count};refresh_claims_released={releasedRefreshes};branch_intents_released={releasedIntents}");
             SettleOrphanedQueuedJobsLocked(jobs);
+            var staleQueued = SettleStaleQueuedEnsuresLocked();
+            if (staleQueued > 0)
+            {
+                new AuditLogStore(_conn).Append(
+                    AuditAction.Reconcile, AuditOutcome.Complete,
+                    detail: $"settled_stale_queued_ensures={staleQueued}");
+                Console.Error.WriteLine($"Startup settled {staleQueued} stale queued ensure row(s) already produced or superseded.");
+            }
             return count;
         });
 
@@ -1600,7 +1608,7 @@ public sealed partial class SnapshotService : IDisposable
                     : await RepairVerifiedDefaultHeadAsync(request, attached).ConfigureAwait(false);
                 attached = repaired;
                 RecordEnsureAuditLocked(request, attached, principal, refusal);
-                DeleteSettledQueuedEnsureLocked(seq, attached);
+                DeleteSettledQueuedEnsureLocked(seq, request, attached);
                 return attached with { AdmissionId = ensureIntent?.AdmissionId };
             }
 
@@ -1610,7 +1618,7 @@ public sealed partial class SnapshotService : IDisposable
                 && string.Equals(supersededBy.ExpectedHeadCommit, request.CommitSha, StringComparison.OrdinalIgnoreCase))
             {
                 var coalesced = CoalesceFeatureBranchLocked(request, job, existed, supersededBy, principal);
-                DeleteSettledQueuedEnsureLocked(seq, coalesced);
+                DeleteSettledQueuedEnsureLocked(seq, request, coalesced);
                 return coalesced;
             }
 
@@ -1771,7 +1779,7 @@ public sealed partial class SnapshotService : IDisposable
                 : await RepairVerifiedDefaultHeadAsync(request, produced).ConfigureAwait(false);
             RecordEnsureAuditLocked(request, result, principal, refusal);
             if (seq is long admissionSeq)
-                DeleteSettledQueuedEnsureLocked(admissionSeq, result);
+                DeleteSettledQueuedEnsureLocked(admissionSeq, request, result);
             return result;
         }
         finally
