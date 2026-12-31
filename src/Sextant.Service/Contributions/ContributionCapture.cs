@@ -96,12 +96,22 @@ public static class ContributionCapture
                     if (!SextantConfiguration.TryReadCheckoutSolutions(root, out var configured, out _))
                         throw new InvalidDataException("Invalid solution configuration.");
                     var selection = SolutionSelector.Select(root, configured);
-                    if (!selection.SolutionPaths.Select(p => Path.GetRelativePath(root, p).Replace('\\', '/')).SequenceEqual(plan.Solutions)
-                        || plan.Commit != request.CommitSha || plan.Tree != request.TreeSha || plan.Repository != request.RepositoryRemoteUrl
-                        || plan.SextantVersion != ExternalPlan.BuildVersion || request.WorkingTreeDirty
-                        || plan.SchemaVersion != IndexDatabase.SnapshotSchemaVersion || plan.AnalyzerVersion != IndexConfigurationHash.AnalyzerVersion
-                        || plan.ConfigHash != IndexProfileDescriptor.FromConfiguration(configuration).ConfigurationHash)
-                        throw new InvalidDataException("Checkout, version or profile differs from the capture plan.");
+                    // Name the first difference so a refused capture can be diagnosed on the worker. The repository is
+                    // compared by identity: the CLI reports its normalized origin, the plan the URL the job was ensured with.
+                    var configHash = IndexProfileDescriptor.FromConfiguration(configuration).ConfigurationHash;
+                    var mismatch =
+                        !selection.SolutionPaths.Select(p => Path.GetRelativePath(root, p).Replace('\\', '/')).SequenceEqual(plan.Solutions) ? "solutions"
+                        : plan.Commit != request.CommitSha ? "commit"
+                        : plan.Tree != request.TreeSha ? "tree"
+                        : RemoteUrlIdentity.Normalize(plan.Repository) != RemoteUrlIdentity.Normalize(request.RepositoryRemoteUrl) ? "repository"
+                        : plan.SextantVersion != ExternalPlan.BuildVersion ? $"sextant version ({ExternalPlan.BuildVersion})"
+                        : request.WorkingTreeDirty ? "dirty working tree"
+                        : plan.SchemaVersion != IndexDatabase.SnapshotSchemaVersion ? "schema version"
+                        : plan.AnalyzerVersion != IndexConfigurationHash.AnalyzerVersion ? "analyzer version"
+                        : plan.ConfigHash != configHash ? $"profile ({configHash})"
+                        : null;
+                    if (mismatch is not null)
+                        throw new InvalidDataException($"Checkout, version or profile differs from the capture plan: {mismatch}.");
                     await PlanPackageRestore(root, selection.SolutionPaths, scratchDir, log, cancellationToken).ConfigureAwait(false);
                     load = await MultiSolutionLoader.LoadAsync(selection.SolutionPaths, log, cancellationToken: cancellationToken,
                         scratchDirectory: scratchDir, platformPacks: PlatformPackOptions.ForJob(null, scratchDir, null, null),
