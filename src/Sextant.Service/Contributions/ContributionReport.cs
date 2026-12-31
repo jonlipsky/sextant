@@ -28,7 +28,7 @@ public sealed record ContributionReport(string Commit, string? Tree, string? Ver
             command.ExecuteNonQuery();
             var result = ContributionValidator.ForService(ContributionPolicy.Default,
                 UnavailableGitContentProvider.Instance, OpenContributionAuthorizer.Instance)
-                .Validate(artifact, db, null);
+                .ValidateSnapshot(artifact.Manifest, db, null);
             if (!result.Ok)
                 throw new InvalidDataException(result.Code);
 

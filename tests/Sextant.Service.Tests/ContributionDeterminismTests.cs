@@ -208,7 +208,7 @@ public class ContributionDeterminismTests
     }
 
     [TestMethod]
-    public void Version_1_artifacts_remain_readable_and_version_3_is_rejected()
+    public void Version_1_artifacts_remain_readable_and_version_3_without_provider_sections_is_rejected()
     {
         var v1 = ContributionTestFixtures.BuildArtifact(Repo, Commit, Cap, Projects,
             mutateManifest: m => m with { Version = "1" });

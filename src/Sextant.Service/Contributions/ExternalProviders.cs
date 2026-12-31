@@ -1,0 +1,115 @@
+using Microsoft.Data.Sqlite;
+using Sextant.Core;
+using Sextant.Core.Platform;
+using Sextant.Store;
+
+namespace Sextant.Service.Contributions;
+
+// Validate payload ids and edges before staging. Target identities come from the service
+// plan and local policy, just as in IndexOrchestrator.StageProviderSnapshot.
+internal sealed record ExternalProviderInput(ExternalProvider Pin, SnapshotRow Source, SnapshotCoverage Coverage, IReadOnlyList<long> Projects)
+{
+    internal static List<ExternalProviderInput> Validate(SqliteConnection payload, ContributionManifest main,
+        long source, ExternalPlan plan, ContributionValidator validator, string? token)
+    {
+        var snapshots = new SnapshotStore(payload);
+        var parent = snapshots.GetById(source)!;
+        var providers = ContributionManifestBuilder.Providers(payload, main);
+        if (parent.IsProvider || providers.Length != plan.Providers.Length ||
+            (main.Version == "3") != (providers.Length > 0))
+            throw new InvalidDataException("provider set or artifact version differs from the plan");
+        var inputs = new List<ExternalProviderInput>();
+        if (providers.Length == 0) return inputs;
+        if (!main.PayloadSections.SequenceEqual(providers.Select(ContributionManifestBuilder.ProviderSection)))
+            throw new InvalidDataException("provider manifest sections differ from the payload");
+
+        var remaining = plan.Providers.ToDictionary(p => (p.Repository, p.Commit));
+        foreach (var provider in providers)
+        {
+            if (!remaining.Remove((provider.RepositoryRemoteUrl, provider.CommitSha), out var pin))
+                throw new InvalidDataException("unexpected provider repository or commit");
+            var row = snapshots.GetByIdentityHash(provider.PayloadSnapshotIdentityHash)!;
+            var expected = new SnapshotIdentity
+            {
+                RepositoryRemoteUrl = pin.Repository, CommitSha = pin.Commit,
+                SchemaVersion = plan.SchemaVersion, AnalyzerVersion = plan.AnalyzerVersion,
+                ConfigHash = plan.ConfigHash, ToolchainFingerprint = main.ToolchainFingerprint,
+                CapabilityFingerprint = main.CapabilityFingerprint
+            };
+            if (!row.IsProvider || row.RunId != parent.RunId || row.IsOverlay || row.WorkingTreeDelta != null ||
+                row.TreeSha != null || row.IdentityHash != expected.Hash || row.ConfigHash != plan.ConfigHash ||
+                row.CapabilityFingerprint != parent.CapabilityFingerprint || row.ToolchainFingerprint != parent.ToolchainFingerprint ||
+                new SnapshotCoverageStore(payload).Get(row.Id) is not { } coverage)
+                throw new InvalidDataException("provider snapshot identity, run or coverage mismatch");
+            var result = validator.ValidateSnapshot(provider, payload, token);
+            if (!result.Ok) throw new InvalidDataException($"provider validation failed ({result.Code})");
+            var observed = provider.Projects.Select(p => new CoveredProject(p.RepoRelativePath, p.TargetFramework)).ToHashSet();
+            var required = pin.Projects.ToHashSet();
+            var ambiguous = pin.AmbiguousProjects.ToHashSet(StringComparer.Ordinal);
+            if (observed.Count == 0 || observed.Count != provider.Projects.Count || !observed.IsSupersetOf(required) ||
+                !ambiguous.SetEquals(observed.Except(required).Select(p => p.Path)))
+                throw new InvalidDataException("provider project versions differ from the plan");
+            inputs.Add(new(pin, row, coverage, snapshots.GetSnapshotProjectIds(row.Id)));
+        }
+        ValidateEdges(payload, source, inputs, plan);
+        return inputs;
+    }
+
+    private static void ValidateEdges(SqliteConnection payload, long source, List<ExternalProviderInput> providers,
+        ExternalPlan plan)
+    {
+        var snapshots = new SnapshotStore(payload);
+        var projects = new ProjectStore(payload);
+        var parent = snapshots.GetSnapshotProjectIds(source).ToHashSet();
+        var owners = providers.SelectMany(p => p.Projects
+            .Select(id => (id, provider: p))).ToDictionary(x => x.id, x => x.provider);
+        if (parent.Overlaps(owners.Keys)) throw new InvalidDataException("provider project also mapped to parent");
+        var edges = new SnapshotDependencyStore(payload).GetByConsumerSnapshot(source)
+            .ToDictionary(e => (e.ConsumerProjectId, e.ProviderProjectId));
+        var required = plan.ProviderReferences.ToHashSet();
+        var dependencies = new ProjectDependencyStore(payload);
+        foreach (var consumer in parent.Concat(owners.Keys))
+        foreach (var dependency in dependencies.GetByConsumer(consumer))
+        {
+            if (owners.TryGetValue(consumer, out var from))
+            {
+                // A shared provider cannot safely acquire dependencies on a particular
+                // parent or on a sibling whose pin a different parent can change.
+                if (owners.GetValueOrDefault(dependency.DependencyProjectId) != from ||
+                    dependency.ReferenceKind != "submodule_ref" || dependency.SubmodulePinnedCommit != from.Pin.Commit)
+                    throw new InvalidDataException("provider dependency leaves its pinned subtree");
+                continue;
+            }
+            var target = dependency.DependencyProjectId;
+            if (!owners.TryGetValue(target, out var owner))
+            {
+                if (!parent.Contains(target) || dependency.ReferenceKind == "submodule_ref")
+                    throw new InvalidDataException("unmapped provider dependency");
+                continue;
+            }
+            if (!edges.Remove((consumer, target), out var edge) || edge.SubmoduleDirty ||
+                edge.ProviderSnapshotId != owner.Source.Id || edge.ProviderRepositoryId != owner.Source.RepositoryId ||
+                edge.ProviderCommitSha != owner.Pin.Commit || edge.ReferenceKind != "submodule_ref" ||
+                dependency.ReferenceKind != edge.ReferenceKind || dependency.SubmodulePinnedCommit != owner.Pin.Commit)
+                throw new InvalidDataException("missing or inconsistent provider edge");
+            required.Remove((projects.GetById(consumer)!.Value.project.RepoRelativePath,
+                owner.Pin.Path + "/" + projects.GetById(target)!.Value.project.RepoRelativePath));
+        }
+        if (edges.Count != 0 || required.Count != 0)
+            throw new InvalidDataException("provider references differ from the planned graph");
+    }
+
+    internal ProviderTarget Stage(SnapshotStore snapshots, SnapshotIdentity identity, long run, long now)
+    {
+        var repo = snapshots.EnsureProviderRepository(Pin.Repository, now);
+        var commit = snapshots.EnsureCommit(repo, Pin.Commit, null, now);
+        var provider = identity with { RepositoryRemoteUrl = Pin.Repository, CommitSha = Pin.Commit, TreeSha = null };
+        var (id, existed, status) = snapshots.BeginPending(provider, repo, commit, run, now, isProvider: true);
+        if (existed && (status is not (SnapshotStatus.Complete or SnapshotStatus.Superseded) ||
+            snapshots.GetById(id) is not { IsProvider: true }))
+            throw new InvalidDataException("provider generation requires a local rebuild");
+        return new(this, id, repo, existed);
+    }
+}
+
+internal sealed record ProviderTarget(ExternalProviderInput Input, long Snapshot, long Repository, bool Reused);

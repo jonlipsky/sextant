@@ -3,14 +3,44 @@ using System.Xml.Linq;
 using Sextant.Core;
 using Sextant.Indexer;
 using Sextant.Service.Contributions;
+using Sextant.Service.SdkPin;
 
 namespace Sextant.Service;
+
+public sealed record ExternalProvider(string Path, string Repository, string Commit,
+    CoveredProject[] Projects, string[] AmbiguousProjects)
+{
+    internal static (string Repository, string Commit)? ReadPin(string root, string parentCommit, string path)
+    {
+        var dir = System.IO.Path.Combine(root, path);
+        if (GitStateProbe.Default.Capture(dir) is not { IsClean: true } pin ||
+            GitRemoteResolver.ReadOriginRemote(dir) is not { } origin ||
+            GitCheckoutContentVerifier.Instance.GitlinkProblem(root, parentCommit, dir, pin.Head) != null)
+            return null;
+        return (GitRemoteNormalizer.Normalize(origin), pin.Head);
+    }
+}
 
 public sealed record ExternalPlan(string Repository, string Commit, string Tree, string? Branch,
     string[] Solutions, CoveredProject[] Projects, int SchemaVersion, string AnalyzerVersion,
     string? ConfigHash, string SextantVersion)
 {
     public string[] AmbiguousProjects { get; init; } = [];
+    public ExternalProvider[] Providers { get; init; } = [];
+    // The service retains these literal edges to detect a worker that omitted a project reference.
+    internal List<(string Consumer, string Provider)> ProviderReferences { get; init; } = [];
+
+    internal bool MatchesProviders(string root)
+    {
+        if (Providers.Length == 0) return true;
+        // A plan is a file supplied to the CLI. Only probe submodule paths verified by the
+        // checkout inventory (inside this root, populated, no symlink traversal).
+        var errors = new List<string>();
+        var populated = CheckoutInventory.FindDeclaredSubmodules(root, errors)
+            .Where(s => s.Populated).Select(s => s.Path).ToHashSet(StringComparer.Ordinal);
+        return errors.Count == 0 && Providers.All(p => populated.Contains(p.Path) &&
+            ExternalProvider.ReadPin(root, Commit, p.Path) == (p.Repository, p.Commit));
+    }
 
     internal bool AcceptsProjects(IReadOnlyCollection<CoveredProject> observed, SnapshotCoverage? coverage = null)
     {
@@ -82,19 +112,14 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
             pin.Head != request.CommitSha || request.TreeSha is { } expected && tree != expected)
             return null;
         string Relative(string path) => Path.GetRelativePath(root, path).Replace('\\', '/');
-        // Projects inside a submodule are indexed under the submodule's own provider snapshot, which a remote capture
-        // does not produce, so the index run would never match the plan. Refuse before offering, not after uploading.
-        var submoduleErrors = new List<string>();
-        var submodules = CheckoutInventory.FindDeclaredSubmodules(root, submoduleErrors);
-        if (submoduleErrors.Count != 0)
-            return null;
-        if (submodules.FirstOrDefault(s => s.Populated &&
-                CheckoutInventory.FindProjectFiles(Path.Combine(root, s.Path)).Count != 0) is { } providing)
-        {
-            Console.Error.WriteLine(
-                $"External plan skipped: submodule '{providing.Path}' contains projects, which remote capture cannot provide.");
-            return null;
-        }
+        var errors = new List<string>();
+        var submodules = CheckoutInventory.FindDeclaredSubmodules(root, errors);
+        var roots = submodules.Where(s => s.Populated &&
+            CheckoutInventory.FindProjectFiles(Path.Combine(root, s.Path), errors).Count != 0)
+            .Select(s => s.Path).ToArray();
+        if (errors.Count != 0) return null;
+        string? Owner(string relative) => roots.FirstOrDefault(r => relative.StartsWith(r + "/", StringComparison.Ordinal));
+        var references = new List<(string Consumer, string Provider)>();
         var projects = new List<CoveredProject>();
         var ambiguous = new List<string>();
         var pending = new Queue<string>(checkout.SelectedSolutions.SelectMany(SolutionProjectEnumerator.Enumerate));
@@ -132,6 +157,8 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
                     unresolvedReference = true;
                     continue;
                 }
+                if (Owner(relative) == null && Owner(targetRelative) != null)
+                    references.Add((relative, targetRelative));
                 pending.Enqueue(target);
             }
             if (unresolvedReference)
@@ -151,11 +178,34 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
             else
                 projects.AddRange(frameworks.Distinct().Select(t => new CoveredProject(relative, t)));
         }
+        // Keep following references through submodules, then partition the closure using each
+        // repository's own paths. Never let a parent exclusion excuse an absent provider.
+        var providers = new List<ExternalProvider>();
+        foreach (var prefix in roots)
+        {
+            if (roots.Any(other => prefix.StartsWith(other + "/", StringComparison.Ordinal)) ||
+                ExternalProvider.ReadPin(root, pin.Head, prefix) is not { } sub)
+            {
+                Console.Error.WriteLine($"External plan skipped: nested, dirty or unverified submodule '{prefix}'.");
+                return null;
+            }
+            var required = projects.Where(p => Owner(p.Path) == prefix)
+                .Select(p => p with { Path = p.Path[(prefix.Length + 1)..] }).ToArray();
+            var uncertain = ambiguous.Where(p => Owner(p) == prefix).Select(p => p[(prefix.Length + 1)..]).ToArray();
+            if (required.Length + uncertain.Length == 0) continue;
+            if (providers.Any(p => p.Repository == sub.Repository && p.Commit == sub.Commit))
+            {
+                Console.Error.WriteLine("External plan skipped: multiple paths for the same provider pin.");
+                return null;
+            }
+            providers.Add(new(prefix, sub.Repository, sub.Commit, required, uncertain));
+        }
         return seen.Count == 0 ? null : new(request.RepositoryRemoteUrl, pin.Head, tree, request.BranchName,
-            checkout.SelectedSolutions.Select(Relative).ToArray(), projects.ToArray(),
+            checkout.SelectedSolutions.Select(Relative).ToArray(), projects.Where(p => Owner(p.Path) == null).ToArray(),
             request.ToIdentity().SchemaVersion, request.ToIdentity().AnalyzerVersion, request.ConfigHash ?? config, BuildVersion)
         {
-            AmbiguousProjects = ambiguous.ToArray()
+            AmbiguousProjects = ambiguous.Where(p => Owner(p) == null).ToArray(),
+            Providers = providers.ToArray(), ProviderReferences = references
         };
     }
 }

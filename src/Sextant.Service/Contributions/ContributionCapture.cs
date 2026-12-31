@@ -10,7 +10,7 @@ namespace Sextant.Service.Contributions;
 /// <summary>
 /// Describes one client/CI contribution to capture: the solution to index, the exact committed coordinates
 /// it was produced at, and the producing node's capability. The commit/tree/dirty facts are resolved by the
-/// caller (the CLI reads them from git), so capture itself is git-agnostic and testable.
+/// caller (the CLI reads them from git). A leased capture also checks the planned submodule pins.
 /// </summary>
 public sealed record ContributionCaptureRequest
 {
@@ -31,7 +31,7 @@ public sealed record ContributionCaptureRequest
 
 /// <summary>
 /// The CLIENT capture path (Phase 16): runs the in-process Roslyn indexer over an already-built checkout to
-/// produce a self-contained payload catalog with ONE complete snapshot, then builds the deterministic
+/// produce a self-contained payload catalog with a complete main snapshot and any providers, then builds the deterministic
 /// contribution manifest and packs a content-addressed <see cref="ContributionArtifact"/>. This is the
 /// environment that already HAS the required SDKs/workloads doing the semantic indexing at (or after)
 /// compile time — directly answering "can client machines do some of the indexing?".
@@ -105,6 +105,7 @@ public static class ContributionCapture
                         : plan.Tree != request.TreeSha ? "tree"
                         : RemoteUrlIdentity.Normalize(plan.Repository) != RemoteUrlIdentity.Normalize(request.RepositoryRemoteUrl) ? "repository"
                         : plan.SextantVersion != ExternalPlan.BuildVersion ? $"sextant version ({ExternalPlan.BuildVersion})"
+                        : !plan.MatchesProviders(root) ? "submodule pin or working tree"
                         : request.WorkingTreeDirty ? "dirty working tree"
                         : plan.SchemaVersion != IndexDatabase.SnapshotSchemaVersion ? "schema version"
                         : plan.AnalyzerVersion != IndexConfigurationHash.AnalyzerVersion ? "analyzer version"
@@ -120,7 +121,8 @@ public static class ContributionCapture
                         Source = selection.Source, SkippedSolutions = selection.SkippedSolutions };
                     // Same restore-aware coverage as the service worker: a clean restore makes a platform
                     // reference-pack binding informational instead of a partial verdict.
-                    var built = SnapshotCoverageBuilder.Build(root, resolution, load, SnapshotCoverageBuilder.Inventory.Scan(root),
+                    var inventory = SnapshotCoverageBuilder.Inventory.Scan(root);
+                    var built = SnapshotCoverageBuilder.Build(root, resolution, load, inventory,
                         platformRepairs: restore.PlatformRepairs, restore: restore);
                     var coverage = SnapshotCoverageBuilder.WithRestoreOutcome(built.Coverage, restore, built.Exclusions, built.Versions);
                     if (!load.Solution.Projects.Any(p => p.Documents.Any()))
@@ -128,6 +130,9 @@ public static class ContributionCapture
                     context = context with
                     {
                         CheckoutDir = root, Coverage = coverage,
+                        ProviderCoverage = LocalIndexerSnapshotWorker.BuildProviderCoverage(
+                            root, resolution, load, inventory, built, restore),
+                        ProjectLoadIssues = restore.Projects.Count > 0 ? restore.ProjectLoadIssues() : null,
                         IncompleteProjects = load.DegradedProjects.Select(p => p.ProjectPath)
                             .Concat(load.SkippedProjects.Select(p => p.ProjectPath)).ToHashSet(StringComparer.OrdinalIgnoreCase)
                     };
@@ -144,6 +149,8 @@ public static class ContributionCapture
                     solution, progress: null, metrics: null, cancellationToken: cancellationToken,
                     snapshotContext: context, solutionMembership: load?.Membership).ConfigureAwait(false);
 
+                if (request.Plan is { } leased && !leased.MatchesProviders(request.CheckoutRoot!))
+                    throw new InvalidDataException("A submodule changed during capture.");
                 if (sources != null) PackSources(db.GetConnection(), sources);
                 identityHash = ResolvePublishedIdentity(db.GetConnection(), context)
                     ?? throw new InvalidOperationException(
@@ -154,7 +161,7 @@ public static class ContributionCapture
             // The IndexDatabase is disposed (WAL checkpoint-truncated) before we open the payload afresh.
             // Canonicalize it first so wall-clock columns, producer-local paths, and SQLite page layout do
             // not leak machine/time identity into the payload bytes (issue #507).
-            ContributionPayloadCanonicalizer.CanonicalizeFile(payloadDbPath);
+            ContributionPayloadCanonicalizer.CanonicalizeFile(payloadDbPath, request.Plan == null ? null : request.CheckoutRoot);
             var manifest = BuildManifest(payloadDbPath, identityHash, request);
             var payloadBytes = await File.ReadAllBytesAsync(payloadDbPath, cancellationToken).ConfigureAwait(false);
             return ContributionArtifact.Create(manifest, payloadBytes);
@@ -199,8 +206,13 @@ public static class ContributionCapture
         using var conn = OpenReadOnly(payloadDbPath);
         var provenance = request.Provenance with { WorkingTreeDirty = request.WorkingTreeDirty,
             CliVersion = request.Plan?.SextantVersion ?? request.Provenance.CliVersion };
-        return ContributionManifestBuilder.Build(
-            conn, identityHash, provenance, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var main = ContributionManifestBuilder.Build(conn, identityHash, provenance, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        if (request.Plan == null) return main;
+        var providers = ContributionManifestBuilder.Providers(conn, main);
+        return providers.Length == 0 ? main : main with
+        {
+            Version = "3", PayloadSections = providers.Select(ContributionManifestBuilder.ProviderSection).ToArray()
+        };
     }
 
     // Resolves the identity hash the orchestrator published under. It is the capability-ful snapshot the
@@ -212,7 +224,7 @@ public static class ContributionCapture
             SELECT s.identity_hash
             FROM snapshots s
             JOIN commits c ON c.id = s.commit_id
-            WHERE s.status = 'complete' AND c.commit_sha = @commit
+            WHERE s.status = 'complete' AND s.is_provider = 0 AND c.commit_sha = @commit
             ORDER BY s.id DESC
             LIMIT 1;
             """;

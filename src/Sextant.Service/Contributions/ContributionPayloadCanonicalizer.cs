@@ -20,7 +20,7 @@ namespace Sextant.Service.Contributions;
 /// </para>
 /// <para>
 /// All normalization is confined to fields the service never uses for validation, authorization, or
-/// import semantics: <see cref="ContributionImporter"/> explicitly sets <c>disk_path = null</c> and derives
+/// import semantics: <see cref="ContributionImporter"/> ignores the producer’s <c>disk_path</c> and derives
 /// the target solution path from the manifest's checkout + planned relative path, and only matches the
 /// payload solution's <c>file_path</c> by its relative suffix.
 /// </para>
@@ -51,7 +51,7 @@ public static class ContributionPayloadCanonicalizer
     /// producer-local absolute paths are made checkout-relative, and the catalog is compacted with
     /// <c>VACUUM INTO</c> to obtain a deterministic page layout with no WAL/freelist residue.
     /// </summary>
-    public static void CanonicalizeFile(string path)
+    public static void CanonicalizeFile(string path, string? checkoutRoot = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         var canonicalPath = path + ".canonical-" + Guid.NewGuid().ToString("N");
@@ -76,7 +76,7 @@ public static class ContributionPayloadCanonicalizer
                 }
 
                 var tables = ReadTableNames(conn);
-                var projectPrefixes = ReadProjectRelativeDirectories(conn);
+                var projectPrefixes = checkoutRoot == null ? ReadProjectRelativeDirectories(conn) : "";
                 foreach (var table in tables)
                 {
                     var columns = ReadColumns(conn, table);
@@ -96,7 +96,7 @@ public static class ContributionPayloadCanonicalizer
                     }
 
                     if (table == "solutions" && columns.Any(c => c.Name == "file_path"))
-                        CanonicalizeSolutionPaths(conn, tx, projectPrefixes);
+                        CanonicalizeSolutionPaths(conn, tx, projectPrefixes, checkoutRoot);
 
                     tx.Commit();
                 }
@@ -207,7 +207,7 @@ public static class ContributionPayloadCanonicalizer
         return Convert.ToHexStringLower(sha.GetHashAndReset());
     }
 
-    private static void CanonicalizeSolutionPaths(SqliteConnection conn, SqliteTransaction tx, string projectPrefix)
+    private static void CanonicalizeSolutionPaths(SqliteConnection conn, SqliteTransaction tx, string projectPrefix, string? checkoutRoot)
     {
         using var read = conn.CreateCommand();
         read.Transaction = tx;
@@ -244,7 +244,10 @@ public static class ContributionPayloadCanonicalizer
         var idParam = update.Parameters.Add("@id", SqliteType.Integer);
         foreach (var (id, path) in solutions)
         {
-            var relative = path.Length > root.Length ? path[root.Length..] : path;
+            // Provider projects use their own repository-relative paths, so their common
+            // prefix cannot recover the checkout root. The leased worker knows it exactly.
+            var relative = checkoutRoot != null ? Path.GetRelativePath(checkoutRoot, path).Replace('\\', '/')
+                : path.Length > root.Length ? path[root.Length..] : path;
             pathParam.Value = "/" + relative.TrimStart('/');
             idParam.Value = id;
             update.ExecuteNonQuery();

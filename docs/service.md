@@ -3539,7 +3539,26 @@ evidence. A missing required pair with no matching exclusion or evaluation gap i
 outside the checkout or through reparse points still prevent placement. Partial and degraded captures that
 meet the required floor publish with the recorded coverage, including its reasons and the same partial job
 status as local production.
-The snapshot, coverage, job result, timings and
+
+**Submodule providers (#515).** The planner follows literal project references across submodule boundaries.
+It keeps the main project floor separate from each provider's project versions. A provider must match the
+service checkout's clean gitlink, origin and commit. All planned provider targets and at least one version of
+each ambiguous provider path must load. The service verifies the provider sections, coverage, run and
+repository authorization. It checks main-to-provider project references against both dependency tables,
+including the pinned commit and clean state. A new provider also requires a matching service toolchain and
+configured capability.
+
+The writer stages new providers under the same identities a local build would use, without advancing a
+provider branch. For an existing published provider, it resolves projects by logical identity and symbols
+by key within that project. It leaves the provider's semantic rows and coverage intact. Both paths remap
+solution membership, project dependencies, snapshot dependencies and cross-repository occurrences.
+
+Nested project-bearing submodules, multiple paths for the same required pin, dirty or unverifiable pins,
+explicit rebuilds and nondefault restore or SDK-pin policies stay local. Incompatible uploads, including
+missing links, provider growth or a different symbol set on reuse, log a rejection and resume the job
+locally. The transaction rolls back before fallback.
+
+The main snapshot, new providers, dependency edges, coverage, job result, timings and
 guarded pointer decision commit together. A declined head CAS leaves the published commit queryable
 without moving the branch. The normal refresh and default-head verification paths still run.
 `GET /control/status/{job_id}` includes `timings.external` with attempt ID, worker-reported identity,

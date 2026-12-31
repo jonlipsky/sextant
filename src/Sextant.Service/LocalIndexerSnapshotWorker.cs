@@ -388,12 +388,9 @@ public sealed class LocalIndexerSnapshotWorker(
                     checkoutDir, resolution, load, inventory, pinOverrides, restore.PlatformRepairs,
                     restore: restore);
                 coverage = coverage with { Coverage = SnapshotCoverageBuilder.WithRestoreOutcome(coverage.Coverage, restore, coverage.Exclusions, coverage.Versions) };
-                providerCoverage = SnapshotCoverageBuilder.BuildProviders(
-                        checkoutDir, resolution, load, inventory, pinOverrides, plan?.Budget, restore.PlatformRepairs,
-                        restore.Enabled && !SnapshotCoverageBuilder.RestoreGapRemains(restore, coverage.Exclusions ?? [], coverage.Versions))
-                    .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+                providerCoverage = BuildProviderCoverage(checkoutDir, resolution, load, inventory, coverage, restore,
+                    pinOverrides, plan?.Budget);
             }
-            AddProviderRestoreGaps(providerCoverage, restore, coverage.Exclusions ?? [], coverage.Versions);
             var indexContext = context with
             {
                 Coverage = coverage.Coverage,
@@ -577,6 +574,19 @@ public sealed class LocalIndexerSnapshotWorker(
             return [];
         var probed = _sdkPinGuard.ListInstalledSdks();
         return probed.Count > 0 ? probed : error?.InstalledSdks ?? [];
+    }
+
+    internal static Dictionary<string, SnapshotCoverage> BuildProviderCoverage(
+        string root, CheckoutResolution resolution, MultiSolutionLoadResult load, SnapshotCoverageBuilder.Inventory inventory,
+        SnapshotCoverageBuilder.Result coverage, PackageRestoreOutcome restore,
+        IReadOnlyList<Sextant.Core.SdkPinOverride>? overrides = null, TimeSpan? budget = null)
+    {
+        var providers = SnapshotCoverageBuilder.BuildProviders(root, resolution, load, inventory, overrides, budget,
+                restore.PlatformRepairs, restore.Enabled && !SnapshotCoverageBuilder.RestoreGapRemains(
+                    restore, coverage.Exclusions ?? [], coverage.Versions))
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        AddProviderRestoreGaps(providers, restore, coverage.Exclusions ?? [], coverage.Versions);
+        return providers;
     }
 
     private static void AddProviderRestoreGaps(

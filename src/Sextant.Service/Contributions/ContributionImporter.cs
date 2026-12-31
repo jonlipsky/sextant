@@ -15,8 +15,8 @@ public sealed record ContributionImportSummary
 }
 
 /// <summary>
-/// Copies a validated contribution's compact semantic PAYLOAD (a portable Sextant catalog containing ONE
-/// complete snapshot) into the service catalog's PENDING assembly snapshot, remapping every foreign key
+/// Copies a validated contribution's compact semantic PAYLOAD (a portable Sextant catalog containing a
+/// complete main snapshot and optional leased providers) into the service catalog, remapping every foreign key
 /// (Phase 16). It is invoked only AFTER <see cref="ContributionValidator"/> accepts the contribution, and
 /// runs inside the service's single writer transaction, so an assembled snapshot is published atomically.
 ///
@@ -40,7 +40,12 @@ public sealed class ContributionImporter(SqliteConnection target)
     /// </summary>
     public ContributionImportSummary Import(
         SqliteConnection payload, long payloadSnapshotId, long targetSnapshotId, long targetRepositoryId,
-        ContributionManifest manifest, long now, IReadOnlyList<string>? plannedSolutions = null, string? checkout = null)
+        ContributionManifest manifest, long now, IReadOnlyList<string>? plannedSolutions = null, string? checkout = null) =>
+        ImportSnapshots(payload, payloadSnapshotId, targetSnapshotId, targetRepositoryId, manifest, now, [], plannedSolutions, checkout);
+
+    internal ContributionImportSummary ImportSnapshots(
+        SqliteConnection payload, long payloadSnapshotId, long targetSnapshotId, long targetRepositoryId,
+        ContributionManifest manifest, long now, ProviderTarget[] providers, IReadOnlyList<string>? plannedSolutions, string? checkout)
     {
         var targetSnapshots = new SnapshotStore(target);
         var targetProjects = new ProjectStore(target);
@@ -54,27 +59,62 @@ public sealed class ContributionImporter(SqliteConnection target)
         var occurrenceMap = new Dictionary<long, long>();
         var symbolsImported = 0;
 
-        foreach (var payloadProjectId in payloadSnapshots.GetSnapshotProjectIds(payloadSnapshotId).OrderBy(id => id))
+        var owners = providers.SelectMany(p => p.Input.Projects
+            .Select(id => (id, provider: p))).ToDictionary(x => x.id, x => x.provider);
+        // The combined map resolves solution membership and edge targets. Only fresh
+        // projects own new occurrences, comments, relationships and dependency rows.
+        var reused = new Dictionary<long, long>();
+        var reusedSymbols = new HashSet<long>();
+        var allProjects = payloadSnapshots.GetSnapshotProjectIds(payloadSnapshotId).Concat(owners.Keys);
+        foreach (var payloadProjectId in allProjects.Order())
         {
             var source = ReadProject(payload, payloadProjectId);
+            var provider = owners.GetValueOrDefault(payloadProjectId);
+            var snapshot = provider?.Snapshot ?? targetSnapshotId;
+            var repository = provider?.Repository ?? targetRepositoryId;
+            if (providers.Length != 0)
+            {
+                var remote = provider?.Input.Pin.Repository ?? GitRemoteNormalizer.Normalize(manifest.RepositoryRemoteUrl);
+                if (source.GitRemoteUrl != remote || source.LogicalCanonicalId != CanonicalIdGenerator.Generate(
+                    remote, source.RepoRelativePath, source.TargetFramework ?? ""))
+                    throw new InvalidDataException("project identity differs from its planned repository");
+            }
             var logicalId = targetSnapshots.EnsureLogicalProject(
-                targetRepositoryId, source.LogicalCanonicalId, source.RepoRelativePath, source.TargetFramework, now);
+                repository, source.LogicalCanonicalId, source.RepoRelativePath, source.TargetFramework, now);
+            if (provider is { Reused: true })
+            {
+                var existing = targetProjects.GetSnapshotProjectRow(snapshot, logicalId)
+                    ?? throw new InvalidDataException("existing provider lacks a required project version");
+                reused.Add(payloadProjectId, existing);
+                var stored = new SymbolStore(target).GetKeyIdPairsByProject(existing).ToDictionary(s => s.symbolKey, s => s.id);
+                foreach (var (key, id) in new SymbolStore(payload).GetKeyIdPairsByProject(payloadProjectId))
+                {
+                    if (!stored.Remove(key, out var mapped))
+                        throw new InvalidDataException("provider symbol does not resolve in the existing project");
+                    reusedSymbols.Add(id);
+                    symbolMap.Add(id, mapped);
+                }
+                if (stored.Count != 0) throw new InvalidDataException("existing provider symbol set differs");
+                continue;
+            }
 
             var identity = new ProjectIdentity
             {
                 CanonicalId = source.LogicalCanonicalId,
                 GitRemoteUrl = source.GitRemoteUrl,
                 RepoRelativePath = source.RepoRelativePath,
-                DiskPath = null, // never import an absolute producer path into the shared catalog
+                // Reconstruct submodule pin paths only from service-planned relative paths.
+                DiskPath = providers.Length == 0 ? null :
+                    Path.Combine(checkout!, provider?.Input.Pin.Path ?? "", source.RepoRelativePath),
                 AssemblyName = source.AssemblyName,
                 TargetFramework = source.TargetFramework,
                 IsTestProject = source.IsTestProject
             };
-            var newProjectId = targetProjects.UpsertSnapshotProject(identity, targetSnapshotId, logicalId, now);
+            var newProjectId = targetProjects.UpsertSnapshotProject(identity, snapshot, logicalId, now);
 
             var capability = capabilityByCanonical.GetValueOrDefault(source.LogicalCanonicalId) ?? manifest.CapabilityFingerprint;
             StampCapability(newProjectId, capability);
-            targetSnapshots.MapProject(targetSnapshotId, newProjectId);
+            targetSnapshots.MapProject(snapshot, newProjectId);
             projectMap[payloadProjectId] = newProjectId;
 
             CopyFilesAndVersions(payload, payloadProjectId, newProjectId, fileVersionMap);
@@ -83,7 +123,20 @@ public sealed class ContributionImporter(SqliteConnection target)
 
         if (plannedSolutions != null)
         {
-            CopyPlanGraph(payload, projectMap, plannedSolutions, checkout!, now);
+            var all = reused.Count == 0 ? projectMap : projectMap.Concat(reused).ToDictionary();
+            CopyPlanGraph(payload, all, projectMap.Keys, plannedSolutions, checkout!, now);
+            var dependencies = new SnapshotDependencyStore(target);
+            foreach (var edge in new SnapshotDependencyStore(payload).GetByConsumerSnapshot(payloadSnapshotId))
+            {
+                var provider = owners[edge.ProviderProjectId];
+                dependencies.Insert(new SnapshotDependencyEdge
+                {
+                    ConsumerSnapshotId = targetSnapshotId, ConsumerProjectId = projectMap[edge.ConsumerProjectId],
+                    ProviderSnapshotId = provider.Snapshot, ProviderProjectId = all[edge.ProviderProjectId],
+                    ProviderRepositoryId = provider.Repository, ProviderCommitSha = provider.Input.Pin.Commit,
+                    ReferenceKind = edge.ReferenceKind, CreatedAt = now
+                });
+            }
             var sourceApi = new ApiSurfaceStore(payload);
             var targetApi = new ApiSurfaceStore(target);
             foreach (var (original, imported) in projectMap)
@@ -95,20 +148,21 @@ public sealed class ContributionImporter(SqliteConnection target)
                 }
         }
         CopyComments(payload, projectMap, fileVersionMap, symbolMap);
-        var occurrencesImported = CopyOccurrences(payload, projectMap, symbolMap, fileVersionMap, occurrenceMap);
-        CopyRelationships(payload, projectMap, symbolMap);
+        var occurrencesImported = CopyOccurrences(payload, projectMap, symbolMap, fileVersionMap, occurrenceMap,
+            requireMappedTargets: providers.Length > 0);
+        CopyRelationships(payload, reusedSymbols, symbolMap);
         CopyDataFlow(payload, occurrenceMap);
 
         return new ContributionImportSummary
         {
-            ProjectsImported = projectMap.Count,
+            ProjectsImported = projectMap.Count + reused.Count,
             SymbolsImported = symbolsImported,
             OccurrencesImported = occurrencesImported
         };
     }
 
     private void CopyPlanGraph(SqliteConnection payload, Dictionary<long, long> projects,
-        IReadOnlyList<string> planned, string checkout, long now)
+        IEnumerable<long> fresh, IReadOnlyList<string> planned, string checkout, long now)
     {
         var source = new SolutionStore(payload);
         var destination = new SolutionStore(target);
@@ -125,10 +179,10 @@ public sealed class ContributionImporter(SqliteConnection target)
         }
         var dependencies = new ProjectDependencyStore(payload);
         var output = new ProjectDependencyStore(target);
-        foreach (var (from, to) in projects)
+        foreach (var from in fresh)
             foreach (var edge in dependencies.GetByConsumer(from))
             {
-                edge.ConsumerProjectId = to;
+                edge.ConsumerProjectId = projects[from];
                 edge.DependencyProjectId = projects[edge.DependencyProjectId];
                 output.Insert(edge);
             }
@@ -312,7 +366,7 @@ public sealed class ContributionImporter(SqliteConnection target)
 
     private int CopyOccurrences(
         SqliteConnection payload, Dictionary<long, long> projectMap, Dictionary<long, long> symbolMap,
-        Dictionary<long, long> fileVersionMap, Dictionary<long, long> occurrenceMap)
+        Dictionary<long, long> fileVersionMap, Dictionary<long, long> occurrenceMap, bool requireMappedTargets)
     {
         var count = 0;
         using var read = payload.CreateCommand();
@@ -325,8 +379,12 @@ public sealed class ContributionImporter(SqliteConnection target)
         {
             var oldId = reader.GetInt64(0);
             if (!projectMap.TryGetValue(reader.GetInt64(1), out var inProject)) continue;
-            if (!symbolMap.TryGetValue(reader.GetInt64(2), out var targetSymbol)) continue;
-            if (!fileVersionMap.TryGetValue(reader.GetInt64(4), out var fileVersion)) continue;
+            if (!symbolMap.TryGetValue(reader.GetInt64(2), out var targetSymbol) ||
+                !fileVersionMap.TryGetValue(reader.GetInt64(4), out var fileVersion))
+            {
+                if (requireMappedTargets) throw new InvalidDataException("unmapped occurrence target or file");
+                continue;
+            }
             long? sourceSymbol = reader.IsDBNull(3) ? null : symbolMap.GetValueOrDefault(reader.GetInt64(3));
 
             using var ins = target.CreateCommand();
@@ -351,14 +409,14 @@ public sealed class ContributionImporter(SqliteConnection target)
         return count;
     }
 
-    private void CopyRelationships(SqliteConnection payload, Dictionary<long, long> projectMap, Dictionary<long, long> symbolMap)
+    private void CopyRelationships(SqliteConnection payload, HashSet<long> reusedSymbols, Dictionary<long, long> symbolMap)
     {
-        _ = projectMap;
         using var read = payload.CreateCommand();
         read.CommandText = "SELECT from_symbol_id, to_symbol_id, kind, last_indexed_at FROM relationships ORDER BY id;";
         using var reader = read.ExecuteReader();
         while (reader.Read())
         {
+            if (reusedSymbols.Contains(reader.GetInt64(0))) continue;
             if (!symbolMap.TryGetValue(reader.GetInt64(0), out var from)) continue;
             if (!symbolMap.TryGetValue(reader.GetInt64(1), out var to)) continue;
             using var ins = target.CreateCommand();

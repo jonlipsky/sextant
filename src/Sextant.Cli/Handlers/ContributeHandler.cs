@@ -141,7 +141,8 @@ internal static class ContributeHandler
             return 1;
         }
 
-        var gitRoot = GitRemoteResolver.ResolveGitRoot(solutionPath);
+        // In plan mode the first selected solution may itself live inside a submodule.
+        var gitRoot = GitRemoteResolver.ResolveGitRoot(plan == null ? solutionPath : Environment.CurrentDirectory);
         var changeSet = gitRoot is null ? null : GitChangeProvider.TryGetChangeSet(gitRoot);
         // null = cleanliness could not be determined (git status failed). Decide refuses to upload in that
         // case (criterion 6); resolve it conservatively to dirty for the artifact's provenance stamp.
