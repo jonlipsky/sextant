@@ -250,13 +250,18 @@ analyzer versions, configuration hash and Sextant informational version includin
 when available. Build the service image with `--build-arg SOURCE_REVISION_ID="$(git rev-parse HEAD)"`
 to include the revision when building without Git metadata. Use the same CLI build and indexing profile.
 
-On an isolated worker, check out the exact commit with the planned origin, initialize required submodules
-and restore the selected solutions. Keep the bearer outside the build environment. From the clean checkout
-root run the following command with both files outside the repository.
+On an isolated worker, check out the exact commit with the planned origin, initialize required submodules.
+The CLI runs the same best-effort package restore used by the service for the planned solutions before loading
+the checkout. Keep the bearer outside the build environment. From the clean checkout root run the following
+command with both files outside the repository.
 
 ```sh
 sextant contribute --plan ../plan.json --out ../result.sxc
 ```
+
+For private NuGet sources, set the attempt's `HOME` to an owner-only private work directory and install a standard
+user-level config at `$HOME/.nuget/NuGet/NuGet.Config` with `packageSourceCredentials`. The restore child inherits
+`HOME`, so it reads those sources and credentials; credential values must never be passed as log or command arguments.
 
 Plan mode replaces the positional solution and disallows direct upload and dirty capture. It repeats
 the service's strict checkout configuration and solution selection, loads the union, and records coverage,

@@ -2,6 +2,7 @@ using Microsoft.Data.Sqlite;
 using Sextant.Core;
 using Sextant.Core.Platform;
 using Sextant.Indexer;
+using Sextant.Service.Restore;
 using Sextant.Store;
 
 namespace Sextant.Service.Contributions;
@@ -45,6 +46,16 @@ public sealed record ContributionCaptureRequest
 /// </summary>
 public static class ContributionCapture
 {
+    internal static Func<string, IReadOnlyList<string>, string, Action<string>?, CancellationToken, Task<PackageRestoreOutcome>> PlanPackageRestore { get; set; } =
+        static async (root, solutions, scratchDir, log, cancellationToken) =>
+        {
+            var runner = new PackageRestoreRunner(log: log);
+            var outcome = await runner.RunAsync(
+                root, solutions, limit: null, cancellationToken, scratchDir, reuse: null).ConfigureAwait(false);
+            log?.Invoke(outcome.Summary());
+            return outcome;
+        };
+
     public static async Task<ContributionArtifact> CaptureAsync(
         ContributionCaptureRequest request,
         SextantConfiguration configuration,
@@ -91,6 +102,7 @@ public static class ContributionCapture
                         || plan.SchemaVersion != IndexDatabase.SnapshotSchemaVersion || plan.AnalyzerVersion != IndexConfigurationHash.AnalyzerVersion
                         || plan.ConfigHash != IndexProfileDescriptor.FromConfiguration(configuration).ConfigurationHash)
                         throw new InvalidDataException("Checkout, version or profile differs from the capture plan.");
+                    await PlanPackageRestore(root, selection.SolutionPaths, scratchDir, log, cancellationToken).ConfigureAwait(false);
                     load = await MultiSolutionLoader.LoadAsync(selection.SolutionPaths, log, cancellationToken: cancellationToken,
                         scratchDirectory: scratchDir, platformPacks: PlatformPackOptions.ForJob(null, scratchDir, null, null),
                         enableAppleRestoreTargeting: true).ConfigureAwait(false);
