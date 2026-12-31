@@ -58,11 +58,14 @@ the `GITHUB_RUN_ID` execution provenance are recorded on the contribution.
 
 ## The artifact
 
-A contribution artifact is a single content-addressed container:
+A contribution artifact is a single content-addressed container (format **version 2**, issue #507; version 1
+artifacts remain accepted by the service):
 
 ```
-[ magic + length ][ manifest (canonical JSON) ][ compact semantic payload (SQLite) ]
+[ magic "SEXTCTB1" + 4-byte manifest length ][ manifest (canonical JSON) ][ compact semantic payload (SQLite) ]
 ```
+
+There is no zip/tar archive and therefore no archive entry timestamps; the framing itself is fixed bytes.
 
 - The **manifest** ([`ContributionManifest`](../src/Sextant.Core/Platform/ContributionManifest.cs)) is the
   per-logical-project/TFM contract (see [platform routing](service.md#platform-specific-routing-by-worker-capability-phase-15)):
@@ -72,13 +75,42 @@ A contribution artifact is a single content-addressed container:
   contributed project version carrying its canonical id, repo-relative path, TFM, per-project capability, and
   `path@git-blob-hash` **source/import/reference fingerprints**.
 - The **payload** is a compact ([migration 011](schema.md)) SQLite database holding exactly one *complete*
-  snapshot for the committed state.
-- The **content address** is `SHA-256(canonical manifest ++ payload)`. It is the **idempotency key**:
-  re-uploading the same bytes is a no-op.
+  snapshot for the committed state. Before packing, the capture path canonicalizes it
+  ([`ContributionPayloadCanonicalizer`](../src/Sextant.Service/Contributions/ContributionPayloadCanonicalizer.cs)):
+  wall-clock `_at` columns are zeroed, runtime `_ms` / `_bytes` measurements are zeroed, producer-local
+  `projects.disk_path` is cleared, `solutions.file_path` is made checkout-relative (keeping the relative
+  suffix the importer matches), `external_sources` is emitted in hash order, and the catalog is rewritten
+  with `VACUUM INTO` for a stable page layout with no WAL/freelist residue.
+- The **canonical digest** (`ContentAddress`) is
+  `SHA-256("SEXTANT-CONTRIBUTION-V2\0" ++ canonical semantic manifest ++ SHA-256-hex(canonical payload row set))`.
+  It is the **idempotency key** stored in `snapshot_contributions.content_hash`: re-uploading identical work
+  from a different machine, wall-clock time, or row insertion order is a duplicate no-op, while any semantic
+  change (commit, tenant, capability, working-tree flag, projects/fingerprints, or payload rows) changes it.
+  `WireHash` is the SHA-256 of the exact serialized artifact bytes, for byte-parity checks.
 
-The manifest is derived purely from the payload (its capability is read *from* what the payload recorded it
-built under, so **declared == built** by construction), and the only time-varying field is the creation
-timestamp — the derivation is otherwise deterministic for identical committed inputs.
+### Fields outside the canonical digest
+
+Producer provenance stays in the artifact for record-keeping, but is **excluded** from the canonical digest
+(and listed in `ContributionManifest.CanonicalContentBytes`):
+
+| Location | Excluded fields | Why |
+| --- | --- | --- |
+| Manifest | `CreatedAtUnixMs`, `Producer`, `ExecutionProvenance` | Wall-clock capture time and worker/CI identity |
+| Manifest | `CliVersion`, `RoslynVersion`, `MsBuildVersion`, `SdkVersion`, `Workloads`, `ToolchainFingerprint` | Producer environment provenance (OS/runtime descriptions vary across machines) |
+| Manifest | `Signature` | Attestation over the canonical manifest, not part of the content it attests |
+| Payload | Columns ending in `_at`, `_ms`, `_bytes` | Timestamps, timing/cost measurements, runtime file sizes |
+| Payload | `projects.disk_path`, `solutions.file_path` | Absolute producer checkout paths |
+| Payload | SQLite rowids, page layout, header counters, WAL/freelist state | Depends on page allocation and insertion order, not semantic content |
+
+Every field that governs validation, authorization, or assembly compatibility stays **inside** the digest:
+`Version`, `Tenant`, `RepositoryRemoteUrl`, `CommitSha`, `TreeSha`, `SchemaVersion`, `AnalyzerVersion`,
+`ConfigHash`, `CapabilityFingerprint`, `PayloadSnapshotIdentityHash`, `WorkingTreeDirty`, `Projects`
+(including per-project capability and source/import/reference fingerprints, sorted by canonical id), and
+`PayloadSections` (sorted by name).
+
+With the same provenance (clock and producer identity held fixed), two captures of identical inputs produce
+byte-identical `.sxc` files. When provenance differs, the bytes differ only in those documented fields while
+the canonical digest stays equal.
 
 ## Uploading & idempotency
 

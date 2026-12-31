@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Text;
 using Sextant.Core.Platform;
 
 namespace Sextant.Service.Contributions;
@@ -16,17 +17,31 @@ public sealed class ContributionTooLargeException(long sizeBytes, long limitByte
 public sealed class ContributionFormatException(string message) : Exception(message);
 
 /// <summary>
-/// The on-the-wire contribution artifact (Phase 16): a deterministic container of a
-/// <see cref="ContributionManifest"/> plus the compact semantic PAYLOAD (a portable Sextant catalog the
-/// client produced by indexing the exact commit). It is CONTENT-ADDRESSED — <see cref="ContentAddress"/> is
-/// a SHA-256 over the canonical manifest bytes concatenated with the payload bytes — so re-uploading the
-/// SAME artifact is a no-op (acceptance criterion 2, idempotent) and a tampered artifact fails hash
-/// verification. The framing is a fixed magic + length-prefixed manifest + raw payload, so it is stable and
-/// inspectable and does not depend on a non-deterministic archive format.
+/// The on-the-wire contribution artifact (Phase 16, deterministic format v2 — issue #507): a fixed
+/// framing of magic + length-prefixed <see cref="ContributionManifest"/> + the compact semantic PAYLOAD
+/// (a portable Sextant catalog the client produced by indexing the exact commit). There are no archive
+/// entry timestamps or random ids in the framing.
+/// <para>
+/// <see cref="ContentAddress"/> is the CANONICAL DIGEST: a SHA-256 over the domain tag, the manifest's
+/// <see cref="ContributionManifest.CanonicalContentBytes"/> (which excludes producer provenance: worker
+/// identity, creation time, CLI/SDK/toolchain versions, workloads, execution provenance, signature), and
+/// <see cref="ContributionPayloadCanonicalizer.ComputeDigest"/> (the payload's semantic row SET, ignoring
+/// SQLite page layout, rowids, wall-clock columns, and producer-local absolute paths). It is the
+/// idempotency key stored in <c>snapshot_contributions.content_hash</c>, so two producers capturing the
+/// same committed work with different clocks, machines, or row insertion order dedupe to ONE address while
+/// any semantic change (commit, tenant, capability, projects, fingerprints or payload rows) changes it.
+/// <see cref="WireHash"/> is the hash of the exact serialized bytes, for byte-parity checks.
+/// </para>
+/// <para>
+/// Version 1 artifacts (whose content address was over raw wire bytes) are still parsed and accepted;
+/// their canonical digest is derived the same way so they participate in canonical deduplication.
+/// </para>
 /// </summary>
 public sealed class ContributionArtifact
 {
     private static readonly byte[] Magic = "SEXTCTB1"u8.ToArray();
+
+    private static readonly byte[] CanonicalDigestDomain = "SEXTANT-CONTRIBUTION-V2\0"u8.ToArray();
 
     private readonly byte[] _manifestBytes;
     private readonly byte[] _payload;
@@ -36,7 +51,8 @@ public sealed class ContributionArtifact
         Manifest = manifest;
         _manifestBytes = manifestBytes;
         _payload = payload;
-        ContentAddress = ComputeContentAddress(manifestBytes, payload);
+        ContentAddress = ComputeContentAddress(manifest, payload);
+        WireHash = ComputeWireHash(manifestBytes, payload);
     }
 
     /// <summary>The parsed manifest.</summary>
@@ -45,8 +61,15 @@ public sealed class ContributionArtifact
     /// <summary>The compact semantic payload: a portable Sextant catalog (SQLite) bytes.</summary>
     public ReadOnlyMemory<byte> Payload => _payload;
 
-    /// <summary>The artifact's content address (SHA-256 hex over canonical manifest bytes ++ payload).</summary>
+    /// <summary>
+    /// The artifact's canonical digest (SHA-256 hex), excluding producer provenance and payload
+    /// layout/ordering. Stable for identical committed work across machines, clocks, and row insertion
+    /// orders; used as the service's content-addressed idempotency key.
+    /// </summary>
     public string ContentAddress { get; }
+
+    /// <summary>SHA-256 hex over the exact serialized artifact bytes (for byte-parity comparisons).</summary>
+    public string WireHash { get; }
 
     /// <summary>The total artifact size in bytes (manifest + payload).</summary>
     public long SizeBytes => _manifestBytes.Length + (long)_payload.Length;
@@ -126,11 +149,26 @@ public sealed class ContributionArtifact
         return ReadFrom(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), maxBytes);
     }
 
-    private static string ComputeContentAddress(byte[] manifestBytes, byte[] payload)
+    private static string ComputeContentAddress(ContributionManifest manifest, byte[] payload)
     {
-        using var sha = SHA256.Create();
-        sha.TransformBlock(manifestBytes, 0, manifestBytes.Length, null, 0);
-        sha.TransformFinalBlock(payload, 0, payload.Length);
-        return Convert.ToHexStringLower(sha.Hash!);
+        var canonicalManifest = manifest.CanonicalContentBytes();
+        var canonicalPayloadHash = Encoding.UTF8.GetBytes(ContributionPayloadCanonicalizer.ComputeDigest(payload));
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        sha.AppendData(CanonicalDigestDomain);
+        sha.AppendData(canonicalManifest);
+        sha.AppendData(canonicalPayloadHash);
+        return Convert.ToHexStringLower(sha.GetHashAndReset());
+    }
+
+    private static string ComputeWireHash(byte[] manifestBytes, byte[] payload)
+    {
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        sha.AppendData(Magic);
+        Span<byte> len = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(len, manifestBytes.Length);
+        sha.AppendData(len);
+        sha.AppendData(manifestBytes);
+        sha.AppendData(payload);
+        return Convert.ToHexStringLower(sha.GetHashAndReset());
     }
 }

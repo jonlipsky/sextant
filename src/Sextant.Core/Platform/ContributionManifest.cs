@@ -71,8 +71,11 @@ public sealed record ContributionPayloadSection
 /// </summary>
 public sealed record ContributionManifest
 {
-    /// <summary>Manifest format version.</summary>
-    public string Version { get; init; } = "1";
+    /// <summary>
+    /// Manifest format version. Version 2 (issue #507) introduces a canonical content digest that excludes
+    /// producer provenance (see <see cref="CanonicalContentBytes"/>); version 1 artifacts remain accepted.
+    /// </summary>
+    public string Version { get; init; } = "2";
 
     /// <summary>The ProcessStack/GitHub tenant identity the contributor authenticated under.</summary>
     public required string Tenant { get; init; }
@@ -181,15 +184,101 @@ public sealed record ContributionManifest
     };
 
     /// <summary>
-    /// The deterministic canonical bytes of this manifest (UTF-8 JSON in declared property order). Two
-    /// logically-equal manifests serialize identically, so an artifact's content address is stable and a
-    /// re-upload dedupes (acceptance criterion 2).
+    /// The deterministic canonical bytes of this manifest on the wire (UTF-8 JSON in declared property
+    /// order, including provenance). Used for the artifact framing; it is NOT the canonical digest input
+    /// because it carries producer identity and creation time.
     /// </summary>
     public byte[] CanonicalBytes() => JsonSerializer.SerializeToUtf8Bytes(this, CanonicalJson);
 
-    /// <summary>A stable SHA-256 (hex) over the canonical manifest bytes.</summary>
+    /// <summary>
+    /// The canonical SEMANTIC content of this manifest (UTF-8 JSON in a fixed property order), used as
+    /// part of the artifact's canonical digest (issue #507). Collections whose order has no semantic
+    /// meaning are sorted ordinally. The following producer-provenance / attestation fields are EXCLUDED
+    /// because they legitimately differ between producers of identical work:
+    /// <see cref="CliVersion"/>, <see cref="RoslynVersion"/>, <see cref="MsBuildVersion"/>,
+    /// <see cref="SdkVersion"/>, <see cref="Workloads"/>, <see cref="ToolchainFingerprint"/>,
+    /// <see cref="Producer"/>, <see cref="ExecutionProvenance"/>, <see cref="CreatedAtUnixMs"/>, and
+    /// <see cref="Signature"/>. Every field that governs validation, authorization, or assembly
+    /// compatibility (tenant, repository, commit/tree, schema/analyzer/config versions, capability,
+    /// working-tree cleanliness, projects and their fingerprints, and payload sections) is INCLUDED.
+    /// </summary>
+    public byte[] CanonicalContentBytes() =>
+        JsonSerializer.SerializeToUtf8Bytes(CanonicalContent.From(this), CanonicalJson);
+
+    /// <summary>A stable SHA-256 (hex) over <see cref="CanonicalContentBytes"/> (provenance excluded).</summary>
     [JsonIgnore]
-    public string ManifestHash => Convert.ToHexStringLower(SHA256.HashData(CanonicalBytes()));
+    public string ManifestHash => Convert.ToHexStringLower(SHA256.HashData(CanonicalContentBytes()));
+
+    // A dedicated wire-shape DTO fixes both the included fields and their order independently of the
+    // manifest's own property declarations, so adding a provenance property to ContributionManifest can
+    // never silently change the canonical digest.
+    private sealed record CanonicalContent(
+        string Version,
+        string Tenant,
+        string RepositoryRemoteUrl,
+        string CommitSha,
+        string? TreeSha,
+        int SchemaVersion,
+        string AnalyzerVersion,
+        string? ConfigHash,
+        string CapabilityFingerprint,
+        string PayloadSnapshotIdentityHash,
+        bool WorkingTreeDirty,
+        IReadOnlyList<CanonicalProject> Projects,
+        IReadOnlyList<ContributionPayloadSection> PayloadSections)
+    {
+        public static CanonicalContent From(ContributionManifest m) => new(
+            m.Version,
+            m.Tenant,
+            m.RepositoryRemoteUrl,
+            m.CommitSha,
+            m.TreeSha,
+            m.SchemaVersion,
+            m.AnalyzerVersion,
+            m.ConfigHash,
+            m.CapabilityFingerprint,
+            m.PayloadSnapshotIdentityHash,
+            m.WorkingTreeDirty,
+            (m.Projects ?? [])
+                .Select(CanonicalProject.From)
+                .OrderBy(p => p.CanonicalId, StringComparer.Ordinal)
+                .ThenBy(p => p.RepoRelativePath, StringComparer.Ordinal)
+                .ThenBy(p => p.TargetFramework, StringComparer.Ordinal)
+                .ToArray(),
+            (m.PayloadSections ?? [])
+                .OrderBy(s => s.Name, StringComparer.Ordinal)
+                .ThenBy(s => s.Count)
+                .ThenBy(s => s.ContentHash, StringComparer.Ordinal)
+                .ToArray());
+    }
+
+    private sealed record CanonicalProject(
+        string CanonicalId,
+        string RepoRelativePath,
+        string? TargetFramework,
+        string CapabilityFingerprint,
+        string Completeness,
+        IReadOnlyList<string> SourceFingerprints,
+        IReadOnlyList<string> ImportFingerprints,
+        IReadOnlyList<string> ReferenceFingerprints,
+        IReadOnlyList<string> ReferencedProjectVersionKeys,
+        IReadOnlyList<string> WorkspaceDiagnostics)
+    {
+        public static CanonicalProject From(ContributionProjectEntry p) => new(
+            p.CanonicalId,
+            p.RepoRelativePath,
+            p.TargetFramework,
+            p.CapabilityFingerprint,
+            p.Completeness,
+            Sorted(p.SourceFingerprints),
+            Sorted(p.ImportFingerprints),
+            Sorted(p.ReferenceFingerprints),
+            Sorted(p.ReferencedProjectVersionKeys),
+            Sorted(p.WorkspaceDiagnostics));
+
+        private static string[] Sorted(IReadOnlyList<string>? values) =>
+            (values ?? []).OrderBy(v => v, StringComparer.Ordinal).ToArray();
+    }
 
     /// <summary>Parses a manifest from its canonical UTF-8 JSON bytes.</summary>
     public static ContributionManifest FromBytes(ReadOnlySpan<byte> bytes)
@@ -208,10 +297,12 @@ public sealed record ContributionManifest
     // rejection instead (acceptance criterion 3: rejected with a structured reason, never a server fault).
     private void ValidateShape()
     {
-        // Only the v1 wire format is understood. An unknown (future or attacker-chosen) version must NOT be
-        // silently interpreted with v1 semantics, so pin the exact supported version at the parse boundary.
-        if (!string.Equals(Version, "1", StringComparison.Ordinal))
-            throw Malformed($"version '{Version}' (only contribution manifest version '1' is supported)");
+        // Only the v1 and v2 wire formats are understood. v1 artifacts produced before the canonical
+        // digest (issue #507) stay accepted; an unknown (future or attacker-chosen) version must NOT be
+        // silently interpreted with v1/v2 semantics, so pin the supported versions at the parse boundary.
+        if (!string.Equals(Version, "1", StringComparison.Ordinal) &&
+            !string.Equals(Version, "2", StringComparison.Ordinal))
+            throw Malformed($"version '{Version}' (only contribution manifest versions '1' and '2' are supported)");
         if (Workloads is null) throw Malformed("workloads");
         if (Projects is null) throw Malformed("projects");
         if (PayloadSections is null) throw Malformed("payload_sections");
