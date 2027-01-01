@@ -92,7 +92,8 @@ public sealed partial class SnapshotService
                 var waitedFrom = _timeProvider.GetUtcNow();
                 if (upload != null)
                     Console.Error.WriteLine($"External attempt {attempt.Id} uploaded {upload.Artifact.SizeBytes} bytes; waiting for the writer.");
-                await _writeGate.ResumeAsync(turn, priority: upload != null).ConfigureAwait(false);
+                await _writeGate.ResumeAsync(turn, publishRepository: upload == null ? null : attempt.Repository)
+                    .ConfigureAwait(false);
                 if (upload != null)
                     Console.Error.WriteLine($"External attempt {attempt.Id} resumed the writer after " +
                         $"{(long)(_timeProvider.GetUtcNow() - waitedFrom).TotalSeconds} s; publishing.");

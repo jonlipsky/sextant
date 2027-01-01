@@ -61,6 +61,13 @@ public sealed class IndexOrchestrator
     /// </summary>
     public SourceTextStore? SourceTexts { get; init; }
 
+    /// <summary>
+    /// The service can lend its single writer while the local run does no catalog work. Only the
+    /// sequential consumer opens these scopes, outside transactions and with no live readers.
+    /// Disposal waits for any publish before the next catalog access, including on unwind.
+    /// </summary>
+    public Func<IAsyncDisposable>? LendWriter { get; init; }
+
     /// <summary>One non-generated document paired with its project's compilation, the unit of parallel
     /// per-document extraction. The semantic model is built inside the worker so each model is used on
     /// a single thread; the compilation is immutable and safely shared.</summary>
@@ -212,6 +219,14 @@ public sealed class IndexOrchestrator
             _profile.ConfigurationHash, _profile.Profile, (long)_profile.Features);
         using var session = _db.BeginWriteSession(
             detail: snapshotContext is null ? null : $"repository={snapshotContext.RepositoryRemoteUrl} branch={snapshotContext.BranchName} commit={snapshotContext.CommitSha}");
+        // A checkpoint without a long computation still admits an already queued publish. Never
+        // interrupt an open batch, including the final transaction that selects the snapshot.
+        ValueTask YieldBetweenBatches() => !session.IsOpen && LendWriter != null
+            ? LendWriter().DisposeAsync() : ValueTask.CompletedTask;
+        // The session is a raw BEGIN on the shared connection: a publish that borrowed the writer while it
+        // is open would write inside this run's transaction. Lend only while no batch is open.
+        IAsyncDisposable? LendIfIdle() => !session.IsOpen ? LendWriter?.Invoke() : null;
+
         using var symbolInsert = symbolStore.CreateInsertCommand();
         using var referenceInsert = referenceStore.CreateInsertCommand();
         using var relationshipInsert = relationshipStore.CreateInsertCommand();
@@ -229,6 +244,7 @@ public sealed class IndexOrchestrator
         var repoRoot = ResolveRepoRoot(solution, snapshotContext);
         if (repoRoot != null)
         {
+            await using var publish = LendIfIdle();
             submodules = string.IsNullOrEmpty(snapshotContext?.CheckoutDir)
                 ? await SubmoduleDiscoverer(repoRoot)
                 : await CheckoutSubmoduleDiscovery.DiscoverVerifiedAsync(_discoverSubmodules, repoRoot, cancellationToken);
@@ -296,8 +312,10 @@ public sealed class IndexOrchestrator
             && effectiveCtx is { Coverage: { UnattributedLoadFailures: 0 }, RebuildGeneration: null }
             && Environment.GetEnvironmentVariable("SEXTANT_SERVICE_PROJECT_REUSE")?.ToLowerInvariant() is not ("false" or "0" or "off");
         var projectInputs = reuseEnabled ? new ProjectInputs(_profile.ConfigurationHash, effectiveCtx!, submodules, repoRoot) : null;
-        var reuse = new ProjectReuse(conn, projectInputs == null ? [] : await projectInputs.ComputeAsync(solution, cancellationToken),
-            projectInputs?.Failures, effectiveCtx?.CheckoutDir ?? repoRoot);
+        Dictionary<ProjectId, string> inputs;
+        await using (LendIfIdle())
+            inputs = projectInputs == null ? [] : await projectInputs.ComputeAsync(solution, cancellationToken);
+        var reuse = new ProjectReuse(conn, inputs, projectInputs?.Failures, effectiveCtx?.CheckoutDir ?? repoRoot);
 
         // Everything from here to the end of registration writes (snapshot/project rows). The batch is released before
         // the first compilation.
@@ -778,7 +796,9 @@ public sealed class IndexOrchestrator
         // can then actually free the previous one (issue #388).
         async Task ExtractSymbolsOfProjectAsync(Project listedProject)
         {
-            var project = (await symbolWindows.OfAsync(listedProject.Id, cancellationToken)).Project ?? listedProject;
+            Project project;
+            await using (LendIfIdle())
+                project = (await symbolWindows.OfAsync(listedProject.Id, cancellationToken)).Project ?? listedProject;
             symbolWindows.ReleaseBefore(symbolWindows.WindowOf(project.Id));
             symbolWindows.Reached(symbolWindows.WindowOf(project.Id));
             var projectId = projectRoslynToId[project.Id];
@@ -826,14 +846,20 @@ public sealed class IndexOrchestrator
             var projectWatch = Stopwatch.StartNew();
             Compilation? timedCompilation = null;
             long walkStartedMs = 0, walkEndedMs = 0;
-            if (metrics != null) walkStartedMs = prefetch.NowMs;
-            timedCompilation = await symbolWindows.CompileAsync(project.Id, cancellationToken);
-            if (metrics != null) walkEndedMs = prefetch.NowMs;
-            var compileMs = projectWatch.ElapsedMilliseconds;
+            List<Sextant.Core.SymbolInfo> symbols;
+            bool compilationAvailable;
+            long compileMs;
+            await using (LendIfIdle())
+            {
+                if (metrics != null) walkStartedMs = prefetch.NowMs;
+                timedCompilation = await symbolWindows.CompileAsync(project.Id, cancellationToken);
+                if (metrics != null) walkEndedMs = prefetch.NowMs;
+                compileMs = projectWatch.ElapsedMilliseconds;
 
-            var (symbols, compilationAvailable) = await SymbolExtractor.ExtractFromProjectWithStatusAsync(
-                project, projectId, includeDocComments: _profile.Has(IndexFeature.DocumentationSearch),
-                maxParallelism: _parallelism.MaxParallelism, cancellationToken: cancellationToken);
+                (symbols, compilationAvailable) = await SymbolExtractor.ExtractFromProjectWithStatusAsync(
+                    project, projectId, includeDocComments: _profile.Has(IndexFeature.DocumentationSearch),
+                    maxParallelism: _parallelism.MaxParallelism, cancellationToken: cancellationToken);
+            }
             var analyzedAt = projectWatch.ElapsedMilliseconds;
             if (!compilationAvailable)
             {
@@ -1200,7 +1226,8 @@ public sealed class IndexOrchestrator
             }
 
             await ParallelExtractionPipeline.RunAsync(
-                projectDescriptors, ExtractOne, PersistProject, _parallelism, cancellationToken);
+                projectDescriptors, ExtractOne, PersistProject, _parallelism, cancellationToken,
+                LendWriter == null ? null : () => LendIfIdle()!);
             occurrenceWindows.ReleaseAll();
             skeletons = null;
         }
@@ -1232,7 +1259,9 @@ public sealed class IndexOrchestrator
                 ProjectIndex = projectIndex,
                 ProjectCount = totalProjects
             });
-            var compilation = await project.GetCompilationAsync(cancellationToken);
+            Compilation? compilation;
+            await using (LendIfIdle())
+                compilation = await project.GetCompilationAsync(cancellationToken);
             if (compilation == null) continue;
 
             long? relProjectId = projectRoslynToId.TryGetValue(project.Id, out var relPid)
@@ -1292,7 +1321,9 @@ public sealed class IndexOrchestrator
                 ProjectIndex = projectIndex,
                 ProjectCount = totalProjects
             });
-            var compilation = await project.GetCompilationAsync(cancellationToken);
+            Compilation? compilation;
+            await using (LendIfIdle())
+                compilation = await project.GetCompilationAsync(cancellationToken);
             if (compilation == null) continue;
 
             long? refProjectId = projectRoslynToId.TryGetValue(project.Id, out var refPid)
@@ -1417,6 +1448,7 @@ public sealed class IndexOrchestrator
 
                 // Parsing writes nothing, so a stretch of comment-free documents must not keep the write lock open.
                 session.ReleaseIfHeldTooLong();
+                await YieldBetweenBatches();
                 var syntaxTree = await CommentExtractor.ParseUncachedAsync(document, cancellationToken);
                 if (syntaxTree == null)
                     continue;
@@ -1434,6 +1466,7 @@ public sealed class IndexOrchestrator
 
             _log?.Invoke($"  {project.Name}: comments extracted");
             session.Release();
+            await YieldBetweenBatches();
         }
         }
 
@@ -1457,7 +1490,9 @@ public sealed class IndexOrchestrator
                 ProjectIndex = projectIndex,
                 ProjectCount = totalProjects
             });
-            var compilation = await project.GetCompilationAsync(cancellationToken);
+            Compilation? compilation;
+            await using (LendIfIdle())
+                compilation = await project.GetCompilationAsync(cancellationToken);
             if (compilation == null) continue;
 
             long? callProjectId = projectRoslynToId.TryGetValue(project.Id, out var callPid)
@@ -1612,6 +1647,7 @@ public sealed class IndexOrchestrator
             }
 
             session.Release();
+            await YieldBetweenBatches();
         }
 
         // Phase 7: Capture API surface snapshots for projects with inbound dependencies
@@ -1676,6 +1712,8 @@ public sealed class IndexOrchestrator
         }
         // The pinned-state re-verification below runs git; it must not hold the write lock.
         session.Release();
+        await YieldBetweenBatches();
+        ThrowIfCancelled();
 
         FinishPhase();
 

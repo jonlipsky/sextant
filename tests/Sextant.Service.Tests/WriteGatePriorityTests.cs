@@ -63,6 +63,93 @@ public class WriteGatePriorityTests
     }
 
     [TestMethod]
+    public async Task UploadBorrowsAtCheckpointWithoutEndingRefreshOrSpendingAnotherStreakSlot()
+    {
+        var gate = new WriteGate(expeditedStreakLimit: 2);
+        var upload = gate.WaitAsync();
+        await upload;
+        gate.Release();
+        var refresh = gate.WaitAsync(refresh: true, defaultRepository: "local");
+        await refresh;
+        gate.RecordProduction(refresh, 42);
+        var released = gate.CurrentHoldReleased;
+        var normal = gate.WaitAsync();
+        var next = gate.WaitAsync(expedited: true);
+        var last = gate.WaitAsync(expedited: true);
+        var maintenance = gate.WaitAsync(priority: true);
+        var publish = gate.ResumeAsync(upload, publishRepository: "other");
+        Assert.IsFalse(publish.IsCompleted);
+
+        var window = gate.AllowExternalPublish(refresh, "local", () => { });
+        await publish.WaitAsync(Settle);
+        Assert.IsTrue(gate.Owns(upload));
+        Assert.IsFalse(gate.Owns(refresh));
+        Assert.IsFalse(gate.Produced(upload));
+        Assert.IsFalse(maintenance.IsCompleted);
+        var close = window.DisposeAsync().AsTask();
+        Assert.IsFalse(close.IsCompleted);
+        gate.Release();
+        await close.WaitAsync(Settle);
+        Assert.IsTrue(gate.Owns(refresh));
+        Assert.IsTrue(gate.Produced(refresh));
+        Assert.IsFalse(released.IsCompleted);
+        gate.Release();
+
+        await maintenance.WaitAsync(Settle);
+        gate.Release();
+        await next.WaitAsync(Settle);
+        gate.Release();
+        await normal.WaitAsync(Settle);
+        gate.Release();
+        await last.WaitAsync(Settle);
+        gate.Release();
+        Assert.AreEqual(1, gate.CurrentCount);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ClosingWindowOnCancellationWaitsForUploadAndRechecksLease(bool lost)
+    {
+        var gate = new WriteGate();
+        var upload = gate.WaitAsync();
+        await upload;
+        gate.Release();
+        var sameRepo = gate.WaitAsync();
+        await sameRepo;
+        gate.Release();
+        var local = gate.WaitAsync();
+        await local;
+        var same = gate.ResumeAsync(sameRepo, publishRepository: "local");
+        var window = gate.AllowExternalPublish(local, "local", () =>
+        {
+            if (lost) throw new InvalidOperationException("lease lost");
+        });
+        await gate.ResumeAsync(upload, publishRepository: "other").WaitAsync(Settle);
+        Assert.IsFalse(same.IsCompleted);
+        async Task CancelLocal()
+        {
+            await using (window)
+                throw new OperationCanceledException();
+        }
+        var cancelled = CancelLocal();
+        Assert.IsFalse(cancelled.IsCompleted);
+        gate.Release();
+        if (lost)
+        {
+            var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => cancelled.WaitAsync(Settle));
+            Assert.AreEqual("lease lost", error.Message);
+        }
+        else
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => cancelled.WaitAsync(Settle));
+        Assert.IsTrue(gate.Owns(local));
+        gate.Release();
+        await same.WaitAsync(Settle);
+        gate.Release();
+        Assert.AreEqual(1, gate.CurrentCount);
+    }
+
+    [TestMethod]
     public async Task Gate_ProductionsKeepFifoOrderAmongThemselves()
     {
         var gate = new WriteGate();

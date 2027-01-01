@@ -179,6 +179,10 @@ public sealed record EnsureSnapshotRequest
     [JsonIgnore]
     internal bool IsFinalProvisioningAttempt { get; init; }
 
+    // Set only on the in-process worker request. Dispose before touching the catalog again.
+    [JsonIgnore]
+    internal Func<IAsyncDisposable>? AllowExternalPublish { get; init; }
+
     /// <summary>
     /// Set by the host — never bound from the wire — for a caller that may not pick the repository's default
     /// branch (a verified <c>act=user</c> caller; issue #199). Such an ensure gets the issue #104 first-branch

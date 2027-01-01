@@ -204,6 +204,133 @@ public class ExternalLaneTests
         Assert.IsFalse(Directory.EnumerateDirectories(_options.Volumes.ScratchRoot, "contrib-*").Any());
     }
 
+    private sealed class HeldWindow(IAsyncDisposable window, Task resume) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            try { await resume; }
+            finally { await window.DisposeAsync(); }
+        }
+    }
+
+    [TestMethod]
+    public async Task UploadPublishesWhileAnotherRepositoryIsStillIndexing()
+    {
+        if (!MSBuildLocator.IsRegistered) MSBuildLocator.RegisterDefaults();
+        const string localRepo = "https://github.com/other/local";
+        var localRoot = Path.Combine(_options.Volumes.CheckoutRoot, ServicePaths.RepoDirectoryName(localRepo));
+        Run("git", "clone", "--local", _root, localRoot);
+        Run("git", "-C", localRoot, "remote", "set-url", "origin", localRepo);
+        Run("dotnet", "restore", Path.Combine(localRoot, "Both.slnx"));
+        Run("dotnet", "restore", "Both.slnx");
+        var config = new SextantConfiguration();
+        var options = _options with { DefaultConfigHash = IndexProfileDescriptor.FromConfiguration(config).ConfigurationHash };
+        using var db = new IndexDatabase(options.CatalogDbPath);
+        var indexer = new LocalIndexerSnapshotWorker(db, config,
+            new PersistentVolumeCheckoutProvider(new ServicePaths(options.Volumes)));
+        var staging = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = new FakeSnapshotWorker(db)
+        {
+            AsyncBehavior = (self, request, ct) =>
+            {
+                var hash = request.ToIdentity(options.DefaultConfigHash).Hash;
+                // Hold the first real indexer checkpoint AFTER registration committed pending rows.
+                IAsyncDisposable Checkpoint()
+                {
+                    var pending = !staging.Task.IsCompleted &&
+                        new SnapshotStore(db.GetConnection()).GetByIdentityHash(hash)?.Status == SnapshotStatus.Pending;
+                    var window = request.AllowExternalPublish!();
+                    if (!pending) return window;
+                    staging.SetResult();
+                    return new HeldWindow(window, resume.Task.WaitAsync(ct));
+                }
+                return indexer.ProduceAsync(request with { AllowExternalPublish = Checkpoint }, hash,
+                    Directory.CreateDirectory(Path.Combine(options.Volumes.ScratchRoot, "local")).FullName, ct);
+            }
+        };
+        using var service = SnapshotService.Start(options, worker, db);
+        service.EnableWriterTurnGuardForTesting();
+        var job = service.EnsureSnapshotAsync(_request);
+        var claim = await Claim(service);
+        var artifact = await ContributionCapture.CaptureAsync(new ContributionCaptureRequest
+        {
+            Plan = claim.Plan, CheckoutRoot = _root, SolutionPath = Path.Combine(_root, claim.Plan.Solutions[0]),
+            RepositoryRemoteUrl = Repo, CommitSha = claim.Plan.Commit, TreeSha = claim.Plan.Tree, BranchName = "main",
+            Provenance = new() { Tenant = Repo, Producer = "test" }
+        }, config);
+        var localRequest = _request with { RepositoryRemoteUrl = localRepo };
+        var local = service.EnsureSnapshotAsync(localRequest);
+        var limit = TimeSpan.FromSeconds(30);
+        try
+        {
+            await staging.Task.WaitAsync(limit);
+            Assert.AreEqual(200, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
+                new MemoryStream(artifact.ToArray()), null, default).WaitAsync(limit));
+            var published = await job.WaitAsync(limit);
+            Assert.AreEqual("complete", published.Status, published.Reason);
+            Assert.AreEqual(claim.AttemptId, service.GetStatus(published.JobId)!.Timings!.External!.AttemptId);
+            Assert.IsFalse(local.IsCompleted);
+            var running = service.GetStatusByIdentity(localRequest.ToIdentity(options.DefaultConfigHash).Hash)!.Job;
+            Assert.AreEqual(SnapshotJobStatus.Running, running.Status);
+            Assert.IsNull(running.SnapshotId);
+        }
+        finally { resume.TrySetResult(); }
+
+        var indexed = await local.WaitAsync(limit);
+        Assert.AreEqual("complete", indexed.Status, indexed.Reason);
+        Assert.AreNotEqual((await job).SnapshotId, indexed.SnapshotId);
+        Assert.AreEqual(1, worker.Calls);
+        Assert.AreEqual(0, service.WriterTraceViolationsForTesting);
+    }
+
+    [TestMethod]
+    public async Task RejectedBorrowedUploadReturnsWriterBeforeLocalFallback()
+    {
+        using var db = new IndexDatabase(_options.CatalogDbPath);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var published = false;
+        var worker = new FakeSnapshotWorker(db)
+        {
+            AsyncBehavior = async (self, request, ct) =>
+            {
+                if (request.RepositoryRemoteUrl != Repo)
+                {
+                    await using (request.AllowExternalPublish!())
+                    {
+                        started.SetResult();
+                        await self.Gate.Task.WaitAsync(ct);
+                    }
+                }
+                else
+                    Assert.IsTrue(published, "Fallback started before the original worker published.");
+                var id = ServiceTestFixtures.PublishComplete(db, request);
+                published = true;
+                return SnapshotWorkResult.Complete(id);
+            }
+        };
+        using var service = SnapshotService.Start(_options, worker, db);
+        service.EnableWriterTurnGuardForTesting();
+        var job = service.EnsureSnapshotAsync(_request);
+        var claim = await Claim(service);
+        var other = service.EnsureSnapshotAsync(ServiceTestFixtures.Request());
+        var limit = TimeSpan.FromSeconds(10);
+        try
+        {
+            await started.Task.WaitAsync(limit);
+            var wrong = ContributionTestFixtures.BuildArtifact(Repo, new string('a', 40), "linux",
+                [new PayloadProjectSpec("One/One.csproj", "net10.0")]);
+            Assert.AreEqual(422, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
+                new MemoryStream(wrong.ToArray()), null, default).WaitAsync(limit));
+            Assert.AreEqual(1, worker.Calls);
+        }
+        finally { worker.Gate.TrySetResult(); }
+        Assert.AreEqual("complete", (await other.WaitAsync(limit)).Status);
+        Assert.AreEqual("complete", (await job.WaitAsync(limit)).Status);
+        Assert.AreEqual(2, worker.Calls);
+        Assert.AreEqual(0, service.WriterTraceViolationsForTesting);
+    }
+
     [TestMethod]
     public async Task MismatchedContributionFallsBack()
     {

@@ -53,12 +53,14 @@ public static class ParallelExtractionPipeline
     /// <param name="persist">Persists one project's contributions on the single consumer thread, in
     /// project order. The only stage permitted to touch the SQLite writer. Receives the linked token
     /// and should honour it so a large project's persist loop tears down promptly on cancellation.</param>
+    /// <param name="whileWaiting">Optional scope for lending the writer while waiting for the next project.</param>
     public static async Task RunAsync<TDoc>(
         IReadOnlyList<Func<CancellationToken, Task<ProjectExtraction<TDoc>>>> projects,
         Func<TDoc, CancellationToken, DocumentContributionSet> extractDocument,
         Func<ProjectContributions, CancellationToken, Task> persist,
         ExtractionParallelismOptions options,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<IAsyncDisposable>? whileWaiting = null)
     {
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var token = linkedCts.Token;
@@ -77,8 +79,13 @@ public static class ParallelExtractionPipeline
         try
         {
             // Drain in enqueue order (== project order) and persist on this single thread.
-            await foreach (var contributions in channel.Reader.ReadAllAsync(token).ConfigureAwait(false))
-                await persist(contributions, token).ConfigureAwait(false);
+            await using var reader = channel.Reader.ReadAllAsync(token).GetAsyncEnumerator();
+            while (true)
+            {
+                await using (whileWaiting?.Invoke())
+                    if (!await reader.MoveNextAsync().ConfigureAwait(false)) break;
+                await persist(reader.Current, token).ConfigureAwait(false);
+            }
         }
         catch
         {
