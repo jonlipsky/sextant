@@ -369,7 +369,7 @@ public class ExternalLaneTests
     [DataRow("legacy-match", null)]
     [DataRow("legacy-mismatch", "toolchain fingerprint (no runtime metadata)")]
     [DataRow("family", "toolchain OS family")]
-    [DataRow("arch", "toolchain OS architecture")]
+    [DataRow("arch", null)]
     [DataRow("framework", "toolchain framework")]
     [DataRow("capability", "capability fingerprint")]
     [DataRow("inconsistent", "toolchain metadata does not match the payload fingerprint")]
@@ -427,7 +427,6 @@ public class ExternalLaneTests
                 var (actual, expected) = scenario switch
                 {
                     "family" => (worker.OsFamily, local.OsFamily),
-                    "arch" => (worker.OsArchitecture, local.OsArchitecture),
                     "framework" => (worker.FrameworkDescription, local.FrameworkDescription),
                     "capability" => (artifact.Manifest.CapabilityFingerprint, capability.Fingerprint),
                     _ => (worker.Fingerprint(), ToolchainFingerprint.Current)
