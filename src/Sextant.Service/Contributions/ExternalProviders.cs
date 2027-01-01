@@ -148,9 +148,35 @@ internal sealed record ExternalProviderInput(ExternalProvider Pin, SnapshotRow S
                 return Mismatch("toolchain fingerprint (unknown OS)", fingerprint, service.ToolchainFingerprint);
         }
 
-        return service.CapabilityFingerprint is { } capability && Source.CapabilityFingerprint != capability
-            ? Mismatch("capability fingerprint", Source.CapabilityFingerprint, capability)
-            : null;
+        var advertised = manifest.ProviderCapability;
+        if (advertised != null && (advertised.Fingerprint != Source.CapabilityFingerprint ||
+            manifest.CapabilityFingerprint != Source.CapabilityFingerprint))
+            return "new provider capability metadata does not match the payload fingerprint";
+
+        if (service.CapabilityFingerprint is not { } expected || Source.CapabilityFingerprint == expected)
+            return null;
+
+        // Only relax an architecture difference when we can reconstruct both full identities.
+        // Older captures and non-default service fingerprints have no comparable inputs.
+        var localCapability = WorkerCapability.LocalDefault;
+        if (advertised == null || localCapability.Fingerprint != expected)
+            return Mismatch("capability fingerprint", Source.CapabilityFingerprint, expected);
+        if ((advertised with { Architecture = localCapability.Architecture }).Fingerprint == expected)
+            return null;
+
+        return Mismatch($"capability fingerprint ({DifferingComponent(advertised, localCapability)})",
+            Source.CapabilityFingerprint, expected);
+    }
+
+    private static string DifferingComponent(WorkerCapability worker, WorkerCapability service)
+    {
+        if (worker.OperatingSystem != service.OperatingSystem) return "OS";
+        if (!worker.SdkFeatureBands.SequenceEqual(service.SdkFeatureBands)) return "SDK feature bands";
+        if (!worker.InstalledWorkloads.SequenceEqual(service.InstalledWorkloads)) return "workloads";
+        if (!worker.ReferencePacks.SequenceEqual(service.ReferencePacks)) return "reference packs";
+        if (!worker.TargetPlatforms.SequenceEqual(service.TargetPlatforms)) return "target platforms";
+        if (!worker.CustomToolLabels.SequenceEqual(service.CustomToolLabels)) return "custom tool labels";
+        return "other capability inputs";
     }
 
     internal ProviderTarget Stage(SnapshotStore snapshots, SnapshotIdentity identity, long run, long now)

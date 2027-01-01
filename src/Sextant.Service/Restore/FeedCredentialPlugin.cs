@@ -32,6 +32,18 @@ public static class FeedCredentialPlugin
 
     private const string ProtocolVersion = "2.0.0";
 
+    /// <summary>Only these entry assemblies handle <c>-Plugin</c> when NuGet starts them with dotnet.</summary>
+    public static string ResolvePath(string? entryAssemblyPath, string setting)
+    {
+        var name = Path.GetFileName(entryAssemblyPath);
+        if (string.IsNullOrEmpty(entryAssemblyPath)
+            || !(string.Equals(name, "Sextant.Cli.dll", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(name, "Sextant.Service.Host.dll", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException(
+                $"{setting} is set, but only Sextant.Cli and Sextant.Service.Host serve the restore credential provider plugin.");
+        return entryAssemblyPath;
+    }
+
     /// <summary>True when <paramref name="args"/> is NuGet starting a plugin.</summary>
     public static bool IsPluginInvocation(IReadOnlyList<string> args)
         => args.Count > 0 && args[0].Equals(PluginArgument, StringComparison.OrdinalIgnoreCase);

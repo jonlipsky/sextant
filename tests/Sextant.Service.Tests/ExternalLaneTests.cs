@@ -371,7 +371,11 @@ public class ExternalLaneTests
     [DataRow("family", "toolchain OS family")]
     [DataRow("arch", null)]
     [DataRow("framework", "toolchain framework")]
-    [DataRow("capability", "capability fingerprint")]
+    [DataRow("capability-arch", null)]
+    [DataRow("legacy-capability-arch", "capability fingerprint")]
+    [DataRow("capability-workloads", "capability fingerprint (workloads)")]
+    [DataRow("capability-sdk", "capability fingerprint (SDK feature bands)")]
+    [DataRow("capability-inconsistent", "capability metadata does not match the payload fingerprint")]
     [DataRow("inconsistent", "toolchain metadata does not match the payload fingerprint")]
     public async Task FreshProviderRequiresCompatibleRuntimeAndCapability(string scenario, string? rejection)
     {
@@ -379,6 +383,14 @@ public class ExternalLaneTests
         AddProvider();
         var config = new SextantConfiguration();
         var capability = WorkerCapability.LocalDefault;
+        var otherArch = capability with { Architecture = capability.Architecture == "x64" ? "arm64" : "x64" };
+        var captured = scenario switch
+        {
+            "arch" or "capability-arch" or "legacy-capability-arch" => otherArch,
+            "capability-workloads" => otherArch with { InstalledWorkloads = ["macos"] },
+            "capability-sdk" => capability with { SdkFeatureBands = ["8.0.400"] },
+            _ => capability
+        };
         var options = _options with
         {
             DefaultConfigHash = IndexProfileDescriptor.FromConfiguration(config).ConfigurationHash,
@@ -395,18 +407,26 @@ public class ExternalLaneTests
         {
             Plan = plan, CheckoutRoot = _root, SolutionPath = Path.Combine(_root, plan.Solutions[0]),
             RepositoryRemoteUrl = Repo, CommitSha = plan.Commit, TreeSha = plan.Tree, BranchName = "main",
-            Capability = scenario == "capability" ? capability with { InstalledWorkloads = ["macos"] } : capability,
+            Capability = captured,
             Provenance = new() { Tenant = Repo, Producer = "test" }
         }, config);
         var local = ToolchainRuntime.Current;
         Assert.AreEqual(local, artifact.Manifest.ProviderRuntime);
+        Assert.AreEqual(captured.Fingerprint, artifact.Manifest.ProviderCapability?.Fingerprint);
+        if (scenario is "legacy-match" or "legacy-mismatch" or "legacy-capability-arch" or "capability-inconsistent")
+        {
+            artifact = ContributionArtifact.Create(artifact.Manifest with
+            {
+                ProviderCapability = scenario == "capability-inconsistent" ? otherArch : null
+            }, artifact.Payload.ToArray());
+        }
         var worker = scenario switch
         {
             "family" => local with { OsFamily = local.OsFamily == "linux" ? "windows" : "linux" },
             "arch" => local with { OsArchitecture = local.OsArchitecture == "X64" ? "Arm64" : "X64" },
             "framework" => local with { FrameworkDescription = ".NET 8.0.1" },
-            "legacy-match" or "capability" => local,
-            _ => local with { OsDescription = local.OsDescription + " other-kernel" }
+            "kernel" or "legacy-mismatch" or "inconsistent" => local with { OsDescription = local.OsDescription + " other-kernel" },
+            _ => local
         };
         var pin = plan.Providers.Single();
         artifact = WithProviderRuntime(artifact, pin, worker, scenario switch
@@ -422,13 +442,14 @@ public class ExternalLaneTests
         {
             var line = await AssertRejected(service, claim, artifact.ToArray());
             StringAssert.Contains(line, "new provider " + rejection);
-            if (scenario != "inconsistent")
+            if (scenario is not ("inconsistent" or "capability-inconsistent"))
             {
                 var (actual, expected) = scenario switch
                 {
                     "family" => (worker.OsFamily, local.OsFamily),
                     "framework" => (worker.FrameworkDescription, local.FrameworkDescription),
-                    "capability" => (artifact.Manifest.CapabilityFingerprint, capability.Fingerprint),
+                    "capability-workloads" or "capability-sdk" or "legacy-capability-arch" =>
+                        (artifact.Manifest.CapabilityFingerprint, capability.Fingerprint),
                     _ => (worker.Fingerprint(), ToolchainFingerprint.Current)
                 };
                 StringAssert.Contains(line, $"worker={actual}, service={expected}");
@@ -445,6 +466,7 @@ public class ExternalLaneTests
         var stored = new SnapshotStore(db.GetConnection()).GetByIdentityHash(provider.Hash);
         Assert.IsTrue(stored is { IsProvider: true, Status: SnapshotStatus.Complete });
         Assert.AreEqual(ToolchainFingerprint.Current, stored.ToolchainFingerprint);
+        Assert.AreEqual(capability.Fingerprint, stored.CapabilityFingerprint);
     }
 
     // Simulate a capture on another host, including both payload identities and the provider section.

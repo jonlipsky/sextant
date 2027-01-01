@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Sextant.Core;
+using Sextant.Service.Contributions;
 using Sextant.Service.Restore;
 
 namespace Sextant.Service.Tests;
@@ -90,6 +91,50 @@ public class PackageSourceCredentialTests
         {
             Environment.SetEnvironmentVariable(name, before);
         }
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public void PlanRestore_ReadsCredentialsFromFile_AndRejectsInvalidFilesWithoutEchoingContents()
+    {
+        const string name = "SEXTANT_PACKAGE_SOURCE_CREDENTIALS_FILE";
+        var before = Environment.GetEnvironmentVariable(name);
+        var root = TestTempRoot.CreateDirectory();
+        var path = Path.Combine(root, "feeds");
+        var cli = Path.Combine(root, "Sextant.Cli.dll");
+        File.WriteAllText(cli, string.Empty);
+        try
+        {
+            Environment.SetEnvironmentVariable(name, null);
+            Assert.AreEqual(0, ContributionCapture.CreatePlanRestoreRunner(null, null).CredentialHosts.Count);
+
+            Environment.SetEnvironmentVariable(name, path);
+            var missing = Assert.ThrowsExactly<InvalidOperationException>(() => ContributionCapture.CreatePlanRestoreRunner(cli, null));
+            StringAssert.Contains(missing.Message, name);
+            StringAssert.Contains(missing.Message, "cannot be read");
+
+            File.WriteAllText(path, $"feed.example.test=bot:{Secret};other.example.test:8443=reader:pw\n");
+            var runner = ContributionCapture.CreatePlanRestoreRunner(cli, null);
+            CollectionAssert.AreEqual(new[] { "feed.example.test", "other.example.test:8443" }, runner.CredentialHosts.ToArray());
+
+            File.WriteAllText(path, $"https://feed.example.test=bot:{Secret}");
+            var invalid = Assert.ThrowsExactly<InvalidOperationException>(() => ContributionCapture.CreatePlanRestoreRunner(cli, null));
+            StringAssert.Contains(invalid.Message, name);
+            StringAssert.Contains(invalid.Message, "entry #1");
+            Assert.IsFalse(invalid.ToString().Contains(Secret, StringComparison.Ordinal));
+            Assert.IsFalse(invalid.ToString().Contains("feed.example.test", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(name, before);
+        }
+    }
+
+    [TestMethod]
+    public void PluginPath_UsesTheCliEntryAssemblyInTheWorkerImage()
+    {
+        const string path = "/app/Sextant.Cli.dll";
+        Assert.AreEqual(path, FeedCredentialPlugin.ResolvePath(path, "SEXTANT_PACKAGE_SOURCE_CREDENTIALS_FILE"));
     }
 
     // ==== Matching =================================================================================

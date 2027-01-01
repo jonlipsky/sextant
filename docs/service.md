@@ -3567,8 +3567,12 @@ For a **new** provider, the worker and service must match on OS family and .NET 
 The service checks the optional v3 `ProviderRuntime` details against the payload fingerprint and allows
 different kernel or OS build versions and a different host architecture (an x64 worker can feed an arm64
 service, as it already does for parent snapshots). Older captures without these details still
-require an exact toolchain fingerprint match. The configured capability fingerprint must match exactly.
-Both the CLI and service use `WorkerCapability.LocalDefault`, which does not probe optional workloads.
+require an exact toolchain fingerprint match. The optional v3 `ProviderCapability` fields must reproduce
+the payload's full capability fingerprint. The service ignores architecture when comparing those fields
+with its local default, while OS, SDK feature bands, workloads, reference packs, target platforms and
+custom tool labels must match. With no capability details or a nondefault service fingerprint, the full
+fingerprint must match exactly. Both the CLI and service use `WorkerCapability.LocalDefault`, which
+does not probe optional workloads. Stored capability fingerprints still include architecture.
 
 Snapshot identity still uses the full `ToolchainFingerprint`, including `RuntimeInformation.OSDescription`.
 Where that string includes the host kernel version, a kernel upgrade changes the snapshot identity and

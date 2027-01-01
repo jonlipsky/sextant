@@ -121,6 +121,10 @@ public sealed record ContributionManifest
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ToolchainRuntime? ProviderRuntime { get; init; }
 
+    /// <summary>Optional v3 capability inputs, verified against the full payload fingerprint before comparison.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkerCapability? ProviderCapability { get; init; }
+
     /// <summary>The producing NODE's default worker-capability fingerprint (the assembly-compat capability).</summary>
     public required string CapabilityFingerprint { get; init; }
 
@@ -202,7 +206,7 @@ public sealed record ContributionManifest
     /// because they legitimately differ between producers of identical work:
     /// <see cref="CliVersion"/>, <see cref="RoslynVersion"/>, <see cref="MsBuildVersion"/>,
     /// <see cref="SdkVersion"/>, <see cref="Workloads"/>, <see cref="ToolchainFingerprint"/>,
-    /// <see cref="ProviderRuntime"/>, <see cref="Producer"/>, <see cref="ExecutionProvenance"/>,
+    /// <see cref="ProviderRuntime"/>, <see cref="ProviderCapability"/>, <see cref="Producer"/>, <see cref="ExecutionProvenance"/>,
     /// <see cref="CreatedAtUnixMs"/>, and <see cref="Signature"/>. Every field that governs assembly
     /// validation, authorization, or compatibility (tenant, repository, commit/tree, schema/analyzer/config
     /// versions, capability, working-tree cleanliness, projects and their fingerprints, and payload sections)
