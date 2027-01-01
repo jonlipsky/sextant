@@ -200,9 +200,9 @@ public sealed partial class SnapshotService
             var targets = providers.Select(p => p.Stage(snapshots, identity, runId, now)).ToArray();
             // A fresh provider can be selected by other, locally built parents. Only store
             // it under the service's reuse key when the toolchain and capability agree.
-            if (targets.Any(p => !p.Reused) && (actual.ToolchainFingerprint != identity.ToolchainFingerprint ||
-                identity.CapabilityFingerprint != null && actual.CapabilityFingerprint != identity.CapabilityFingerprint))
-                return Reject("new provider toolchain or capability differs from the service");
+            if (targets.FirstOrDefault(p => !p.Reused) is { } fresh &&
+                fresh.Input.CompatibilityError(manifest, identity) is { } error)
+                return Reject(error);
             var imported = new ContributionImporter(_conn).ImportSnapshots(payload, source, sid, repo, manifest, now, targets,
                 plan.Solutions, Path.Combine(_paths.CheckoutRoot, ServicePaths.RepoDirectoryName(plan.Repository)));
             if (imported.ProjectsImported != observed.Length + providerCount)

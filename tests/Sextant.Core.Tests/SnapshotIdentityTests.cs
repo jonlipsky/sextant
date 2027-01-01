@@ -1,3 +1,6 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using Sextant.Core;
 
 namespace Sextant.Core.Tests;
@@ -26,6 +29,17 @@ public class SnapshotIdentityTests
         WorkingTreeDelta = delta,
         IsOverlay = isOverlay
     };
+
+    [TestMethod]
+    public void ToolchainFingerprint_PreservesFullV1Identity()
+    {
+        var canonical = $"v=1;os={RuntimeInformation.OSDescription};arch={RuntimeInformation.OSArchitecture};" +
+            $"framework={RuntimeInformation.FrameworkDescription}";
+        var expected = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+        Assert.AreEqual(expected, ToolchainFingerprint.Current);
+        var otherBuild = ToolchainRuntime.Current with { OsDescription = RuntimeInformation.OSDescription + " other-build" };
+        Assert.AreNotEqual(expected, otherBuild.Fingerprint());
+    }
 
     [TestMethod]
     public void RebuildGeneration_IsOptionalDeterministicAndSeparatesPublishedData()

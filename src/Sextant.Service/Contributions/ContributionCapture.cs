@@ -211,7 +211,8 @@ public static class ContributionCapture
         var providers = ContributionManifestBuilder.Providers(conn, main);
         return providers.Length == 0 ? main : main with
         {
-            Version = "3", PayloadSections = providers.Select(ContributionManifestBuilder.ProviderSection).ToArray()
+            Version = "3", ProviderRuntime = ToolchainRuntime.Current,
+            PayloadSections = providers.Select(ContributionManifestBuilder.ProviderSection).ToArray()
         };
     }
 
