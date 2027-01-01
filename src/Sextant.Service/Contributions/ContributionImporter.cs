@@ -55,7 +55,7 @@ public sealed class ContributionImporter(SqliteConnection target)
 
         var projectMap = new Dictionary<long, long>();
         var fileVersionMap = new Dictionary<long, long>();
-        var symbolMap = new Dictionary<long, long>();
+        var symbolMap = new SymbolMap(payload, requireMappedTargets: providers.Length > 0);
         var occurrenceMap = new Dictionary<long, long>();
         var symbolsImported = 0;
 
@@ -64,7 +64,6 @@ public sealed class ContributionImporter(SqliteConnection target)
         // The combined map resolves solution membership and edge targets. Only fresh
         // projects own new occurrences, comments, relationships and dependency rows.
         var reused = new Dictionary<long, long>();
-        var reusedSymbols = new HashSet<long>();
         var allProjects = payloadSnapshots.GetSnapshotProjectIds(payloadSnapshotId).Concat(owners.Keys);
         foreach (var payloadProjectId in allProjects.Order())
         {
@@ -84,17 +83,14 @@ public sealed class ContributionImporter(SqliteConnection target)
             if (provider is { Reused: true })
             {
                 var existing = targetProjects.GetSnapshotProjectRow(snapshot, logicalId)
-                    ?? throw new InvalidDataException("existing provider lacks a required project version");
+                    ?? throw new InvalidDataException($"existing provider lacks {source.RepoRelativePath} ({source.TargetFramework})");
                 reused.Add(payloadProjectId, existing);
                 var stored = new SymbolStore(target).GetKeyIdPairsByProject(existing).ToDictionary(s => s.symbolKey, s => s.id);
+                // The worker may see different declarations at the same pin. Keep the published
+                // provider intact and require an exact key only when a fresh row references it.
                 foreach (var (key, id) in new SymbolStore(payload).GetKeyIdPairsByProject(payloadProjectId))
-                {
-                    if (!stored.Remove(key, out var mapped))
-                        throw new InvalidDataException("provider symbol does not resolve in the existing project");
-                    reusedSymbols.Add(id);
-                    symbolMap.Add(id, mapped);
-                }
-                if (stored.Count != 0) throw new InvalidDataException("existing provider symbol set differs");
+                    if (stored.TryGetValue(key, out var mapped))
+                        symbolMap.Reused.Add(id, mapped);
                 continue;
             }
 
@@ -118,7 +114,7 @@ public sealed class ContributionImporter(SqliteConnection target)
             projectMap[payloadProjectId] = newProjectId;
 
             CopyFilesAndVersions(payload, payloadProjectId, newProjectId, fileVersionMap);
-            symbolsImported += CopySymbols(payload, payloadProjectId, newProjectId, fileVersionMap, symbolMap);
+            symbolsImported += CopySymbols(payload, payloadProjectId, newProjectId, fileVersionMap, symbolMap.Fresh);
         }
 
         if (plannedSolutions != null)
@@ -143,14 +139,13 @@ public sealed class ContributionImporter(SqliteConnection target)
                 foreach (var entry in sourceApi.GetByProjectAndCommit(original, manifest.CommitSha))
                 {
                     entry.ProjectId = imported;
-                    if (entry.SymbolId is long symbol) entry.SymbolId = symbolMap[symbol];
+                    if (entry.SymbolId is long symbol) entry.SymbolId = symbolMap.Resolve(symbol);
                     targetApi.Insert(entry);
                 }
         }
         CopyComments(payload, projectMap, fileVersionMap, symbolMap);
-        var occurrencesImported = CopyOccurrences(payload, projectMap, symbolMap, fileVersionMap, occurrenceMap,
-            requireMappedTargets: providers.Length > 0);
-        CopyRelationships(payload, reusedSymbols, symbolMap);
+        var occurrencesImported = CopyOccurrences(payload, projectMap, symbolMap, fileVersionMap, occurrenceMap);
+        CopyRelationships(payload, symbolMap);
         CopyDataFlow(payload, occurrenceMap);
 
         return new ContributionImportSummary
@@ -364,9 +359,36 @@ public sealed class ContributionImporter(SqliteConnection target)
         return count;
     }
 
+    private sealed class SymbolMap(SqliteConnection payload, bool requireMappedTargets)
+    {
+        public Dictionary<long, long> Fresh { get; } = new();
+        public Dictionary<long, long> Reused { get; } = new();
+
+        public long Resolve(long id)
+        {
+            if (Fresh.TryGetValue(id, out var mapped) || Reused.TryGetValue(id, out mapped)) return mapped;
+
+            // Look up diagnostics only on failure, without retaining every unmatched worker key.
+            var symbol = new SymbolStore(payload).GetById(id)
+                ?? throw new InvalidDataException($"missing payload symbol {id}");
+            var project = ReadProject(payload, symbol.ProjectId);
+            throw new InvalidDataException($"cannot resolve symbol '{symbol.SymbolKey}' in " +
+                $"{project.RepoRelativePath} ({project.TargetFramework})");
+        }
+
+        // Ordinary contributions may omit targets outside the contributed projects.
+        public long? ResolveTarget(long id)
+        {
+            if (RequireMappedTargets) return Resolve(id);
+            return Fresh.TryGetValue(id, out var mapped) ? mapped : null;
+        }
+
+        public bool RequireMappedTargets { get; } = requireMappedTargets;
+    }
+
     private int CopyOccurrences(
-        SqliteConnection payload, Dictionary<long, long> projectMap, Dictionary<long, long> symbolMap,
-        Dictionary<long, long> fileVersionMap, Dictionary<long, long> occurrenceMap, bool requireMappedTargets)
+        SqliteConnection payload, Dictionary<long, long> projectMap, SymbolMap symbolMap,
+        Dictionary<long, long> fileVersionMap, Dictionary<long, long> occurrenceMap)
     {
         var count = 0;
         using var read = payload.CreateCommand();
@@ -379,13 +401,13 @@ public sealed class ContributionImporter(SqliteConnection target)
         {
             var oldId = reader.GetInt64(0);
             if (!projectMap.TryGetValue(reader.GetInt64(1), out var inProject)) continue;
-            if (!symbolMap.TryGetValue(reader.GetInt64(2), out var targetSymbol) ||
-                !fileVersionMap.TryGetValue(reader.GetInt64(4), out var fileVersion))
+            if (symbolMap.ResolveTarget(reader.GetInt64(2)) is not long targetSymbol) continue;
+            if (!fileVersionMap.TryGetValue(reader.GetInt64(4), out var fileVersion))
             {
-                if (requireMappedTargets) throw new InvalidDataException("unmapped occurrence target or file");
+                if (symbolMap.RequireMappedTargets) throw new InvalidDataException("unmapped occurrence file");
                 continue;
             }
-            long? sourceSymbol = reader.IsDBNull(3) ? null : symbolMap.GetValueOrDefault(reader.GetInt64(3));
+            long? sourceSymbol = reader.IsDBNull(3) ? null : symbolMap.Resolve(reader.GetInt64(3));
 
             using var ins = target.CreateCommand();
             ins.CommandText = """
@@ -409,16 +431,15 @@ public sealed class ContributionImporter(SqliteConnection target)
         return count;
     }
 
-    private void CopyRelationships(SqliteConnection payload, HashSet<long> reusedSymbols, Dictionary<long, long> symbolMap)
+    private void CopyRelationships(SqliteConnection payload, SymbolMap symbolMap)
     {
         using var read = payload.CreateCommand();
         read.CommandText = "SELECT from_symbol_id, to_symbol_id, kind, last_indexed_at FROM relationships ORDER BY id;";
         using var reader = read.ExecuteReader();
         while (reader.Read())
         {
-            if (reusedSymbols.Contains(reader.GetInt64(0))) continue;
-            if (!symbolMap.TryGetValue(reader.GetInt64(0), out var from)) continue;
-            if (!symbolMap.TryGetValue(reader.GetInt64(1), out var to)) continue;
+            if (!symbolMap.Fresh.TryGetValue(reader.GetInt64(0), out var from)) continue;
+            if (symbolMap.ResolveTarget(reader.GetInt64(1)) is not long to) continue;
             using var ins = target.CreateCommand();
             ins.CommandText =
                 "INSERT INTO relationships (from_symbol_id, to_symbol_id, kind, last_indexed_at) VALUES (@f, @t, @k, @now);";
@@ -432,7 +453,7 @@ public sealed class ContributionImporter(SqliteConnection target)
 
     private void CopyComments(
         SqliteConnection payload, Dictionary<long, long> projectMap,
-        Dictionary<long, long> fileVersionMap, Dictionary<long, long> symbolMap)
+        Dictionary<long, long> fileVersionMap, SymbolMap symbolMap)
     {
         using var read = payload.CreateCommand();
         read.CommandText =
@@ -442,7 +463,7 @@ public sealed class ContributionImporter(SqliteConnection target)
         {
             if (!projectMap.TryGetValue(reader.GetInt64(0), out var project)) continue;
             long? fv = reader.IsDBNull(1) ? null : fileVersionMap.GetValueOrDefault(reader.GetInt64(1));
-            long? enclosing = reader.IsDBNull(5) ? null : symbolMap.GetValueOrDefault(reader.GetInt64(5));
+            long? enclosing = reader.IsDBNull(5) ? null : symbolMap.Resolve(reader.GetInt64(5));
             using var ins = target.CreateCommand();
             ins.CommandText = """
                 INSERT INTO comments (project_id, file_version_id, line, tag, text, enclosing_symbol_id, last_indexed_at)

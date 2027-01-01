@@ -3523,6 +3523,9 @@ plane. Use TLS and keep credentials and fences out of URLs and logs. All times a
 | `POST /control/external/{id}/fail?reason=restore_failed` | 204 and local fallback. Optional diagnostic code uses up to 64 ASCII letters, digits, hyphens or underscores. |
 | `GET /control/external/status` | Active attempts with job ID, state and deadline. Planning has no live deadline yet. |
 
+Large repositories may need `SEXTANT_SERVICE_CONTRIB_MAX_ARTIFACT_BYTES` raised above the default
+of 536870912 bytes (512 MiB). The service buffers each upload in memory.
+
 A stale, unknown or already submitted fence returns 409 on submission. Renewals remain valid during
 publication until the cap. A missing claim, timeout, failure or invalid artifact resumes the original
 production locally once. A restart discards all fences. The durable queued ensure or refresh replays,
@@ -3554,13 +3557,15 @@ configured capability.
 
 The writer stages new providers under the same identities a local build would use, without advancing a
 provider branch. For an existing published provider, it resolves projects by logical identity and symbols
-by key within that project. It leaves the provider's semantic rows and coverage intact. Both paths remap
-solution membership, project dependencies, snapshot dependencies and cross-repository occurrences.
+by key within that project. The worker and service may see different declarations at the same pin.
+Only symbols referenced by newly imported rows must resolve. The provider's stored rows and coverage
+remain intact. Both paths remap solution membership, project dependencies, snapshot dependencies
+and cross-repository occurrences.
 
 Nested project-bearing submodules, multiple paths for the same required pin, dirty or unverifiable pins,
 explicit rebuilds and nondefault restore or SDK-pin policies stay local. Incompatible uploads, including
-missing links, provider growth or a different symbol set on reuse, log a rejection and resume the job
-locally. The transaction rolls back before fallback.
+missing links, provider growth or an unresolved reference to a reused provider, log a rejection and
+resume the job locally. The transaction rolls back before fallback.
 
 The main snapshot, new providers, dependency edges, coverage, job result, timings and
 guarded pointer decision commit together. A declined head CAS leaves the published commit queryable
