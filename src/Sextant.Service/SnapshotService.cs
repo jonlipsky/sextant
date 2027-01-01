@@ -1889,6 +1889,15 @@ public sealed partial class SnapshotService : IDisposable
             var external = await TryExternalAsync(attempt, request, jobs, snapshots, existed, productionCancellation)
                 .ConfigureAwait(false);
             if (external != null) return external;
+
+            // A refused or expired upload must not turn a short loan into a second local build.
+            var turn = _writerTurn.Value!;
+            if (_writeGate.IsBorrowed(turn))
+            {
+                _writeGate.Release();
+                await _writeGate.ResumeAsync(turn).ConfigureAwait(false);
+                EnsureLeaseHeld();
+            }
         }
 
         // A different commit of this repository can use the same mutable checkout. Only
@@ -1915,7 +1924,16 @@ public sealed partial class SnapshotService : IDisposable
         {
             // Issue #148: the worker runs on the SERVICE lifetime, never a caller's token — a caller that
             // disconnects or times out must not throw away a long index run. Only shutdown cancels it.
-            if (_options.ExternalRepositories.Length > 0) productionCancellation.ThrowIfCancellationRequested();
+            if (_options.ExternalRepositories.Length > 0)
+            {
+                productionCancellation.ThrowIfCancellationRequested();
+                var turn = _writerTurn.Value!;
+                var repository = RemoteUrlIdentity.Normalize(request.RepositoryRemoteUrl);
+                workRequest = workRequest with
+                {
+                    AllowExternalPublish = () => _writeGate.AllowExternalPublish(turn, repository, EnsureLeaseHeld)
+                };
+            }
             _writeGate.RecordProduction(_writerTurn.Value, jobId);
             result = await ContinueOffWorkerStack(_worker.ProduceAsync(workRequest, hash, scratch, productionCancellation)).ConfigureAwait(false);
         }
