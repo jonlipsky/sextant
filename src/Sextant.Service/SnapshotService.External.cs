@@ -24,10 +24,10 @@ public sealed partial class SnapshotService
     public async Task<int> CompleteExternalAsync(string id, string fence, Stream body, string? token, CancellationToken ct)
     {
         if (!_external.Accepts(id, fence)) return 409;
-        ContributionArtifact artifact;
+        StagedContribution artifact;
         try
         {
-            artifact = await ContributionArtifact.ReadFromAsync(body, _contributionPolicy.MaxArtifactBytes, ct);
+            artifact = await StagedContribution.ReadAsync(body, _contributionPolicy.MaxArtifactBytes, _paths, ct);
         }
         catch (Exception ex) when (ex is ContributionFormatException or ContributionTooLargeException or InvalidDataException)
         {
@@ -38,7 +38,13 @@ public sealed partial class SnapshotService
             return 422;
         }
         var result = _external.Submit(id, fence, new(artifact, token));
-        if (result == null) return 409;
+        if (result == null)
+        {
+            artifact.Dispose();
+            return 409;
+        }
+        // Submit transfers ownership to the attempt. A disconnected HTTP caller can stop
+        // waiting while the writer is still validating or importing the file.
         return await result.WaitAsync(ct) ? 200 : 422;
     }
 
@@ -94,13 +100,9 @@ public sealed partial class SnapshotService
 
             EnsureLeaseHeld();
             if (upload == null || ct.IsCancellationRequested || !_external.CanPublish(attempt)) return null;
-            var scratch = _paths.AllocateScratch($"external-{attempt.Id}");
             try
             {
-                var path = Path.Combine(scratch, "payload.db");
-                await using (var output = File.Create(path))
-                    await output.WriteAsync(upload.Artifact.Payload, ct).ConfigureAwait(false);
-                using var payload = OpenReadOnly(path);
+                using var payload = OpenReadOnly(upload.Artifact.PayloadPath);
                 using var safety = payload.CreateCommand();
                 safety.CommandText = "PRAGMA trusted_schema=OFF";
                 safety.ExecuteNonQuery();
@@ -116,7 +118,6 @@ public sealed partial class SnapshotService
                 Console.Error.WriteLine($"External attempt {attempt.Id} rejected ({ex.GetType().Name}).");
                 return null;
             }
-            finally { _paths.ReleaseScratch(scratch); }
         }
         finally { _external.Finish(attempt); }
     }

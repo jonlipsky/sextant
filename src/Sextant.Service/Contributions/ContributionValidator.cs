@@ -39,10 +39,13 @@ public sealed class ContributionValidator(
     /// structured code + per-project diagnostics. Never mutates state.
     /// </summary>
     public ContributionValidationResult Validate(ContributionArtifact artifact, SqliteConnection payloadConnection, string? token)
+        => ValidateContribution(artifact.Manifest, payloadConnection, token);
+
+    internal ContributionValidationResult ValidateContribution(ContributionManifest manifest, SqliteConnection payloadConnection, string? token)
     {
-        if (artifact.Manifest.Version == "3")
+        if (manifest.Version == "3")
             return Reject(ContributionRejectionCode.ProjectGraphMismatch, "provider contributions require a leased plan.");
-        return ValidateSnapshot(artifact.Manifest, payloadConnection, token);
+        return ValidateSnapshot(manifest, payloadConnection, token);
     }
 
     internal ContributionValidationResult ValidateSnapshot(ContributionManifest m, SqliteConnection payloadConnection, string? token)

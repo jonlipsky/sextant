@@ -2050,23 +2050,9 @@ public sealed partial class SnapshotService : IDisposable
     public async Task<IngestContributionResult> IngestContributionAsync(
         IngestContributionRequest request, CancellationToken cancellationToken = default)
     {
-        // Parse + size-bound the artifact OUTSIDE the write gate (cheap, and rejects an oversized/garbage
-        // upload without touching the catalog).
-        Contributions.ContributionArtifact artifact;
-        try
-        {
-            artifact = Contributions.ContributionArtifact.ReadFrom(request.Artifact, _contributionPolicy.MaxArtifactBytes);
-        }
-        catch (Contributions.ContributionTooLargeException ex)
-        {
-            return Reject(Contributions.ContributionRejectionCode.SizeLimit, ex.Message, null, string.Empty);
-        }
-        catch (Contributions.ContributionFormatException ex)
-        {
-            return Reject(Contributions.ContributionRejectionCode.MalformedArtifact, ex.Message, null, string.Empty);
-        }
-
-        return await IngestParsedAsync(artifact, request, cancellationToken).ConfigureAwait(false);
+        using var stream = new MemoryStream(request.Artifact, writable: false);
+        return await IngestContributionAsync(stream, request.Token, request.Finalize, request.BranchName,
+            request.IsDefaultBranch, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -2079,11 +2065,11 @@ public sealed partial class SnapshotService : IDisposable
         Stream artifactStream, string? token, bool finalize, string? branchName, bool isDefaultBranch,
         CancellationToken cancellationToken = default)
     {
-        Contributions.ContributionArtifact artifact;
+        Contributions.StagedContribution artifact;
         try
         {
-            artifact = await Contributions.ContributionArtifact
-                .ReadFromAsync(artifactStream, _contributionPolicy.MaxArtifactBytes, cancellationToken).ConfigureAwait(false);
+            artifact = await Contributions.StagedContribution
+                .ReadAsync(artifactStream, _contributionPolicy.MaxArtifactBytes, _paths, cancellationToken).ConfigureAwait(false);
         }
         catch (Contributions.ContributionTooLargeException ex)
         {
@@ -2094,6 +2080,7 @@ public sealed partial class SnapshotService : IDisposable
             return Reject(Contributions.ContributionRejectionCode.MalformedArtifact, ex.Message, null, string.Empty);
         }
 
+        using var staged = artifact;
         var request = new IngestContributionRequest
         {
             Artifact = [],
@@ -2102,32 +2089,16 @@ public sealed partial class SnapshotService : IDisposable
             BranchName = branchName,
             IsDefaultBranch = isDefaultBranch
         };
-        return await IngestParsedAsync(artifact, request, cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task<IngestContributionResult> IngestParsedAsync(
-        Contributions.ContributionArtifact artifact, IngestContributionRequest request, CancellationToken cancellationToken)
-    {
         var manifest = artifact.Manifest;
         var assemblyIdentity = manifest.ToSnapshotIdentity();
         var identityHash = assemblyIdentity.Hash;
         var contentHash = artifact.ContentAddress;
 
-        // Materialize the payload catalog to scratch (quarantined from persistent volumes) and open it
-        // READ-ONLY so the importer/validator can never mutate the untrusted payload. The scratch handle is
-        // allocated BEFORE the try so the finally always releases it, and the payload write is INSIDE the try
-        // so a write fault or cancellation (disk-full, client disconnect) cannot leak the scratch directory.
-        var scratch = _paths.AllocateScratch($"contrib-{Guid.NewGuid():N}");
-
-        SqliteConnection? payloadConn = null;
         try
         {
-            var payloadPath = Path.Combine(scratch, "payload.db");
-            await File.WriteAllBytesAsync(payloadPath, artifact.Payload.ToArray(), cancellationToken).ConfigureAwait(false);
-            payloadConn = OpenReadOnly(payloadPath);
-
+            using var payloadConn = OpenReadOnly(artifact.PayloadPath);
             return await WithWriteAsync(() =>
-                Task.FromResult(IngestUnderWriteLock(artifact, manifest, assemblyIdentity, identityHash, contentHash, payloadConn, request)),
+                Task.FromResult(IngestUnderWriteLock(manifest, assemblyIdentity, identityHash, contentHash, payloadConn, request)),
                 cancellationToken).ConfigureAwait(false);
         }
         catch (SqliteException ex)
@@ -2147,11 +2118,6 @@ public sealed partial class SnapshotService : IDisposable
             return Reject(Contributions.ContributionRejectionCode.MalformedArtifact,
                 $"the contribution payload is malformed: {ex.Message}", null, identityHash);
         }
-        finally
-        {
-            if (payloadConn != null) await payloadConn.DisposeAsync().ConfigureAwait(false);
-            _paths.ReleaseScratch(scratch);
-        }
     }
 
     // Wraps the ingest in ONE atomic transaction (raw BEGIN IMMEDIATE / COMMIT so existing store commands
@@ -2159,7 +2125,7 @@ public sealed partial class SnapshotService : IDisposable
     // contribution is imported + published + job-recorded atomically or rolled back entirely (no half-imported
     // pending snapshot survives a mid-ingest fault).
     private IngestContributionResult IngestUnderWriteLock(
-        Contributions.ContributionArtifact artifact, Core.Platform.ContributionManifest manifest,
+        Core.Platform.ContributionManifest manifest,
         Core.SnapshotIdentity assemblyIdentity, string identityHash, string contentHash,
         SqliteConnection payloadConn, IngestContributionRequest request)
     {
@@ -2167,7 +2133,7 @@ public sealed partial class SnapshotService : IDisposable
         BeginRaw("ingest-contribution");
         try
         {
-            var result = IngestBody(artifact, manifest, assemblyIdentity, identityHash, contentHash, payloadConn, request);
+            var result = IngestBody(manifest, assemblyIdentity, identityHash, contentHash, payloadConn, request);
             ExecRaw("COMMIT;");
             // The job row (if this ingest registered one) has committed: drop its id reservation (issue #158).
             _jobIds.Release(identityHash);
@@ -2185,7 +2151,7 @@ public sealed partial class SnapshotService : IDisposable
     // The full ingest critical section, serialized on the writer gate. Ordered: idempotency → job attach →
     // validate → begin/attach pending assembly snapshot → import → record provenance → finalize/publish.
     private IngestContributionResult IngestBody(
-        Contributions.ContributionArtifact artifact, Core.Platform.ContributionManifest manifest,
+        Core.Platform.ContributionManifest manifest,
         Core.SnapshotIdentity assemblyIdentity, string identityHash, string contentHash,
         SqliteConnection payloadConn, IngestContributionRequest request)
     {
@@ -2218,7 +2184,7 @@ public sealed partial class SnapshotService : IDisposable
 
         // (3) SUPPLY-CHAIN validation — authz + schema/analyzer + payload + capability + git-content + graph.
         var validator = Contributions.ContributionValidator.ForService(_contributionPolicy, _gitContent, _authorizer);
-        var validation = validator.Validate(artifact, payloadConn, request.Token);
+        var validation = validator.ValidateContribution(manifest, payloadConn, request.Token);
         if (!validation.Ok)
         {
             jobs.ReplaceDiagnostics(job.Id, validation.Diagnostics.Select(d => d.ToDiagnostic(job.Id)));

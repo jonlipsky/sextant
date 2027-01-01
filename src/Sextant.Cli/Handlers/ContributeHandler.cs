@@ -225,7 +225,7 @@ internal static class ContributeHandler
         var fullPath = Path.GetFullPath(outFile);
         var dir = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        File.WriteAllBytes(fullPath, artifact.ToArray());
+        using (var output = File.Create(fullPath)) artifact.WriteTo(output);
         Console.WriteLine($"  Wrote contribution artifact to {fullPath}");
         return 0;
     }

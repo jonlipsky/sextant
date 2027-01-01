@@ -138,7 +138,8 @@ public static class ContributionPayloadCanonicalizer
             // parsing the artifact framing never faults before the service's structured MalformedArtifact gate.
             try
             {
-                return ComputeSqliteDigest(payload, tempPath);
+                File.WriteAllBytes(tempPath, payload.Span);
+                return ComputeSqliteDigest(tempPath, default);
             }
             catch (SqliteException)
             {
@@ -151,9 +152,22 @@ public static class ContributionPayloadCanonicalizer
         }
     }
 
-    private static string ComputeSqliteDigest(ReadOnlyMemory<byte> payload, string tempPath)
+    internal static async Task<string> ComputeFileDigestAsync(string path, CancellationToken ct)
     {
-        File.WriteAllBytes(tempPath, payload.ToArray());
+        await using var file = File.OpenRead(path);
+        var prefix = new byte[SqliteMagic.Length];
+        if (await file.ReadAtLeastAsync(prefix, prefix.Length, throwOnEndOfStream: false, ct).ConfigureAwait(false)
+                == prefix.Length && prefix.AsSpan().SequenceEqual(SqliteMagic))
+        {
+            try { return ComputeSqliteDigest(path, ct); }
+            catch (SqliteException) { ct.ThrowIfCancellationRequested(); } // Same raw fallback as ComputeDigest.
+        }
+        file.Position = 0;
+        return Convert.ToHexStringLower(await SHA256.HashDataAsync(file, ct).ConfigureAwait(false));
+    }
+
+    private static string ComputeSqliteDigest(string tempPath, CancellationToken ct)
+    {
         using var conn = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = tempPath,
@@ -161,12 +175,17 @@ public static class ContributionPayloadCanonicalizer
             Pooling = false
         }.ToString());
         conn.Open();
+        using var interrupt = ct.Register(() => SQLitePCL.raw.sqlite3_interrupt(conn.Handle));
+        using var safety = conn.CreateCommand();
+        safety.CommandText = "PRAGMA trusted_schema=OFF; PRAGMA temp_store=FILE;";
+        safety.ExecuteNonQuery();
 
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         HashAppendBytes(sha, DigestDomain);
 
         foreach (var table in ReadTableNames(conn))
         {
+            ct.ThrowIfCancellationRequested();
             var columns = ReadColumns(conn, table)
                 .Select(c => c.Name)
                 .Where(c => !IsExcludedColumn(table, c))
@@ -191,6 +210,7 @@ public static class ContributionPayloadCanonicalizer
                 using var row = new MemoryStream();
                 while (reader.Read())
                 {
+                    ct.ThrowIfCancellationRequested();
                     row.SetLength(0);
                     if (columns.Length == 0)
                         AppendInt(row, reader.GetInt64(0));

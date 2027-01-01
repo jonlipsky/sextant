@@ -231,11 +231,12 @@ explicit `sextant contribute` capture + upload is. A non-blocking incremental MS
 
 For a trusted, locally produced file, run
 `sextant validate-contribution result.sxc --max-bytes 536870912 > coverage.json`.
-The optional positive byte limit may lower the 512 MiB ceiling. Failure exits nonzero.
+The optional positive byte limit overrides the 512 MiB default. Validation stages the
+payload on disk and limits the JSON manifest to 64 MiB. Failure exits nonzero.
 The command checks framing and runs the service's structural validator against a
 temporary read-only payload. It never imports, publishes, calls a provider or
-verifies authorization or Git contents. The input limit bounds buffered file size,
-not total RAM or SQLite execution cost. Do not use this as a sandbox for hostile files.
+verifies authorization or Git contents. SQLite execution cost and total memory use
+depend on the contents of the file. Do not use this as a sandbox for hostile files.
 
 Compare `commit` and `tree` first, then diff `projects` (sorted path/framework pairs),
 `files` and `symbols` between captures of the same solution and profile. A null

@@ -27,7 +27,7 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
 {
     public string[] AmbiguousProjects { get; init; } = [];
     public ExternalProvider[] Providers { get; init; } = [];
-    // The service retains these literal edges to detect a worker that omitted a project reference.
+    // Only unconditional compiler references can be required without evaluating MSBuild.
     internal List<(string Consumer, string Provider)> ProviderReferences { get; init; } = [];
 
     internal bool MatchesProviders(string root)
@@ -102,6 +102,18 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
 
     public string? SextantCommit => SextantVersion.Split('+', 2).ElementAtOrDefault(1);
 
+    private static bool RequiresCompilerReference(XElement reference)
+    {
+        // Roslyn records the evaluated compiler graph. Keep following every literal
+        // target for provider identity and coverage, even for build-only references.
+        if (reference.AncestorsAndSelf().Any(e => e.Name.LocalName is "Choose" or "Target" ||
+            e.Attribute("Condition") is { } condition && !string.IsNullOrWhiteSpace(condition.Value)))
+            return false;
+        var output = reference.Attribute("ReferenceOutputAssembly")?.Value ??
+            reference.Elements().FirstOrDefault(e => e.Name.LocalName == "ReferenceOutputAssembly")?.Value;
+        return !string.Equals(output?.Trim(), "false", StringComparison.OrdinalIgnoreCase);
+    }
+
     // Avoid executing repository MSBuild on the service to plan a remote build. Ambiguous
     // declarations (imports, conditions, properties) cannot justify a coverage floor.
     internal static ExternalPlan? Create(EnsureSnapshotRequest request, CheckoutResolution checkout, string? config)
@@ -157,7 +169,7 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
                     unresolvedReference = true;
                     continue;
                 }
-                if (Owner(relative) == null && Owner(targetRelative) != null)
+                if (Owner(relative) == null && Owner(targetRelative) != null && RequiresCompilerReference(reference))
                     references.Add((relative, targetRelative));
                 pending.Enqueue(target);
             }
@@ -213,7 +225,7 @@ public sealed record ExternalPlan(string Repository, string Commit, string Tree,
 public sealed record ExternalClaim(string AttemptId, string Fence, DateTimeOffset Deadline, ExternalPlan Plan);
 public sealed record ExternalStatus(string AttemptId, long JobId, string State, DateTimeOffset Deadline);
 public sealed record ExternalProvenance(string AttemptId, string Worker, long PlacementMs, long DurationMs, long Bytes);
-internal sealed record ExternalUpload(ContributionArtifact Artifact, string? Token);
+internal sealed record ExternalUpload(StagedContribution Artifact, string? Token);
 
 internal sealed class ExternalLane(ServiceOptions options, TimeProvider clock)
 {
@@ -363,10 +375,13 @@ internal sealed class ExternalLane(ServiceOptions options, TimeProvider clock)
 
     public void Finish(Attempt a)
     {
-        lock (_lock)
+        lock (_lock) _active.Remove(a.Id);
+        // Submit may have won a race with cancellation of OfferAsync. Always clean up
+        // the accepted input, even if the writer never received it.
+        try
         {
-            _active.Remove(a.Id);
-            a.Result.TrySetResult(a.State == "complete");
+            if (a.Input.Task.IsCompletedSuccessfully) a.Input.Task.Result?.Artifact.Dispose();
         }
+        finally { a.Result.TrySetResult(a.State == "complete"); }
     }
 }

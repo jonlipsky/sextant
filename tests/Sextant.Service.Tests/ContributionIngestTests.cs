@@ -405,6 +405,16 @@ public sealed class ContributionIngestTests
     // ---- streaming ingest path (HTTP host): OUR size cap governs, and parity with the byte[] path ---------
 
     [TestMethod]
+    public void Import_remapping_preserves_sparse_ids_across_the_spill_threshold()
+    {
+        using var map = new ImportIdMap(memoryLimit: 2);
+        long[] ids = [7, 12, long.MaxValue - 1, 8, 3];
+        foreach (var id in ids) map.Add(id, id + 1);
+        foreach (var id in ids.Reverse()) Assert.AreEqual(id + 1, map.GetValueOrDefault(id));
+        Assert.IsFalse(map.TryGetValue(42, out _));
+    }
+
+    [TestMethod]
     public async Task Streaming_ingest_publishes_a_clean_contribution()
     {
         var service = Start();
@@ -416,6 +426,7 @@ public sealed class ContributionIngestTests
         Assert.IsTrue(result.Accepted, result.Message);
         Assert.AreEqual(ContributionIngestStatus.Complete, result.Status);
         Assert.IsNotNull(result.SnapshotId);
+        Assert.AreEqual(artifact.ContentAddress, result.ContentHash);
     }
 
     [TestMethod]
