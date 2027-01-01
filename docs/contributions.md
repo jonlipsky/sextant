@@ -265,9 +265,22 @@ command with both files outside the repository.
 sextant contribute --plan ../plan.json --out ../result.sxc
 ```
 
-For private NuGet sources, set the attempt's `HOME` to an owner-only private work directory and install a standard
-user-level config at `$HOME/.nuget/NuGet/NuGet.Config` with `packageSourceCredentials`. The restore child inherits
-`HOME`, so it reads those sources and credentials; credential values must never be passed as log or command arguments.
+For private NuGet feeds, mount a read-only secret file outside the checkout and set
+`SEXTANT_PACKAGE_SOURCE_CREDENTIALS_FILE` to its path **inside the worker**. Use one line of
+`host[:port]=username:password` entries separated by `;`. The password may contain `:` but cannot
+contain `;`. An unreadable, empty or malformed file fails capture without printing its contents.
+For example, with the secret mounted at `/run/secrets/nuget-feeds`, run
+
+```sh
+SEXTANT_PACKAGE_SOURCE_CREDENTIALS_FILE=/run/secrets/nuget-feeds \
+  dotnet /app/Sextant.Cli.dll contribute --plan ../plan.json --out ../result.sxc
+```
+
+The [credential provider](service.md#private-package-feeds-issue-231) answers NuGet authentication
+challenges for the exact HTTPS host and port (default 443), even if the repository clears inherited
+sources or uses its own source key. The repository must still configure the feed URL. Use a scoped,
+read-only token on a trusted, isolated worker. Build code running as the worker can read the mounted
+file. Keep credentials out of the plan, checkout, command arguments and logs.
 
 Plan mode replaces the positional solution and disallows direct upload and dirty capture. It repeats
 the service's strict checkout configuration and solution selection, loads the union, and records coverage,

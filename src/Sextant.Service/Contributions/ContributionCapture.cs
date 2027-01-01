@@ -49,12 +49,31 @@ public static class ContributionCapture
     internal static Func<string, IReadOnlyList<string>, string, Action<string>?, CancellationToken, Task<PackageRestoreOutcome>> PlanPackageRestore { get; set; } =
         static async (root, solutions, scratchDir, log, cancellationToken) =>
         {
-            var runner = new PackageRestoreRunner(log: log);
+            var runner = CreatePlanRestoreRunner(System.Reflection.Assembly.GetEntryAssembly()?.Location, log);
             var outcome = await runner.RunAsync(
                 root, solutions, limit: null, cancellationToken, scratchDir, reuse: null).ConfigureAwait(false);
             log?.Invoke(outcome.Summary());
             return outcome;
         };
+
+    internal static PackageRestoreRunner CreatePlanRestoreRunner(string? entryAssemblyPath, Action<string>? log)
+    {
+        const string setting = "SEXTANT_PACKAGE_SOURCE_CREDENTIALS_FILE";
+        var value = SecretEnvironmentVariable.ReadFile(setting);
+        if (value is null) return new PackageRestoreRunner(log: log);
+
+        try
+        {
+            var credentials = PackageSourceCredential.ParseList(value);
+            return new PackageRestoreRunner(log: log, sourceCredentials: credentials,
+                credentialPluginPath: FeedCredentialPlugin.ResolvePath(entryAssemblyPath, setting));
+        }
+        catch (FormatException ex)
+        {
+            // ParseList identifies malformed entries by position only.
+            throw new InvalidOperationException($"{setting} is invalid: {ex.Message}", ex);
+        }
+    }
 
     public static async Task<ContributionArtifact> CaptureAsync(
         ContributionCaptureRequest request,
@@ -211,7 +230,7 @@ public static class ContributionCapture
         var providers = ContributionManifestBuilder.Providers(conn, main);
         return providers.Length == 0 ? main : main with
         {
-            Version = "3", ProviderRuntime = ToolchainRuntime.Current,
+            Version = "3", ProviderRuntime = ToolchainRuntime.Current, ProviderCapability = request.Capability,
             PayloadSections = providers.Select(ContributionManifestBuilder.ProviderSection).ToArray()
         };
     }

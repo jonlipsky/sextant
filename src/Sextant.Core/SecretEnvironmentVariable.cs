@@ -22,19 +22,7 @@ public static class SecretEnvironmentVariable
             throw new InvalidOperationException($"Set either {name} or {fileName}, not both.");
 
         if (filePath is not null)
-        {
-            if (filePath.Length == 0)
-                throw new InvalidOperationException($"{fileName} must name a readable file.");
-            try
-            {
-                return File.ReadAllText(filePath).TrimEnd('\r', '\n');
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
-                                       or NotSupportedException or System.Security.SecurityException)
-            {
-                throw new InvalidOperationException($"{fileName} refers to a file that cannot be read.");
-            }
-        }
+            return ReadFile(fileName, filePath);
 
         if (string.IsNullOrEmpty(value))
             return null;
@@ -45,5 +33,24 @@ public static class SecretEnvironmentVariable
                 Console.Error.WriteLine($"WARNING: {name} is deprecated for secrets; use {fileName} instead.");
         }
         return value;
+    }
+
+    /// <summary>Reads only the file named by this variable. Unset means no secret.</summary>
+    public static string? ReadFile(string fileName) =>
+        Environment.GetEnvironmentVariable(fileName) is { } path ? ReadFile(fileName, path) : null;
+
+    private static string ReadFile(string fileName, string filePath)
+    {
+        if (filePath.Length == 0)
+            throw new InvalidOperationException($"{fileName} must name a readable file.");
+        try
+        {
+            return File.ReadAllText(filePath).TrimEnd('\r', '\n');
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+                                   or NotSupportedException or System.Security.SecurityException)
+        {
+            throw new InvalidOperationException($"{fileName} refers to a file that cannot be read.");
+        }
     }
 }

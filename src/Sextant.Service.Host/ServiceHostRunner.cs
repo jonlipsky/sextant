@@ -204,20 +204,9 @@ public static class ServiceHostRunner
     /// Sextant.Cli and Sextant.Service.Host serve. Any other entry assembly (a test host, a custom launcher) refuses to
     /// start with credentials configured rather than point NuGet at an assembly that would never answer.
     /// </summary>
-    internal static string CredentialPluginPath()
-    {
-        var location = System.Reflection.Assembly.GetEntryAssembly()?.Location;
-        var name = Path.GetFileName(location);
-        if (string.IsNullOrEmpty(location)
-            || !(name.Equals("Sextant.Cli.dll", StringComparison.OrdinalIgnoreCase)
-                 || name.Equals("Sextant.Service.Host.dll", StringComparison.OrdinalIgnoreCase)))
-        {
-            throw new InvalidOperationException(
-                "SEXTANT_SERVICE_PACKAGE_SOURCE_CREDENTIALS is set, but the service was not started from " +
-                "Sextant.Cli or Sextant.Service.Host, which serve the restore's credential provider plugin. Refusing to start.");
-        }
-        return location;
-    }
+    internal static string CredentialPluginPath() =>
+        FeedCredentialPlugin.ResolvePath(System.Reflection.Assembly.GetEntryAssembly()?.Location,
+            "SEXTANT_SERVICE_PACKAGE_SOURCE_CREDENTIALS");
 
     /// <summary>
     /// Builds the Kestrel listen URLs from the configured bind address and ports. The query surface shares
