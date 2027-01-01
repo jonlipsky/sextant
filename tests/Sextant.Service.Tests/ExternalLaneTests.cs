@@ -138,12 +138,15 @@ public class ExternalLaneTests
         }
         var artifact = ContributionTestFixtures.BuildArtifact(Repo, new string('a', 40), "linux",
             [new PayloadProjectSpec("One/One.csproj", "net10.0")]);
-        var result = lane.Submit(claim.AttemptId, claim.Fence, new ExternalUpload(artifact, null))!;
+        var staged = await StagedContribution.ReadAsync(new MemoryStream(artifact.ToArray()), long.MaxValue,
+            new ServicePaths(_options.Volumes), default);
+        var result = lane.Submit(claim.AttemptId, claim.Fence, new ExternalUpload(staged, null))!;
         Assert.IsNotNull(await offered);
         clock.Now = cap;
         Assert.IsFalse(lane.Commit(attempt, () => Assert.Fail("expired attempt committed")));
         lane.Finish(attempt);
         Assert.IsFalse(await result);
+        Assert.IsFalse(File.Exists(staged.PayloadPath));
     }
 
     [TestMethod]
@@ -181,6 +184,23 @@ public class ExternalLaneTests
         var output = log.ToString();
         Assert.IsFalse(output.Contains(claim.Fence) || output.Contains("private-token"));
         return output.Split(Environment.NewLine).Single(l => l.StartsWith($"External attempt {claim.AttemptId} rejected:", StringComparison.Ordinal));
+    }
+
+    private async Task PublishLargeUpload(SnapshotService service, ExternalClaim claim, ContributionArtifact artifact)
+    {
+        // Extend a real provider catalog beyond its final page without allocating
+        // padding. SQLite ignores the tail, so the same graph must still publish.
+        using var input = new FileStream(ServiceTestFixtures.NewDbPath(), FileMode.CreateNew, FileAccess.ReadWrite);
+        artifact.WriteTo(input);
+        input.SetLength(256L * 1024 * 1024);
+        input.Position = 0;
+        var before = GC.GetTotalAllocatedBytes(precise: true);
+        var status = await service.CompleteExternalAsync(claim.AttemptId, claim.Fence, input, null, default);
+        var allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+        Assert.AreEqual(200, status);
+        Assert.AreEqual(input.Length, input.Position);
+        Assert.IsLessThan(64L * 1024 * 1024, allocated, $"allocated {allocated} bytes");
+        Assert.IsFalse(Directory.EnumerateDirectories(_options.Volumes.ScratchRoot, "contrib-*").Any());
     }
 
     [TestMethod]
@@ -347,6 +367,11 @@ public class ExternalLaneTests
     [DataRow("publish")]
     [DataRow("unauthorized")]
     [DataRow("missing-edge")]
+    [DataRow("orphan-edge")]
+    [DataRow("missing-both")]
+    [DataRow("inactive")]
+    [DataRow("build-only")]
+    [DataRow("skipped-consumer")]
     [DataRow("unused-symbol")]
     [DataRow("unmatched-relationship")]
     [DataRow("unmatched-symbol")]
@@ -354,6 +379,24 @@ public class ExternalLaneTests
     {
         if (!MSBuildLocator.IsRegistered) MSBuildLocator.RegisterDefaults();
         AddProvider();
+        if (scenario is "inactive" or "build-only" or "skipped-consumer")
+        {
+            // Two still uses the library. One has a literal reference that Roslyn
+            // does not emit, or a third consumer fails before entering the graph.
+            if (scenario == "skipped-consumer") AddUnavailableTargets();
+            var name = scenario == "skipped-consumer" ? "Broken" : "One";
+            var path = Path.Combine(_root, name, name + ".csproj");
+            var metadata = scenario switch
+            {
+                "inactive" => """Condition="'$(TargetFramework)' == 'net9.0'" """,
+                "build-only" => """ReferenceOutputAssembly="false" """,
+                _ => ""
+            };
+            File.WriteAllText(path, File.ReadAllText(path).Replace("</Project>",
+                $"""<ItemGroup><ProjectReference Include="../vendor/lib/Lib.csproj" {metadata}/></ItemGroup></Project>"""));
+            Run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-am", "optional compiler edge");
+            _request = _request with { CommitSha = GitStateProbe.Default.Capture(_root)!.Head };
+        }
         var config = new SextantConfiguration();
         var options = _options with { DefaultConfigHash = IndexProfileDescriptor.FromConfiguration(config).ConfigurationHash };
         var checkout = new PersistentVolumeCheckoutProvider(new ServicePaths(options.Volumes));
@@ -364,7 +407,7 @@ public class ExternalLaneTests
         local.RunMigrations();
         var indexer = new LocalIndexerSnapshotWorker(local, config, checkout);
         long? firstProvider = null;
-        var rounds = scenario is "unauthorized" or "missing-edge" ? 1 : 2;
+        var rounds = scenario is "publish" or "unused-symbol" or "unmatched-relationship" or "unmatched-symbol" ? 2 : 1;
         for (var round = 0; round < rounds; round++)
         {
             if (round != 0)
@@ -374,7 +417,8 @@ public class ExternalLaneTests
             }
             var job = service.EnsureSnapshotAsync(_request);
             var claim = await Claim(service);
-            Assert.AreEqual(2, claim.Plan.Projects.Length);
+            Assert.AreEqual(scenario == "skipped-consumer" ? 5 : 2, claim.Plan.Projects.Length);
+            Assert.AreEqual(scenario == "skipped-consumer" ? 2 : 1, claim.Plan.ProviderReferences.Count);
             var pin = claim.Plan.Providers.Single();
             Assert.AreEqual(Library, pin.Repository);
             Assert.AreEqual(new CoveredProject("Lib.csproj", "net10.0"), pin.Projects.Single());
@@ -389,7 +433,7 @@ public class ExternalLaneTests
             Assert.AreEqual("3", artifact.Manifest.Version);
             Assert.AreEqual(2, artifact.Manifest.Projects.Count);
             Assert.AreEqual(1L, artifact.Manifest.PayloadSections.Single().Count);
-            var modify = scenario == "missing-edge" || round == 1 && scenario != "publish";
+            var modify = scenario is "missing-edge" or "orphan-edge" or "missing-both" || round == 1 && scenario != "publish";
             if (modify)
             {
                 var path = ServiceTestFixtures.NewDbPath();
@@ -402,10 +446,16 @@ public class ExternalLaneTests
                     cmd.CommandText = scenario switch
                     {
                         "missing-edge" => "DELETE FROM snapshot_dependencies",
+                        "orphan-edge" or "missing-both" => "DELETE FROM project_dependencies WHERE reference_kind = 'submodule_ref'",
                         "unmatched-symbol" => "UPDATE symbols SET symbol_key = 'M:Library.Api.Other' WHERE symbol_key = 'M:Library.Api.Read'",
                         _ => "UPDATE symbols SET symbol_key = 'T:Library.WorkerOnly' WHERE symbol_key = 'T:Library.Unused'"
                     };
                     Assert.AreEqual(1, cmd.ExecuteNonQuery());
+                    if (scenario == "missing-both")
+                    {
+                        cmd.CommandText = "DELETE FROM snapshot_dependencies";
+                        Assert.AreEqual(1, cmd.ExecuteNonQuery());
+                    }
                     if (scenario == "unmatched-relationship")
                     {
                         cmd.CommandText = """
@@ -422,24 +472,33 @@ public class ExternalLaneTests
             if (reject)
             {
                 var line = await AssertRejected(service, claim, artifact.ToArray());
+                if (scenario is "orphan-edge" or "missing-both")
+                {
+                    const string pair = "Two/Two.csproj -> vendor/lib/Lib.csproj";
+                    StringAssert.Contains(line, $"planned references missing from payload: 1 [{pair}]");
+                    StringAssert.Contains(line, "snapshot edges without project dependencies: " +
+                        (scenario == "orphan-edge" ? $"1 [{pair}]" : "0 []"));
+                }
                 if (scenario is "unmatched-symbol" or "unmatched-relationship")
                 {
                     StringAssert.Contains(line, "Lib.csproj");
                     StringAssert.Contains(line, scenario == "unmatched-symbol" ? "M:Library.Api.Other" : "T:Library.WorkerOnly");
                 }
             }
+            else if (scenario == "publish" && round == 0)
+                await PublishLargeUpload(service, claim, artifact);
             else
             {
                 Assert.AreEqual(200, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
                     new MemoryStream(artifact.ToArray()), null, default));
             }
             var result = await job;
-            Assert.AreEqual("complete", result.Status, result.Reason);
+            Assert.AreEqual(scenario == "skipped-consumer" ? "partial" : "complete", result.Status, result.Reason);
             Assert.AreEqual(!reject, service.GetStatus(result.JobId)!.Timings?.External != null);
             var indexed = await indexer.ProduceAsync(_request, result.IdentityHash!,
                 Directory.CreateDirectory(Path.Combine(options.Volumes.ScratchRoot, $"local{round}")).FullName, default);
-            Assert.AreEqual("complete", indexed.Status, indexed.Error);
-            var solution = Path.Combine(_root, claim.Plan.Solutions.Single());
+            Assert.AreEqual(result.Status, indexed.Status, indexed.Error);
+            var solution = Path.Combine(_root, claim.Plan.Solutions.Single(s => s.EndsWith("Both.slnx", StringComparison.Ordinal)));
             var actual = ProviderGraph(db, result.SnapshotId!.Value, solution);
             Assert.AreEqual(ProviderGraph(local, indexed.SnapshotId!.Value, solution), actual);
             Assert.AreEqual(3L, new IndexRunStore(db.GetConnection()).GetLastCompleteRun()!.Projects);

@@ -87,4 +87,54 @@ public class ContributionArtifactTests
         bytes[8] = 0x7F;
         Assert.ThrowsExactly<ContributionFormatException>(() => ContributionArtifact.ReadFrom(bytes, long.MaxValue));
     }
+
+    private sealed class FragmentedStream(byte[] bytes, CancellationTokenSource? cancel = null) : MemoryStream(bytes)
+    {
+        public override bool CanSeek => false;
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Position > 1000) cancel?.Cancel();
+            return base.ReadAsync(buffer[..Math.Min(7, buffer.Length)], cancellationToken);
+        }
+    }
+
+    [TestMethod]
+    public async Task Staged_digests_match_buffered_artifacts()
+    {
+        var paths = new ServicePaths(ServiceTestFixtures.NewOptions(ServiceTestFixtures.NewDbPath()).Volumes);
+        var sqlite = ContributionTestFixtures.BuildArtifact("https://example.org/a/b", "abcd", "linux",
+            [new("App.csproj", "net10.0")]);
+        foreach (var original in new[] { sqlite, ContributionArtifact.Create(Manifest(), Payload("synthetic")),
+            ContributionArtifact.Create(Manifest(), Payload("SQLite format 3\0invalid")) })
+        {
+            var bytes = original.ToArray();
+            using var input = new FragmentedStream(bytes);
+            using var staged = await StagedContribution.ReadAsync(input, bytes.Length, paths, default);
+            Assert.AreEqual(original.ContentAddress, staged.ContentAddress);
+            Assert.AreEqual(original.WireHash, staged.WireHash);
+            Assert.AreEqual(original.SizeBytes, staged.SizeBytes);
+            Assert.IsTrue(paths.IsScratch(staged.PayloadPath));
+            CollectionAssert.AreEqual(original.Payload.ToArray(), File.ReadAllBytes(staged.PayloadPath));
+        }
+        Assert.IsFalse(Directory.EnumerateDirectories(paths.ScratchRoot).Any());
+    }
+
+    [TestMethod]
+    public async Task Staging_releases_partial_files_on_cancellation_overflow_and_invalid_framing()
+    {
+        var paths = new ServicePaths(ServiceTestFixtures.NewOptions(ServiceTestFixtures.NewDbPath()).Volumes);
+        var bytes = ContributionArtifact.Create(Manifest(), new byte[4096]).ToArray();
+        using var cancel = new CancellationTokenSource();
+        using var cancelled = new FragmentedStream(bytes, cancel);
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            StagedContribution.ReadAsync(cancelled, long.MaxValue, paths, cancel.Token));
+        using var input = new FragmentedStream(bytes);
+        await Assert.ThrowsExactlyAsync<ContributionTooLargeException>(() =>
+            StagedContribution.ReadAsync(input, 2000, paths, default));
+        Assert.AreEqual(2001L, input.Position);
+        bytes[8] = 0x7f;
+        await Assert.ThrowsExactlyAsync<ContributionFormatException>(() =>
+            StagedContribution.ReadAsync(new MemoryStream(bytes), long.MaxValue, paths, default));
+        Assert.IsFalse(Directory.EnumerateDirectories(paths.ScratchRoot).Any());
+    }
 }

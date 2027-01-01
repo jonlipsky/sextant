@@ -3524,7 +3524,12 @@ plane. Use TLS and keep credentials and fences out of URLs and logs. All times a
 | `GET /control/external/status` | Active attempts with job ID, state and deadline. Planning has no live deadline yet. |
 
 Large repositories may need `SEXTANT_SERVICE_CONTRIB_MAX_ARTIFACT_BYTES` raised above the default
-of 536870912 bytes (512 MiB). The service buffers each upload in memory.
+of 536870912 bytes (512 MiB). The service counts the entire request with a 64-bit limit and streams
+the payload into worker scratch. Allow disk space for one catalog per concurrent upload plus SQLite
+sorts and import ID maps. The service releases the file after publication, rejection or cancellation.
+The JSON manifest is limited separately to 64 MiB. The service accepts configured limits above 2 GiB.
+The current CLI capture still constructs an in-memory byte array, so its payload must fit a single .NET array
+(slightly under 2 GiB).
 
 A stale, unknown or already submitted fence returns 409 on submission. Renewals remain valid during
 publication until the cap. A missing claim, timeout, failure or invalid artifact resumes the original
@@ -3552,8 +3557,11 @@ It keeps the main project floor separate from each provider's project versions. 
 service checkout's clean gitlink, origin and commit. All planned provider targets and at least one version of
 each ambiguous provider path must load. The service verifies the provider sections, coverage, run and
 repository authorization. It checks main-to-provider project references against both dependency tables,
-including the pinned commit and clean state. A new provider also requires a matching service toolchain and
-configured capability.
+including the pinned commit and clean state. Only unconditional compiler references from loaded
+consumers are mandatory. Conditional and build-only references still contribute to the provider project
+floor. Every captured cross-repository dependency must have a matching snapshot edge, even when it was
+conditional or transitive. A mismatch log includes counts and up to five consumer and provider path
+pairs per direction. A new provider also requires a matching service toolchain and configured capability.
 
 The writer stages new providers under the same identities a local build would use, without advancing a
 provider branch. For an existing published provider, it resolves projects by logical identity and symbols

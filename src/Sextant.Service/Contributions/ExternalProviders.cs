@@ -66,7 +66,18 @@ internal sealed record ExternalProviderInput(ExternalProvider Pin, SnapshotRow S
         if (parent.Overlaps(owners.Keys)) throw new InvalidDataException("provider project also mapped to parent");
         var edges = new SnapshotDependencyStore(payload).GetByConsumerSnapshot(source)
             .ToDictionary(e => (e.ConsumerProjectId, e.ProviderProjectId));
-        var required = plan.ProviderReferences.ToHashSet();
+        // DependencyExtractor can only emit edges from loaded consumers. AcceptsProjects
+        // separately requires evidence for each absent literal project/TFM. If even one
+        // version survives, its unconditional path-level references are still required.
+        var consumers = parent.ToDictionary(id => id, id => projects.GetById(id)!.Value.project.RepoRelativePath);
+        var loaded = consumers.Values.ToHashSet(StringComparer.Ordinal);
+        var required = plan.ProviderReferences.Where(r => loaded.Contains(r.Consumer)).ToHashSet();
+        string ProjectPath(long id)
+        {
+            var path = projects.GetById(id)?.project.RepoRelativePath ?? $"project #{id}";
+            return owners.TryGetValue(id, out var provider) ? provider.Pin.Path + "/" + path : path;
+        }
+
         var dependencies = new ProjectDependencyStore(payload);
         foreach (var consumer in parent.Concat(owners.Keys))
         foreach (var dependency in dependencies.GetByConsumer(consumer))
@@ -92,11 +103,17 @@ internal sealed record ExternalProviderInput(ExternalProvider Pin, SnapshotRow S
                 edge.ProviderCommitSha != owner.Pin.Commit || edge.ReferenceKind != "submodule_ref" ||
                 dependency.ReferenceKind != edge.ReferenceKind || dependency.SubmodulePinnedCommit != owner.Pin.Commit)
                 throw new InvalidDataException("missing or inconsistent provider edge");
-            required.Remove((projects.GetById(consumer)!.Value.project.RepoRelativePath,
-                owner.Pin.Path + "/" + projects.GetById(target)!.Value.project.RepoRelativePath));
+            required.Remove((consumers[consumer], ProjectPath(target)));
         }
         if (edges.Count != 0 || required.Count != 0)
-            throw new InvalidDataException("provider references differ from the planned graph");
+        {
+            static string Sample(IEnumerable<(string Consumer, string Provider)> pairs) =>
+                string.Join(", ", pairs.Take(5).Select(p => $"{p.Consumer} -> {p.Provider}"));
+            var unmatched = edges.Keys.Select(e => (ProjectPath(e.ConsumerProjectId), ProjectPath(e.ProviderProjectId)));
+            throw new InvalidDataException("provider references differ from the planned graph " +
+                $"(planned references missing from payload: {required.Count} [{Sample(required)}], " +
+                $"snapshot edges without project dependencies: {edges.Count} [{Sample(unmatched)}])");
+        }
     }
 
     internal ProviderTarget Stage(SnapshotStore snapshots, SnapshotIdentity identity, long run, long now)

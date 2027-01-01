@@ -54,9 +54,9 @@ public sealed class ContributionImporter(SqliteConnection target)
         var capabilityByCanonical = manifest.Projects.ToDictionary(p => p.CanonicalId, p => p.CapabilityFingerprint);
 
         var projectMap = new Dictionary<long, long>();
-        var fileVersionMap = new Dictionary<long, long>();
-        var symbolMap = new SymbolMap(payload, requireMappedTargets: providers.Length > 0);
-        var occurrenceMap = new Dictionary<long, long>();
+        using var fileVersionMap = new ImportIdMap();
+        using var symbolMap = new SymbolMap(payload, requireMappedTargets: providers.Length > 0);
+        using var occurrenceMap = new ImportIdMap();
         var symbolsImported = 0;
 
         var owners = providers.SelectMany(p => p.Input.Projects
@@ -85,12 +85,7 @@ public sealed class ContributionImporter(SqliteConnection target)
                 var existing = targetProjects.GetSnapshotProjectRow(snapshot, logicalId)
                     ?? throw new InvalidDataException($"existing provider lacks {source.RepoRelativePath} ({source.TargetFramework})");
                 reused.Add(payloadProjectId, existing);
-                var stored = new SymbolStore(target).GetKeyIdPairsByProject(existing).ToDictionary(s => s.symbolKey, s => s.id);
-                // The worker may see different declarations at the same pin. Keep the published
-                // provider intact and require an exact key only when a fresh row references it.
-                foreach (var (key, id) in new SymbolStore(payload).GetKeyIdPairsByProject(payloadProjectId))
-                    if (stored.TryGetValue(key, out var mapped))
-                        symbolMap.Reused.Add(id, mapped);
+                MapReusedSymbols(payload, payloadProjectId, existing, symbolMap.Reused);
                 continue;
             }
 
@@ -154,6 +149,25 @@ public sealed class ContributionImporter(SqliteConnection target)
             SymbolsImported = symbolsImported,
             OccurrencesImported = occurrencesImported
         };
+    }
+
+    // A worker may see different declarations at the same pin. Resolve keys within
+    // the published project without holding both projects' entire symbol sets in memory.
+    private void MapReusedSymbols(SqliteConnection payload, long project, long existing, ImportIdMap map)
+    {
+        using var lookup = target.CreateCommand();
+        lookup.CommandText = "SELECT id FROM symbols WHERE project_id = @project AND symbol_key = @key";
+        lookup.Parameters.AddWithValue("@project", existing);
+        var key = lookup.Parameters.Add("@key", SqliteType.Text);
+        using var read = payload.CreateCommand();
+        read.CommandText = "SELECT id, symbol_key FROM symbols WHERE project_id = @project";
+        read.Parameters.AddWithValue("@project", project);
+        using var reader = read.ExecuteReader();
+        while (reader.Read())
+        {
+            key.Value = reader.GetString(1);
+            if (lookup.ExecuteScalar() is long mapped) map.Add(reader.GetInt64(0), mapped);
+        }
     }
 
     private void CopyPlanGraph(SqliteConnection payload, Dictionary<long, long> projects,
@@ -262,7 +276,7 @@ public sealed class ContributionImporter(SqliteConnection target)
     }
 
     private void CopyFilesAndVersions(
-        SqliteConnection payload, long payloadProjectId, long newProjectId, Dictionary<long, long> fileVersionMap)
+        SqliteConnection payload, long payloadProjectId, long newProjectId, ImportIdMap fileVersionMap)
     {
         var fileMap = new Dictionary<long, long>();
         using (var read = payload.CreateCommand())
@@ -301,14 +315,14 @@ public sealed class ContributionImporter(SqliteConnection target)
                 ins.Parameters.AddWithValue("@git", reader.IsDBNull(2) ? DBNull.Value : reader.GetValue(2));
                 ins.Parameters.AddWithValue("@ref", reader.IsDBNull(3) ? DBNull.Value : reader.GetString(3));
                 ins.Parameters.AddWithValue("@now", _importedAt);
-                fileVersionMap[oldFvId] = (long)ins.ExecuteScalar()!;
+                fileVersionMap.Add(oldFvId, (long)ins.ExecuteScalar()!);
             }
         }
     }
 
     private int CopySymbols(
         SqliteConnection payload, long payloadProjectId, long newProjectId,
-        Dictionary<long, long> fileVersionMap, Dictionary<long, long> symbolMap)
+        ImportIdMap fileVersionMap, ImportIdMap symbolMap)
     {
         var count = 0;
         using var read = payload.CreateCommand();
@@ -353,16 +367,22 @@ public sealed class ContributionImporter(SqliteConnection target)
             ins.Parameters.AddWithValue("@attr", reader.IsDBNull(16) ? DBNull.Value : reader.GetString(16));
             ins.Parameters.AddWithValue("@now", _importedAt);
             ins.Parameters.AddWithValue("@decl", reader.IsDBNull(18) ? DBNull.Value : reader.GetString(18));
-            symbolMap[oldId] = (long)ins.ExecuteScalar()!;
+            symbolMap.Add(oldId, (long)ins.ExecuteScalar()!);
             count++;
         }
         return count;
     }
 
-    private sealed class SymbolMap(SqliteConnection payload, bool requireMappedTargets)
+    private sealed class SymbolMap(SqliteConnection payload, bool requireMappedTargets) : IDisposable
     {
-        public Dictionary<long, long> Fresh { get; } = new();
-        public Dictionary<long, long> Reused { get; } = new();
+        public ImportIdMap Fresh { get; } = new();
+        public ImportIdMap Reused { get; } = new();
+
+        public void Dispose()
+        {
+            Fresh.Dispose();
+            Reused.Dispose();
+        }
 
         public long Resolve(long id)
         {
@@ -388,7 +408,7 @@ public sealed class ContributionImporter(SqliteConnection target)
 
     private int CopyOccurrences(
         SqliteConnection payload, Dictionary<long, long> projectMap, SymbolMap symbolMap,
-        Dictionary<long, long> fileVersionMap, Dictionary<long, long> occurrenceMap)
+        ImportIdMap fileVersionMap, ImportIdMap occurrenceMap)
     {
         var count = 0;
         using var read = payload.CreateCommand();
@@ -425,7 +445,7 @@ public sealed class ContributionImporter(SqliteConnection target)
             ins.Parameters.AddWithValue("@kind", reader.GetInt64(7));
             ins.Parameters.AddWithValue("@flags", reader.GetInt64(8));
             ins.Parameters.AddWithValue("@now", _importedAt);
-            occurrenceMap[oldId] = (long)ins.ExecuteScalar()!;
+            occurrenceMap.Add(oldId, (long)ins.ExecuteScalar()!);
             count++;
         }
         return count;
@@ -453,7 +473,7 @@ public sealed class ContributionImporter(SqliteConnection target)
 
     private void CopyComments(
         SqliteConnection payload, Dictionary<long, long> projectMap,
-        Dictionary<long, long> fileVersionMap, SymbolMap symbolMap)
+        ImportIdMap fileVersionMap, SymbolMap symbolMap)
     {
         using var read = payload.CreateCommand();
         read.CommandText =
@@ -480,7 +500,7 @@ public sealed class ContributionImporter(SqliteConnection target)
         }
     }
 
-    private void CopyDataFlow(SqliteConnection payload, Dictionary<long, long> occurrenceMap)
+    private void CopyDataFlow(SqliteConnection payload, ImportIdMap occurrenceMap)
     {
         using (var read = payload.CreateCommand())
         {

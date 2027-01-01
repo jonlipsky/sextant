@@ -51,7 +51,7 @@ public sealed class ContributionArtifact
         Manifest = manifest;
         _manifestBytes = manifestBytes;
         _payload = payload;
-        ContentAddress = ComputeContentAddress(manifest, payload);
+        ContentAddress = ComputeContentAddress(manifest, ContributionPayloadCanonicalizer.ComputeDigest(payload));
         WireHash = ComputeWireHash(manifestBytes, payload);
     }
 
@@ -110,28 +110,36 @@ public sealed class ContributionArtifact
     {
         if (bytes.Length > maxBytes)
             throw new ContributionTooLargeException(bytes.Length, maxBytes);
-        if (bytes.Length < Magic.Length + 4 || !bytes[..Magic.Length].SequenceEqual(Magic))
-            throw new ContributionFormatException("not a Sextant contribution artifact (bad magic).");
-
-        var manifestLen = BinaryPrimitives.ReadInt32BigEndian(bytes.Slice(Magic.Length, 4));
-        var headerLen = Magic.Length + 4;
-        if (manifestLen < 0 || headerLen + (long)manifestLen > bytes.Length)
+        var manifestLen = ManifestLength(bytes);
+        if (manifestLen > bytes.Length - HeaderSize)
             throw new ContributionFormatException("contribution manifest length is out of range.");
 
-        var manifestBytes = bytes.Slice(headerLen, manifestLen).ToArray();
-        var payload = bytes[(headerLen + manifestLen)..].ToArray();
+        var manifestBytes = bytes.Slice(HeaderSize, manifestLen).ToArray();
+        return new ContributionArtifact(ParseManifest(manifestBytes), manifestBytes, bytes[(HeaderSize + manifestLen)..].ToArray());
+    }
 
-        ContributionManifest manifest;
+    internal const int HeaderSize = 12;
+
+    internal static int ManifestLength(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length < HeaderSize || !bytes[..Magic.Length].SequenceEqual(Magic))
+            throw new ContributionFormatException("not a Sextant contribution artifact (bad magic).");
+        var length = BinaryPrimitives.ReadInt32BigEndian(bytes.Slice(Magic.Length, 4));
+        if (length < 0)
+            throw new ContributionFormatException("contribution manifest length is out of range.");
+        return length;
+    }
+
+    internal static ContributionManifest ParseManifest(ReadOnlySpan<byte> bytes)
+    {
         try
         {
-            manifest = ContributionManifest.FromBytes(manifestBytes);
+            return ContributionManifest.FromBytes(bytes);
         }
         catch (Exception ex)
         {
             throw new ContributionFormatException($"contribution manifest could not be parsed: {ex.Message}");
         }
-
-        return new ContributionArtifact(manifest, manifestBytes, payload);
     }
 
     /// <summary>Reads an artifact from a stream (buffered), enforcing the size limit.</summary>
@@ -149,10 +157,10 @@ public sealed class ContributionArtifact
         return ReadFrom(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), maxBytes);
     }
 
-    private static string ComputeContentAddress(ContributionManifest manifest, byte[] payload)
+    internal static string ComputeContentAddress(ContributionManifest manifest, string payloadDigest)
     {
         var canonicalManifest = manifest.CanonicalContentBytes();
-        var canonicalPayloadHash = Encoding.UTF8.GetBytes(ContributionPayloadCanonicalizer.ComputeDigest(payload));
+        var canonicalPayloadHash = Encoding.UTF8.GetBytes(payloadDigest);
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         sha.AppendData(CanonicalDigestDomain);
         sha.AppendData(canonicalManifest);
