@@ -116,6 +116,43 @@ internal sealed record ExternalProviderInput(ExternalProvider Pin, SnapshotRow S
         }
     }
 
+    // Validate already established that every provider shares the parent's run and fingerprints.
+    internal string? CompatibilityError(ContributionManifest manifest, SnapshotIdentity service)
+    {
+        // Only log bounded, single-line runtime values and fingerprints from the upload.
+        static string Display(string? value) => value is { Length: > 0 and <= 128 } &&
+            value.All(c => char.IsAsciiLetterOrDigit(c) || c is ' ' or '.' or '-' or '+') ? value : "<invalid>";
+        static string Mismatch(string component, string? worker, string expected) =>
+            $"new provider {component} differs (worker={Display(worker)}, service={Display(expected)})";
+
+        var fingerprint = Source.ToolchainFingerprint;
+        if (manifest.ProviderRuntime is not { } worker)
+        {
+            // Older captures have no way to distinguish an OS build change from a runtime change.
+            if (fingerprint != service.ToolchainFingerprint)
+                return Mismatch("toolchain fingerprint (no runtime metadata)", fingerprint, service.ToolchainFingerprint);
+        }
+        else
+        {
+            var local = ToolchainRuntime.Current;
+            if (worker.OsFamily != local.OsFamily)
+                return Mismatch("toolchain OS family", worker.OsFamily, local.OsFamily);
+            if (worker.OsArchitecture != local.OsArchitecture)
+                return Mismatch("toolchain OS architecture", worker.OsArchitecture, local.OsArchitecture);
+            if (worker.FrameworkDescription != local.FrameworkDescription)
+                return Mismatch("toolchain framework", worker.FrameworkDescription, local.FrameworkDescription);
+            if (string.IsNullOrWhiteSpace(worker.OsDescription) || worker.Fingerprint() != fingerprint ||
+                manifest.ToolchainFingerprint != fingerprint)
+                return "new provider toolchain metadata does not match the payload fingerprint";
+            if (local.OsFamily == "unknown" && fingerprint != service.ToolchainFingerprint)
+                return Mismatch("toolchain fingerprint (unknown OS)", fingerprint, service.ToolchainFingerprint);
+        }
+
+        return service.CapabilityFingerprint is { } capability && Source.CapabilityFingerprint != capability
+            ? Mismatch("capability fingerprint", Source.CapabilityFingerprint, capability)
+            : null;
+    }
+
     internal ProviderTarget Stage(SnapshotStore snapshots, SnapshotIdentity identity, long run, long now)
     {
         var repo = snapshots.EnsureProviderRepository(Pin.Repository, now);

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Microsoft.Build.Locator;
 using Sextant.Core;
+using Sextant.Core.Platform;
 using Sextant.Indexer;
 using Sextant.Service.Contributions;
 using Sextant.Service.Restore;
@@ -360,6 +361,126 @@ public class ExternalLaneTests
     {
         public ContributionAuthorization Authorize(ContributionAuthContext context) =>
             context.RepositoryRemoteUrl == Repo ? ContributionAuthorization.Allow() : ContributionAuthorization.Deny("provider");
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    [DataRow("kernel", null)]
+    [DataRow("legacy-match", null)]
+    [DataRow("legacy-mismatch", "toolchain fingerprint (no runtime metadata)")]
+    [DataRow("family", "toolchain OS family")]
+    [DataRow("arch", "toolchain OS architecture")]
+    [DataRow("framework", "toolchain framework")]
+    [DataRow("capability", "capability fingerprint")]
+    [DataRow("inconsistent", "toolchain metadata does not match the payload fingerprint")]
+    public async Task FreshProviderRequiresCompatibleRuntimeAndCapability(string scenario, string? rejection)
+    {
+        if (!MSBuildLocator.IsRegistered) MSBuildLocator.RegisterDefaults();
+        AddProvider();
+        var config = new SextantConfiguration();
+        var capability = WorkerCapability.LocalDefault;
+        var options = _options with
+        {
+            DefaultConfigHash = IndexProfileDescriptor.FromConfiguration(config).ConfigurationHash,
+            DefaultCapabilityFingerprint = capability.Fingerprint
+        };
+        var checkout = new PersistentVolumeCheckoutProvider(new ServicePaths(options.Volumes));
+        using var db = new IndexDatabase(options.CatalogDbPath);
+        using var service = SnapshotService.Start(options, new LocalIndexerSnapshotWorker(db, config, checkout,
+            capability: capability), db);
+        var job = service.EnsureSnapshotAsync(_request);
+        var claim = await Claim(service);
+        var plan = claim.Plan;
+        var artifact = await ContributionCapture.CaptureAsync(new ContributionCaptureRequest
+        {
+            Plan = plan, CheckoutRoot = _root, SolutionPath = Path.Combine(_root, plan.Solutions[0]),
+            RepositoryRemoteUrl = Repo, CommitSha = plan.Commit, TreeSha = plan.Tree, BranchName = "main",
+            Capability = scenario == "capability" ? capability with { InstalledWorkloads = ["macos"] } : capability,
+            Provenance = new() { Tenant = Repo, Producer = "test" }
+        }, config);
+        var local = ToolchainRuntime.Current;
+        Assert.AreEqual(local, artifact.Manifest.ProviderRuntime);
+        var worker = scenario switch
+        {
+            "family" => local with { OsFamily = local.OsFamily == "linux" ? "windows" : "linux" },
+            "arch" => local with { OsArchitecture = local.OsArchitecture == "X64" ? "Arm64" : "X64" },
+            "framework" => local with { FrameworkDescription = ".NET 8.0.1" },
+            "legacy-match" or "capability" => local,
+            _ => local with { OsDescription = local.OsDescription + " other-kernel" }
+        };
+        var pin = plan.Providers.Single();
+        artifact = WithProviderRuntime(artifact, pin, worker, scenario switch
+        {
+            "legacy-match" or "legacy-mismatch" => null,
+            "inconsistent" => local,
+            _ => worker
+        });
+        if (rejection == null)
+            Assert.AreEqual(200, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
+                new MemoryStream(artifact.ToArray()), null, default));
+        else
+        {
+            var line = await AssertRejected(service, claim, artifact.ToArray());
+            StringAssert.Contains(line, "new provider " + rejection);
+            if (scenario != "inconsistent")
+            {
+                var (actual, expected) = scenario switch
+                {
+                    "family" => (worker.OsFamily, local.OsFamily),
+                    "arch" => (worker.OsArchitecture, local.OsArchitecture),
+                    "framework" => (worker.FrameworkDescription, local.FrameworkDescription),
+                    "capability" => (artifact.Manifest.CapabilityFingerprint, capability.Fingerprint),
+                    _ => (worker.Fingerprint(), ToolchainFingerprint.Current)
+                };
+                StringAssert.Contains(line, $"worker={actual}, service={expected}");
+            }
+        }
+
+        var result = await job;
+        Assert.AreEqual("complete", result.Status, result.Reason);
+        Assert.AreEqual(rejection == null, service.GetStatus(result.JobId)!.Timings?.External != null);
+        var provider = _request.ToIdentity(options.DefaultConfigHash, capability.Fingerprint) with
+        {
+            RepositoryRemoteUrl = pin.Repository, CommitSha = pin.Commit, TreeSha = null
+        };
+        var stored = new SnapshotStore(db.GetConnection()).GetByIdentityHash(provider.Hash);
+        Assert.IsTrue(stored is { IsProvider: true, Status: SnapshotStatus.Complete });
+        Assert.AreEqual(ToolchainFingerprint.Current, stored.ToolchainFingerprint);
+    }
+
+    // Simulate a capture on another host, including both payload identities and the provider section.
+    private static ContributionArtifact WithProviderRuntime(ContributionArtifact artifact, ExternalProvider pin,
+        ToolchainRuntime runtime, ToolchainRuntime? reported)
+    {
+        var path = ServiceTestFixtures.NewDbPath();
+        File.WriteAllBytes(path, artifact.Payload.ToArray());
+        var main = artifact.Manifest;
+        var identity = main.ToSnapshotIdentity() with
+        {
+            ToolchainFingerprint = runtime.Fingerprint(), CapabilityFingerprint = main.CapabilityFingerprint
+        };
+        var provider = identity with { RepositoryRemoteUrl = pin.Repository, CommitSha = pin.Commit, TreeSha = null };
+        using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE snapshots SET toolchain_fingerprint = @toolchain,
+                    identity_hash = CASE WHEN is_provider = 1 THEN @provider ELSE @main END
+                """;
+            cmd.Parameters.AddWithValue("@toolchain", identity.ToolchainFingerprint);
+            cmd.Parameters.AddWithValue("@provider", provider.Hash);
+            cmd.Parameters.AddWithValue("@main", identity.Hash);
+            Assert.AreEqual(2, cmd.ExecuteNonQuery());
+            main = main with
+            {
+                ToolchainFingerprint = identity.ToolchainFingerprint, PayloadSnapshotIdentityHash = identity.Hash,
+                ProviderRuntime = reported,
+                PayloadSections = ContributionManifestBuilder.Providers(conn, main)
+                    .Select(ContributionManifestBuilder.ProviderSection).ToArray()
+            };
+        }
+        return ContributionArtifact.Create(main, File.ReadAllBytes(path));
     }
 
     [TestMethod]

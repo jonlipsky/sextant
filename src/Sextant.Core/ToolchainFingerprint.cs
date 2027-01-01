@@ -1,34 +1,32 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using Sextant.Core.Platform;
 
 namespace Sextant.Core;
 
-/// <summary>
-/// A stable fingerprint of the toolchain that produced an index, folded into a Phase-9 snapshot
-/// identity (see <see cref="SnapshotIdentity"/>). Two indexes built by a materially different runtime
-/// — a different OS, architecture, or .NET runtime version — must not be treated as interchangeable
-/// for reuse, so the fingerprint captures the coarse toolchain surface without being so specific that
-/// it needlessly invalidates on every patch. It is deterministic for a given runtime and independent
-/// of machine name, paths, and culture.
-/// </summary>
+/// <summary>The v1 snapshot identity includes the full OS description, including any kernel/build version.</summary>
 public static class ToolchainFingerprint
 {
-    /// <summary>
-    /// The fingerprint of the current runtime: a SHA-256 (hex) over the OS platform + architecture +
-    /// the .NET framework description. Stable across runs on the same toolchain, distinct across
-    /// materially different ones.
-    /// </summary>
-    public static string Current { get; } = Compute();
+    public static string Current { get; } = ToolchainRuntime.Current.Fingerprint();
+}
 
-    private static string Compute()
+/// <summary>Runtime inputs captured by a worker, plus the OS family for cross-host comparisons.</summary>
+public sealed record ToolchainRuntime(string OsFamily, string OsDescription, string OsArchitecture, string FrameworkDescription)
+{
+    public static ToolchainRuntime Current { get; } = new(
+        PlatformOperatingSystems.Detect().ToName(), RuntimeInformation.OSDescription,
+        RuntimeInformation.OSArchitecture.ToString(), RuntimeInformation.FrameworkDescription);
+
+    /// <summary>Reconstruct the existing snapshot fingerprint. The OS family is not a new identity input.</summary>
+    public string Fingerprint()
     {
         var canonical = string.Join(
             ';',
             "v=1",
-            $"os={RuntimeInformation.OSDescription}",
-            $"arch={RuntimeInformation.OSArchitecture}",
-            $"framework={RuntimeInformation.FrameworkDescription}");
+            $"os={OsDescription}",
+            $"arch={OsArchitecture}",
+            $"framework={FrameworkDescription}");
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
         return Convert.ToHexStringLower(bytes);
     }

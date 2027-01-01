@@ -3561,7 +3561,17 @@ including the pinned commit and clean state. Only unconditional compiler referen
 consumers are mandatory. Conditional and build-only references still contribute to the provider project
 floor. Every captured cross-repository dependency must have a matching snapshot edge, even when it was
 conditional or transitive. A mismatch log includes counts and up to five consumer and provider path
-pairs per direction. A new provider also requires a matching service toolchain and configured capability.
+pairs per direction.
+
+For a **new** provider, the worker and service must match on OS family, OS architecture and .NET
+framework description. The service checks the optional v3 `ProviderRuntime` details against the payload
+fingerprint and allows different kernel or OS build versions. Older captures without these details still
+require an exact toolchain fingerprint match. The configured capability fingerprint must match exactly.
+Both the CLI and service use `WorkerCapability.LocalDefault`, which does not probe optional workloads.
+
+Snapshot identity still uses the full `ToolchainFingerprint`, including `RuntimeInformation.OSDescription`.
+Where that string includes the host kernel version, a kernel upgrade changes the snapshot identity and
+can prevent reuse. The cross-host comparison applies only when importing a new external provider.
 
 The writer stages new providers under the same identities a local build would use, without advancing a
 provider branch. For an existing published provider, it resolves projects by logical identity and symbols

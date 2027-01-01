@@ -117,6 +117,10 @@ public sealed record ContributionManifest
     /// <summary>The runtime toolchain fingerprint that produced the payload (<see cref="ToolchainFingerprint.Current"/>).</summary>
     public required string ToolchainFingerprint { get; init; }
 
+    /// <summary>Optional v3 runtime provenance for validating newly shared submodule providers.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ToolchainRuntime? ProviderRuntime { get; init; }
+
     /// <summary>The producing NODE's default worker-capability fingerprint (the assembly-compat capability).</summary>
     public required string CapabilityFingerprint { get; init; }
 
@@ -198,10 +202,11 @@ public sealed record ContributionManifest
     /// because they legitimately differ between producers of identical work:
     /// <see cref="CliVersion"/>, <see cref="RoslynVersion"/>, <see cref="MsBuildVersion"/>,
     /// <see cref="SdkVersion"/>, <see cref="Workloads"/>, <see cref="ToolchainFingerprint"/>,
-    /// <see cref="Producer"/>, <see cref="ExecutionProvenance"/>, <see cref="CreatedAtUnixMs"/>, and
-    /// <see cref="Signature"/>. Every field that governs validation, authorization, or assembly
-    /// compatibility (tenant, repository, commit/tree, schema/analyzer/config versions, capability,
-    /// working-tree cleanliness, projects and their fingerprints, and payload sections) is INCLUDED.
+    /// <see cref="ProviderRuntime"/>, <see cref="Producer"/>, <see cref="ExecutionProvenance"/>,
+    /// <see cref="CreatedAtUnixMs"/>, and <see cref="Signature"/>. Every field that governs assembly
+    /// validation, authorization, or compatibility (tenant, repository, commit/tree, schema/analyzer/config
+    /// versions, capability, working-tree cleanliness, projects and their fingerprints, and payload sections)
+    /// is INCLUDED.
     /// </summary>
     public byte[] CanonicalContentBytes() =>
         JsonSerializer.SerializeToUtf8Bytes(CanonicalContent.From(this), CanonicalJson);
