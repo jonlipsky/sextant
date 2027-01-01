@@ -147,6 +147,43 @@ public class ExternalLaneTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
+    [DataRow(33, "exceeding the 32-byte limit")]
+    [DataRow(12, "bad magic")]
+    public async Task RejectedUploadLogsReasonAndFallsBack(int bytes, string reason)
+    {
+        using var db = new IndexDatabase(_options.CatalogDbPath);
+        var worker = new FakeSnapshotWorker(db);
+        using var service = SnapshotService.Start(_options with
+        {
+            Contribution = new ContributionPolicy { MaxArtifactBytes = 32 }
+        }, worker, db);
+        var job = service.EnsureSnapshotAsync(_request);
+        var claim = await Claim(service);
+        var line = await AssertRejected(service, claim, new byte[bytes]);
+        StringAssert.Contains(line, reason);
+        Assert.AreEqual("complete", (await job).Status);
+        Assert.AreEqual(1, worker.Calls);
+    }
+
+    private static async Task<string> AssertRejected(SnapshotService service, ExternalClaim claim, byte[] bytes)
+    {
+        var original = Console.Error;
+        using var log = new StringWriter();
+        try
+        {
+            Console.SetError(log);
+            Assert.AreEqual(422, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
+                new MemoryStream(bytes), "private-token", default));
+        }
+        finally { Console.SetError(original); }
+
+        var output = log.ToString();
+        Assert.IsFalse(output.Contains(claim.Fence) || output.Contains("private-token"));
+        return output.Split(Environment.NewLine).Single(l => l.StartsWith($"External attempt {claim.AttemptId} rejected:", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public async Task MismatchedContributionFallsBack()
     {
         using var db = new IndexDatabase(_options.CatalogDbPath);
@@ -265,7 +302,7 @@ public class ExternalLaneTests
         File.WriteAllText(Path.Combine(origin, ".gitignore"), "obj/\nbin/\n");
         File.Copy(Path.Combine(_root, "One", "One.csproj"), Path.Combine(origin, "Lib.csproj"));
         File.WriteAllText(Path.Combine(origin, "Lib.cs"),
-            "namespace Library; public class Api { public static int Read() => 42; }");
+            "namespace Library; public class Api { public static int Read() => 42; } public class Unused : Api { }");
         Run("git", "-C", origin, "add", ".");
         Run("git", "-C", origin, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "library");
         Run("git", "-c", "protocol.file.allow=always", "submodule", "add", origin, "vendor/lib");
@@ -306,9 +343,12 @@ public class ExternalLaneTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     [DataRow("publish")]
     [DataRow("unauthorized")]
     [DataRow("missing-edge")]
+    [DataRow("unused-symbol")]
+    [DataRow("unmatched-relationship")]
     [DataRow("unmatched-symbol")]
     public async Task ProviderPublicationAndFallbackMatchLocal(string scenario)
     {
@@ -324,7 +364,7 @@ public class ExternalLaneTests
         local.RunMigrations();
         var indexer = new LocalIndexerSnapshotWorker(local, config, checkout);
         long? firstProvider = null;
-        var rounds = scenario is "publish" or "unmatched-symbol" ? 2 : 1;
+        var rounds = scenario is "unauthorized" or "missing-edge" ? 1 : 2;
         for (var round = 0; round < rounds; round++)
         {
             if (round != 0)
@@ -349,8 +389,8 @@ public class ExternalLaneTests
             Assert.AreEqual("3", artifact.Manifest.Version);
             Assert.AreEqual(2, artifact.Manifest.Projects.Count);
             Assert.AreEqual(1L, artifact.Manifest.PayloadSections.Single().Count);
-            var tamper = scenario == "missing-edge" || scenario == "unmatched-symbol" && round == 1;
-            if (tamper)
+            var modify = scenario == "missing-edge" || round == 1 && scenario != "publish";
+            if (modify)
             {
                 var path = ServiceTestFixtures.NewDbPath();
                 File.WriteAllBytes(path, artifact.Payload.ToArray());
@@ -358,15 +398,41 @@ public class ExternalLaneTests
                 {
                     conn.Open();
                     using var cmd = conn.CreateCommand();
-                    cmd.CommandText = scenario == "missing-edge" ? "DELETE FROM snapshot_dependencies" :
-                        "UPDATE symbols SET symbol_key = 'M:Library.Api.Other' WHERE symbol_key = 'M:Library.Api.Read'";
+                    // Change one key to produce both a worker-only and a stored-only symbol.
+                    cmd.CommandText = scenario switch
+                    {
+                        "missing-edge" => "DELETE FROM snapshot_dependencies",
+                        "unmatched-symbol" => "UPDATE symbols SET symbol_key = 'M:Library.Api.Other' WHERE symbol_key = 'M:Library.Api.Read'",
+                        _ => "UPDATE symbols SET symbol_key = 'T:Library.WorkerOnly' WHERE symbol_key = 'T:Library.Unused'"
+                    };
                     Assert.AreEqual(1, cmd.ExecuteNonQuery());
+                    if (scenario == "unmatched-relationship")
+                    {
+                        cmd.CommandText = """
+                            INSERT INTO relationships (from_symbol_id, to_symbol_id, kind)
+                            SELECT a.id, b.id, 0 FROM symbols a, symbols b
+                            WHERE a.symbol_key = 'T:Demo.Two' AND b.symbol_key = 'T:Library.WorkerOnly'
+                            """;
+                        Assert.AreEqual(1, cmd.ExecuteNonQuery());
+                    }
                 }
                 artifact = ContributionArtifact.Create(artifact.Manifest, File.ReadAllBytes(path));
             }
-            var reject = tamper || scenario == "unauthorized";
-            Assert.AreEqual(reject ? 422 : 200, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
-                new MemoryStream(artifact.ToArray()), null, default));
+            var reject = scenario == "unauthorized" || modify && scenario != "unused-symbol";
+            if (reject)
+            {
+                var line = await AssertRejected(service, claim, artifact.ToArray());
+                if (scenario is "unmatched-symbol" or "unmatched-relationship")
+                {
+                    StringAssert.Contains(line, "Lib.csproj");
+                    StringAssert.Contains(line, scenario == "unmatched-symbol" ? "M:Library.Api.Other" : "T:Library.WorkerOnly");
+                }
+            }
+            else
+            {
+                Assert.AreEqual(200, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
+                    new MemoryStream(artifact.ToArray()), null, default));
+            }
             var result = await job;
             Assert.AreEqual("complete", result.Status, result.Reason);
             Assert.AreEqual(!reject, service.GetStatus(result.JobId)!.Timings?.External != null);
@@ -381,6 +447,18 @@ public class ExternalLaneTests
             firstProvider ??= edge.ProviderSnapshotId;
             Assert.AreEqual(firstProvider, edge.ProviderSnapshotId);
             Assert.AreEqual(pin.Commit, edge.ProviderCommitSha);
+            if (scenario == "unused-symbol" && round == 1)
+            {
+                var symbols = new SymbolStore(db.GetConnection());
+                Assert.IsNotNull(symbols.GetBySymbolKey("T:Library.Unused", edge.ProviderProjectId));
+                Assert.IsNull(symbols.GetBySymbolKey("T:Library.WorkerOnly", edge.ProviderProjectId));
+                var read = symbols.GetBySymbolKey("M:Library.Api.Read", edge.ProviderProjectId)!;
+                using var usage = db.GetConnection().CreateCommand();
+                usage.CommandText = "SELECT COUNT(*) FROM occurrences WHERE in_project_id = @consumer AND target_symbol_id = @read";
+                usage.Parameters.AddWithValue("@consumer", edge.ConsumerProjectId);
+                usage.Parameters.AddWithValue("@read", read.Id);
+                Assert.IsTrue((long)usage.ExecuteScalar()! > 0);
+            }
             var published = new SnapshotStore(db.GetConnection()).GetSnapshotsForRetention();
             Assert.AreEqual(1, published.Count(s => s.isProvider));
             Assert.AreEqual(round + 2, published.Count, "a rejected import must roll back every staged snapshot");

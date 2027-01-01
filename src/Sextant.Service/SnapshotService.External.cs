@@ -31,7 +31,11 @@ public sealed partial class SnapshotService
         }
         catch (Exception ex) when (ex is ContributionFormatException or ContributionTooLargeException or InvalidDataException)
         {
-            return FailExternal(id, fence) ? 422 : 409;
+            if (!FailExternal(id, fence)) return 409;
+            // Manifest parse details after the colon can contain arbitrary values from the upload.
+            var reason = ex is ContributionFormatException ? ex.Message.Split(':', 2)[0] : ex.Message;
+            Console.Error.WriteLine($"External attempt {id} rejected: {reason.ReplaceLineEndings(" ")}");
+            return 422;
         }
         var result = _external.Submit(id, fence, new(artifact, token));
         if (result == null) return 409;
@@ -104,7 +108,7 @@ public sealed partial class SnapshotService
             }
             catch (InvalidDataException ex) when (!LeaseLost)
             {
-                Console.Error.WriteLine($"External attempt {attempt.Id} rejected: {ex.Message}; producing locally.");
+                Console.Error.WriteLine($"External attempt {attempt.Id} rejected: {ex.Message.ReplaceLineEndings(" ")}; producing locally.");
                 return null;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException && !LeaseLost)
