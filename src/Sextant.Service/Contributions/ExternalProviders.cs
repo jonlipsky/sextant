@@ -137,8 +137,8 @@ internal sealed record ExternalProviderInput(ExternalProvider Pin, SnapshotRow S
             var local = ToolchainRuntime.Current;
             if (worker.OsFamily != local.OsFamily)
                 return Mismatch("toolchain OS family", worker.OsFamily, local.OsFamily);
-            if (worker.OsArchitecture != local.OsArchitecture)
-                return Mismatch("toolchain OS architecture", worker.OsArchitecture, local.OsArchitecture);
+            // The host architecture is not compared: parents captured on another architecture are
+            // already published under the service's identity, and source indexing does not depend on it.
             if (worker.FrameworkDescription != local.FrameworkDescription)
                 return Mismatch("toolchain framework", worker.FrameworkDescription, local.FrameworkDescription);
             if (string.IsNullOrWhiteSpace(worker.OsDescription) || worker.Fingerprint() != fingerprint ||

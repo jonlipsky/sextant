@@ -3563,9 +3563,10 @@ floor. Every captured cross-repository dependency must have a matching snapshot 
 conditional or transitive. A mismatch log includes counts and up to five consumer and provider path
 pairs per direction.
 
-For a **new** provider, the worker and service must match on OS family, OS architecture and .NET
-framework description. The service checks the optional v3 `ProviderRuntime` details against the payload
-fingerprint and allows different kernel or OS build versions. Older captures without these details still
+For a **new** provider, the worker and service must match on OS family and .NET framework description.
+The service checks the optional v3 `ProviderRuntime` details against the payload fingerprint and allows
+different kernel or OS build versions and a different host architecture (an x64 worker can feed an arm64
+service, as it already does for parent snapshots). Older captures without these details still
 require an exact toolchain fingerprint match. The configured capability fingerprint must match exactly.
 Both the CLI and service use `WorkerCapability.LocalDefault`, which does not probe optional workloads.
 
