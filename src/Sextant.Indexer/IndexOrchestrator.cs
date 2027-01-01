@@ -223,6 +223,9 @@ public sealed class IndexOrchestrator
         // interrupt an open batch, including the final transaction that selects the snapshot.
         ValueTask YieldBetweenBatches() => !session.IsOpen && LendWriter != null
             ? LendWriter().DisposeAsync() : ValueTask.CompletedTask;
+        // The session is a raw BEGIN on the shared connection: a publish that borrowed the writer while it
+        // is open would write inside this run's transaction. Lend only while no batch is open.
+        IAsyncDisposable? LendIfIdle() => !session.IsOpen ? LendWriter?.Invoke() : null;
 
         using var symbolInsert = symbolStore.CreateInsertCommand();
         using var referenceInsert = referenceStore.CreateInsertCommand();
@@ -241,7 +244,7 @@ public sealed class IndexOrchestrator
         var repoRoot = ResolveRepoRoot(solution, snapshotContext);
         if (repoRoot != null)
         {
-            await using var publish = LendWriter?.Invoke();
+            await using var publish = LendIfIdle();
             submodules = string.IsNullOrEmpty(snapshotContext?.CheckoutDir)
                 ? await SubmoduleDiscoverer(repoRoot)
                 : await CheckoutSubmoduleDiscovery.DiscoverVerifiedAsync(_discoverSubmodules, repoRoot, cancellationToken);
@@ -310,7 +313,7 @@ public sealed class IndexOrchestrator
             && Environment.GetEnvironmentVariable("SEXTANT_SERVICE_PROJECT_REUSE")?.ToLowerInvariant() is not ("false" or "0" or "off");
         var projectInputs = reuseEnabled ? new ProjectInputs(_profile.ConfigurationHash, effectiveCtx!, submodules, repoRoot) : null;
         Dictionary<ProjectId, string> inputs;
-        await using (LendWriter?.Invoke())
+        await using (LendIfIdle())
             inputs = projectInputs == null ? [] : await projectInputs.ComputeAsync(solution, cancellationToken);
         var reuse = new ProjectReuse(conn, inputs, projectInputs?.Failures, effectiveCtx?.CheckoutDir ?? repoRoot);
 
@@ -794,7 +797,7 @@ public sealed class IndexOrchestrator
         async Task ExtractSymbolsOfProjectAsync(Project listedProject)
         {
             Project project;
-            await using (LendWriter?.Invoke())
+            await using (LendIfIdle())
                 project = (await symbolWindows.OfAsync(listedProject.Id, cancellationToken)).Project ?? listedProject;
             symbolWindows.ReleaseBefore(symbolWindows.WindowOf(project.Id));
             symbolWindows.Reached(symbolWindows.WindowOf(project.Id));
@@ -846,7 +849,7 @@ public sealed class IndexOrchestrator
             List<Sextant.Core.SymbolInfo> symbols;
             bool compilationAvailable;
             long compileMs;
-            await using (LendWriter?.Invoke())
+            await using (LendIfIdle())
             {
                 if (metrics != null) walkStartedMs = prefetch.NowMs;
                 timedCompilation = await symbolWindows.CompileAsync(project.Id, cancellationToken);
@@ -1223,7 +1226,8 @@ public sealed class IndexOrchestrator
             }
 
             await ParallelExtractionPipeline.RunAsync(
-                projectDescriptors, ExtractOne, PersistProject, _parallelism, cancellationToken, LendWriter);
+                projectDescriptors, ExtractOne, PersistProject, _parallelism, cancellationToken,
+                LendWriter == null ? null : () => LendIfIdle()!);
             occurrenceWindows.ReleaseAll();
             skeletons = null;
         }
@@ -1256,7 +1260,7 @@ public sealed class IndexOrchestrator
                 ProjectCount = totalProjects
             });
             Compilation? compilation;
-            await using (LendWriter?.Invoke())
+            await using (LendIfIdle())
                 compilation = await project.GetCompilationAsync(cancellationToken);
             if (compilation == null) continue;
 
@@ -1318,7 +1322,7 @@ public sealed class IndexOrchestrator
                 ProjectCount = totalProjects
             });
             Compilation? compilation;
-            await using (LendWriter?.Invoke())
+            await using (LendIfIdle())
                 compilation = await project.GetCompilationAsync(cancellationToken);
             if (compilation == null) continue;
 
@@ -1487,7 +1491,7 @@ public sealed class IndexOrchestrator
                 ProjectCount = totalProjects
             });
             Compilation? compilation;
-            await using (LendWriter?.Invoke())
+            await using (LendIfIdle())
                 compilation = await project.GetCompilationAsync(cancellationToken);
             if (compilation == null) continue;
 
