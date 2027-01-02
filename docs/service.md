@@ -3585,6 +3585,13 @@ Only symbols referenced by newly imported rows must resolve. The provider's stor
 remain intact. Both paths remap solution membership, project dependencies, snapshot dependencies
 and cross-repository occurrences.
 
+An upload can finish a provider left pending, failed or partial by an earlier run. The writer restages
+the same snapshot under the upload's run, replaces its stale coverage and unpublished projects, and
+keeps projects still pinned by published parents. The same compatibility checks apply as for a new
+provider. If a local build lent the writer and owns the unfinished provider, the upload is rejected.
+The local build finishes its turn before fallback can start. A failed publish rolls back the restaging
+along with the parent.
+
 Nested project-bearing submodules, multiple paths for the same required pin, dirty or unverifiable pins,
 explicit rebuilds and nondefault restore or SDK-pin policies stay local. Incompatible uploads, including
 missing links, provider growth or an unresolved reference to a reused provider, log a rejection and

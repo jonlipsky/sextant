@@ -80,7 +80,7 @@ public class WriteGatePriorityTests
         var publish = gate.ResumeAsync(upload, publishRepository: "other");
         Assert.IsFalse(publish.IsCompleted);
 
-        var window = gate.AllowExternalPublish(refresh, "local", () => { });
+        var window = gate.AllowExternalPublish(refresh, "local", () => { }, runId: 17);
         await publish.WaitAsync(Settle);
         Assert.IsTrue(gate.Owns(upload));
         Assert.IsFalse(gate.Owns(refresh));
@@ -88,8 +88,10 @@ public class WriteGatePriorityTests
         Assert.IsFalse(maintenance.IsCompleted);
         var close = window.DisposeAsync().AsTask();
         Assert.IsFalse(close.IsCompleted);
+        Assert.AreEqual(17L, gate.LendingRunId, "A closing window still protects the suspended run.");
         gate.Release();
         await close.WaitAsync(Settle);
+        Assert.IsNull(gate.LendingRunId);
         Assert.IsTrue(gate.Owns(refresh));
         Assert.IsTrue(gate.Produced(refresh));
         Assert.IsFalse(released.IsCompleted);

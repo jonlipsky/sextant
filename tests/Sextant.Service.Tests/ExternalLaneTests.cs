@@ -214,21 +214,39 @@ public class ExternalLaneTests
     }
 
     [TestMethod]
-    public async Task UploadPublishesWhileAnotherRepositoryIsStillIndexing()
+    [DoNotParallelize]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task BorrowedUploadRespectsProvidersBeingBuiltLocally(bool sharedProvider)
     {
         if (!MSBuildLocator.IsRegistered) MSBuildLocator.RegisterDefaults();
+        if (sharedProvider) AddProvider();
         const string localRepo = "https://github.com/other/local";
         var localRoot = Path.Combine(_options.Volumes.CheckoutRoot, ServicePaths.RepoDirectoryName(localRepo));
         Run("git", "clone", "--local", _root, localRoot);
         Run("git", "-C", localRoot, "remote", "set-url", "origin", localRepo);
-        Run("dotnet", "restore", Path.Combine(localRoot, "Both.slnx"));
-        Run("dotnet", "restore", "Both.slnx");
+        if (sharedProvider)
+        {
+            Run("git", "-C", localRoot, "-c", "protocol.file.allow=always", "submodule", "update", "--init");
+            Run("git", "-C", Path.Combine(localRoot, "vendor/lib"), "remote", "set-url", "origin", Library);
+        }
+        var solution = sharedProvider ? "solutions/Both.slnx" : "Both.slnx";
+        Run("dotnet", "restore", Path.Combine(localRoot, solution));
+        Run("dotnet", "restore", solution);
         var config = new SextantConfiguration();
         var options = _options with { DefaultConfigHash = IndexProfileDescriptor.FromConfiguration(config).ConfigurationHash };
         using var db = new IndexDatabase(options.CatalogDbPath);
         var indexer = new LocalIndexerSnapshotWorker(db, config,
             new PersistentVolumeCheckoutProvider(new ServicePaths(options.Volumes)));
-        var staging = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var localRequest = _request with { RepositoryRemoteUrl = localRepo };
+        var checkpointIdentity = localRequest.ToIdentity(options.DefaultConfigHash);
+        if (sharedProvider)
+            checkpointIdentity = checkpointIdentity with
+            {
+                RepositoryRemoteUrl = Library, CommitSha = GitStateProbe.Default.Capture(Path.Combine(_root, "vendor/lib"))!.Head,
+                TreeSha = null
+            };
+        var staging = new TaskCompletionSource<SnapshotRow>(TaskCreationOptions.RunContinuationsAsynchronously);
         var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var worker = new FakeSnapshotWorker(db)
         {
@@ -236,13 +254,13 @@ public class ExternalLaneTests
             {
                 var hash = request.ToIdentity(options.DefaultConfigHash).Hash;
                 // Hold the first real indexer checkpoint AFTER registration committed pending rows.
-                IAsyncDisposable Checkpoint()
+                IAsyncDisposable Checkpoint(long? run)
                 {
-                    var pending = !staging.Task.IsCompleted &&
-                        new SnapshotStore(db.GetConnection()).GetByIdentityHash(hash)?.Status == SnapshotStatus.Pending;
-                    var window = request.AllowExternalPublish!();
-                    if (!pending) return window;
-                    staging.SetResult();
+                    var row = staging.Task.IsCompleted ? null :
+                        new SnapshotStore(db.GetConnection()).GetByIdentityHash(checkpointIdentity.Hash);
+                    var window = request.AllowExternalPublish!(run);
+                    if (row is not { Status: SnapshotStatus.Pending }) return window;
+                    staging.SetResult(row);
                     return new HeldWindow(window, resume.Task.WaitAsync(ct));
                 }
                 return indexer.ProduceAsync(request with { AllowExternalPublish = Checkpoint }, hash,
@@ -259,17 +277,25 @@ public class ExternalLaneTests
             RepositoryRemoteUrl = Repo, CommitSha = claim.Plan.Commit, TreeSha = claim.Plan.Tree, BranchName = "main",
             Provenance = new() { Tenant = Repo, Producer = "test" }
         }, config);
-        var localRequest = _request with { RepositoryRemoteUrl = localRepo };
         var local = service.EnsureSnapshotAsync(localRequest);
         var limit = TimeSpan.FromSeconds(30);
         try
         {
             await staging.Task.WaitAsync(limit);
-            Assert.AreEqual(200, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
-                new MemoryStream(artifact.ToArray()), null, default).WaitAsync(limit));
-            var published = await job.WaitAsync(limit);
-            Assert.AreEqual("complete", published.Status, published.Reason);
-            Assert.AreEqual(claim.AttemptId, service.GetStatus(published.JobId)!.Timings!.External!.AttemptId);
+            if (sharedProvider)
+            {
+                var line = await AssertRejected(service, claim, artifact.ToArray()).WaitAsync(limit);
+                StringAssert.Contains(line, "provider is being built by an in-flight local production");
+                Assert.AreEqual(1, worker.Calls, "The fallback must wait for the lender.");
+            }
+            else
+            {
+                Assert.AreEqual(200, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
+                    new MemoryStream(artifact.ToArray()), null, default).WaitAsync(limit));
+                var published = await job.WaitAsync(limit);
+                Assert.AreEqual("complete", published.Status, published.Reason);
+                Assert.AreEqual(claim.AttemptId, service.GetStatus(published.JobId)!.Timings!.External!.AttemptId);
+            }
             Assert.IsFalse(local.IsCompleted);
             var running = service.GetStatusByIdentity(localRequest.ToIdentity(options.DefaultConfigHash).Hash)!.Job;
             Assert.AreEqual(SnapshotJobStatus.Running, running.Status);
@@ -279,8 +305,22 @@ public class ExternalLaneTests
 
         var indexed = await local.WaitAsync(limit);
         Assert.AreEqual("complete", indexed.Status, indexed.Reason);
-        Assert.AreNotEqual((await job).SnapshotId, indexed.SnapshotId);
-        Assert.AreEqual(1, worker.Calls);
+        var result = await job.WaitAsync(limit);
+        Assert.AreEqual("complete", result.Status, result.Reason);
+        Assert.AreNotEqual(result.SnapshotId, indexed.SnapshotId);
+        Assert.AreEqual(sharedProvider ? 2 : 1, worker.Calls);
+        if (sharedProvider)
+        {
+            var staged = await staging.Task;
+            using var reader = db.CreateReadOnlyConnection();
+            var snapshots = new SnapshotStore(reader);
+            var provider = snapshots.GetById(staged.Id)!;
+            Assert.AreEqual(SnapshotStatus.Complete, provider.Status);
+            Assert.AreEqual(staged.RunId, provider.RunId);
+            Assert.AreEqual(snapshots.GetById(indexed.SnapshotId!.Value)!.RunId, provider.RunId);
+            ProviderGraph(db, indexed.SnapshotId.Value, Path.Combine(localRoot, solution));
+            ProviderGraph(db, result.SnapshotId!.Value, Path.Combine(_root, solution));
+        }
         Assert.AreEqual(0, service.WriterTraceViolationsForTesting);
     }
 
@@ -296,7 +336,7 @@ public class ExternalLaneTests
             {
                 if (request.RepositoryRemoteUrl != Repo)
                 {
-                    await using (request.AllowExternalPublish!())
+                    await using (request.AllowExternalPublish!(null))
                     {
                         started.SetResult();
                         await self.Gate.Task.WaitAsync(ct);
@@ -472,6 +512,98 @@ public class ExternalLaneTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
+    [DataRow(SnapshotStatus.Pending, false)]
+    [DataRow(SnapshotStatus.Failed, false)]
+    [DataRow(SnapshotStatus.Partial, false)]
+    [DataRow(SnapshotStatus.Failed, true)]
+    public async Task ExternalPublishRestagesOrphanedProviderAtomically(string status, bool reject)
+    {
+        if (!MSBuildLocator.IsRegistered) MSBuildLocator.RegisterDefaults();
+        AddProvider();
+        var config = new SextantConfiguration();
+        var options = _options with { DefaultConfigHash = IndexProfileDescriptor.FromConfiguration(config).ConfigurationHash };
+        using var db = new IndexDatabase(options.CatalogDbPath);
+        db.RunMigrations();
+        var conn = db.GetConnection();
+        var snapshots = new SnapshotStore(conn);
+        var coverage = new SnapshotCoverageStore(conn);
+        var runs = new IndexRunStore(conn);
+        var run = runs.BeginRun("full", 1);
+        var identity = _request.ToIdentity(options.DefaultConfigHash) with
+        {
+            RepositoryRemoteUrl = Library, CommitSha = GitStateProbe.Default.Capture(Path.Combine(_root, "vendor/lib"))!.Head,
+            TreeSha = null
+        };
+        var repo = snapshots.EnsureProviderRepository(Library, 1);
+        var commit = snapshots.EnsureCommit(repo, identity.CommitSha, null, 1);
+        var (id, _, _) = snapshots.BeginPending(identity, repo, commit, run, 1, isProvider: true);
+        // A crashed run can leave committed project batches, including the same file the capture imports.
+        var project = new ProjectIdentity
+        {
+            GitRemoteUrl = Library, RepoRelativePath = "Lib.csproj", TargetFramework = "net10.0",
+            CanonicalId = CanonicalIdGenerator.Generate(Library, "Lib.csproj", "net10.0")
+        };
+        var logical = snapshots.EnsureLogicalProject(repo, project.CanonicalId, project.RepoRelativePath, project.TargetFramework, 1);
+        var version = new ProjectStore(conn).UpsertSnapshotProject(project, id, logical, 1);
+        snapshots.MapProject(id, version);
+        var file = new FileStore(conn).ResolveFileVersionId(version, "Lib.cs", new byte[32]);
+        coverage.Record(id, new SnapshotCoverage { Verdict = SnapshotCoverageVerdict.Partial, Reasons = ["old"] }, 1);
+        snapshots.MarkStatus(id, status);
+        var original = snapshots.GetById(id);
+        if (reject)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TEMP TRIGGER reject_provider BEFORE UPDATE OF status ON snapshots
+                WHEN NEW.is_provider = 1 AND NEW.status = 'complete' BEGIN SELECT RAISE(IGNORE); END;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        var worker = new FakeSnapshotWorker(db, FakeSnapshotWorker.Unsupported("no local rebuild"));
+        using var service = SnapshotService.Start(options, worker, db);
+        Assert.AreEqual(IndexRunState.Abandoned, runs.GetById(run)!.Status);
+        var job = service.EnsureSnapshotAsync(_request);
+        var claim = await Claim(service);
+        var solution = Path.Combine(_root, claim.Plan.Solutions.Single());
+        var artifact = await ContributionCapture.CaptureAsync(new ContributionCaptureRequest
+        {
+            Plan = claim.Plan, CheckoutRoot = _root, SolutionPath = solution, RepositoryRemoteUrl = Repo,
+            CommitSha = claim.Plan.Commit, TreeSha = claim.Plan.Tree, BranchName = "main",
+            Provenance = new() { Tenant = Repo, Producer = "test" }
+        }, config);
+
+        if (reject)
+        {
+            StringAssert.Contains(await AssertRejected(service, claim, artifact.ToArray()), "provider snapshot could not be completed");
+            await job;
+            Assert.AreEqual(original, snapshots.GetById(id));
+            Assert.AreEqual("old", coverage.Get(id)!.Reasons.Single());
+            Assert.AreEqual(version, snapshots.GetSnapshotProjectIds(id).Single());
+            CollectionAssert.AreEqual(new byte[32], new FileStore(conn).GetFileVersion(file)!.Value.contentHash);
+            Assert.AreEqual(1, snapshots.GetSnapshotsForRetention().Count);
+            Assert.AreEqual(1, runs.GetAllRuns().Count);
+            return;
+        }
+
+        Assert.AreEqual(200, await service.CompleteExternalAsync(claim.AttemptId, claim.Fence,
+            new MemoryStream(artifact.ToArray()), null, default));
+        var result = await job;
+        Assert.AreEqual("complete", result.Status, result.Reason);
+        Assert.AreEqual(0, worker.Calls);
+        var parent = snapshots.GetById(result.SnapshotId!.Value)!;
+        var provider = snapshots.GetById(id)!;
+        Assert.AreEqual(SnapshotStatus.Complete, parent.Status);
+        Assert.AreEqual(SnapshotStatus.Complete, provider.Status);
+        Assert.AreEqual(runs.GetLastCompleteRun()!.Id, provider.RunId);
+        Assert.AreEqual(parent.RunId, provider.RunId);
+        Assert.AreEqual(SnapshotCoverageVerdict.Complete, coverage.Get(id)!.Verdict);
+        Assert.AreEqual(id, new SnapshotDependencyStore(conn).GetByConsumerSnapshot(parent.Id).Single().ProviderSnapshotId);
+        ProviderGraph(db, parent.Id, solution);
+    }
+
+    [TestMethod]
     public void DirtyProviderPreventsPlacementAndInvalidatesAnExistingPlan()
     {
         AddProvider();
@@ -634,6 +766,7 @@ public class ExternalLaneTests
     [TestMethod]
     [DoNotParallelize]
     [DataRow("publish")]
+    [DataRow("interrupted-growth")]
     [DataRow("unauthorized")]
     [DataRow("missing-edge")]
     [DataRow("orphan-edge")]
@@ -676,7 +809,8 @@ public class ExternalLaneTests
         local.RunMigrations();
         var indexer = new LocalIndexerSnapshotWorker(local, config, checkout);
         long? firstProvider = null;
-        var rounds = scenario is "publish" or "unused-symbol" or "unmatched-relationship" or "unmatched-symbol" ? 2 : 1;
+        var firstCommit = _request.CommitSha;
+        var rounds = scenario is "publish" or "interrupted-growth" or "unused-symbol" or "unmatched-relationship" or "unmatched-symbol" ? 2 : 1;
         for (var round = 0; round < rounds; round++)
         {
             if (round != 0)
@@ -702,7 +836,7 @@ public class ExternalLaneTests
             Assert.AreEqual("3", artifact.Manifest.Version);
             Assert.AreEqual(2, artifact.Manifest.Projects.Count);
             Assert.AreEqual(1L, artifact.Manifest.PayloadSections.Single().Count);
-            var modify = scenario is "missing-edge" or "orphan-edge" or "missing-both" || round == 1 && scenario != "publish";
+            var modify = scenario is "missing-edge" or "orphan-edge" or "missing-both" || round == 1 && scenario is not ("publish" or "interrupted-growth");
             if (modify)
             {
                 var path = ServiceTestFixtures.NewDbPath();
@@ -775,6 +909,22 @@ public class ExternalLaneTests
             firstProvider ??= edge.ProviderSnapshotId;
             Assert.AreEqual(firstProvider, edge.ProviderSnapshotId);
             Assert.AreEqual(pin.Commit, edge.ProviderCommitSha);
+            if (scenario == "interrupted-growth")
+            {
+                // A previous parent still pins this project's symbols when a later local run
+                // reopens the provider for growth and dies before publishing.
+                if (round == 0)
+                {
+                    var run = new IndexRunStore(db.GetConnection()).BeginRun("full", 1);
+                    new SnapshotStore(db.GetConnection()).RestageForRun(edge.ProviderSnapshotId, run);
+                }
+                else
+                {
+                    var history = new SnapshotDependencyStore(db.GetConnection()).FindCrossRepositoryUsages(
+                        Library, "M:Library.Api.Read", new CrossRepoUsageScope { ConsumerCommitSha = firstCommit }, null);
+                    Assert.IsTrue(history.Count > 0);
+                }
+            }
             if (scenario == "unused-symbol" && round == 1)
             {
                 var symbols = new SymbolStore(db.GetConnection());
@@ -795,7 +945,7 @@ public class ExternalLaneTests
 
     private static string ProviderGraph(IndexDatabase db, long snapshot, string solution)
     {
-        var conn = db.GetConnection();
+        using var conn = db.CreateReadOnlyConnection();
         var snapshots = new SnapshotStore(conn);
         var links = new SnapshotDependencyStore(conn);
         var edge = links.GetByConsumerSnapshot(snapshot).Single();

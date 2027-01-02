@@ -179,16 +179,50 @@ internal sealed record ExternalProviderInput(ExternalProvider Pin, SnapshotRow S
         return "other capability inputs";
     }
 
-    internal ProviderTarget Stage(SnapshotStore snapshots, SnapshotIdentity identity, long run, long now)
+    internal ProviderTarget Stage(SqliteConnection catalog, SnapshotStore snapshots, SnapshotIdentity identity,
+        long run, long now, long? lendingRun)
     {
         var repo = snapshots.EnsureProviderRepository(Pin.Repository, now);
         var commit = snapshots.EnsureCommit(repo, Pin.Commit, null, now);
         var provider = identity with { RepositoryRemoteUrl = Pin.Repository, CommitSha = Pin.Commit, TreeSha = null };
         var (id, existed, status) = snapshots.BeginPending(provider, repo, commit, run, now, isProvider: true);
-        if (existed && (status is not (SnapshotStatus.Complete or SnapshotStatus.Superseded) ||
-            snapshots.GetById(id) is not { IsProvider: true }))
-            throw new InvalidDataException("provider generation requires a local rebuild");
-        return new(this, id, repo, existed);
+        if (!existed) return new(this, id, repo, Reused: false);
+        if (snapshots.GetById(id) is not { IsProvider: true } row)
+            throw new InvalidDataException("provider identity belongs to a non-provider snapshot");
+        if (status is SnapshotStatus.Complete or SnapshotStatus.Superseded)
+            return new(this, id, repo, Reused: true);
+
+        // The only concurrent local run is the one lending the writer. A failed run can
+        // leave even its ledger entry in staging if best-effort abandonment failed.
+        if (lendingRun != null && row.RunId == lendingRun)
+            throw new InvalidDataException("provider is being built by an in-flight local production");
+
+        snapshots.RestageForRun(id, run);
+        new SnapshotCoverageStore(catalog).Delete(id);
+        DiscardUnpublishedProjects(catalog, id);
+        return new(this, id, repo, Reused: false);
+    }
+
+    private static void DiscardUnpublishedProjects(SqliteConnection catalog, long snapshot)
+    {
+        // Local batches may have committed files and symbols that would collide with
+        // the import. An interrupted provider growth can also have older projects still
+        // used by published parents. Preserve those and their dependencies intact.
+        using var cmd = catalog.CreateCommand();
+        cmd.CommandText = """
+            WITH RECURSIVE pinned(id) AS (
+                SELECT d.provider_project_id FROM snapshot_dependencies d
+                JOIN snapshots s ON s.id = d.consumer_snapshot_id
+                WHERE d.provider_snapshot_id = @snapshot AND s.status IN ('complete', 'superseded')
+                UNION
+                SELECT d.dependency_project_id FROM project_dependencies d JOIN pinned p ON p.id = d.consumer_project_id
+            )
+            DELETE FROM projects WHERE snapshot_id = @snapshot AND id NOT IN (SELECT id FROM pinned)
+                AND NOT EXISTS (SELECT 1 FROM snapshot_projects sp
+                                WHERE sp.project_id = projects.id AND sp.snapshot_id <> @snapshot);
+            """;
+        cmd.Parameters.AddWithValue("@snapshot", snapshot);
+        cmd.ExecuteNonQuery();
     }
 }
 

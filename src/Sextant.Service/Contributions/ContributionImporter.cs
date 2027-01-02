@@ -80,14 +80,16 @@ public sealed class ContributionImporter(SqliteConnection target)
             }
             var logicalId = targetSnapshots.EnsureLogicalProject(
                 repository, source.LogicalCanonicalId, source.RepoRelativePath, source.TargetFramework, now);
-            if (provider is { Reused: true })
+            // A restaged provider can retain projects pinned by an earlier published parent.
+            if (provider != null && targetProjects.GetSnapshotProjectRow(snapshot, logicalId) is long existing)
             {
-                var existing = targetProjects.GetSnapshotProjectRow(snapshot, logicalId)
-                    ?? throw new InvalidDataException($"existing provider lacks {source.RepoRelativePath} ({source.TargetFramework})");
                 reused.Add(payloadProjectId, existing);
                 MapReusedSymbols(payload, payloadProjectId, existing, symbolMap.Reused);
                 continue;
             }
+
+            if (provider is { Reused: true })
+                throw new InvalidDataException($"existing provider lacks {source.RepoRelativePath} ({source.TargetFramework})");
 
             var identity = new ProjectIdentity
             {

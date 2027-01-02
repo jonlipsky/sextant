@@ -38,6 +38,7 @@ internal sealed class WriteGate
     // A local production can lend the connection without ending its scheduling turn. Only an
     // uploaded artifact for another repository may borrow it, never another build or retention.
     private string? _lendingRepository;
+    private long? _lendingRunId;
     private Task? _borrower;
     private TaskCompletionSource? _returned;
     private bool _holderIsPriority;
@@ -304,13 +305,14 @@ internal sealed class WriteGate
 
     // Open only outside a transaction, with no live readers. Closing stops new loans and ALWAYS
     // waits for the borrower, even on cancellation or an exception in the local worker.
-    internal IAsyncDisposable AllowExternalPublish(Task turn, string repository, Action checkLease)
+    internal IAsyncDisposable AllowExternalPublish(Task turn, string repository, Action checkLease, long? runId = null)
     {
         lock (_lock)
         {
             if (!_held || _holderTurn != turn || _borrower != null || _lendingRepository != null)
                 throw new InvalidOperationException("Only the local writer can lend its turn.");
             _lendingRepository = repository;
+            _lendingRunId = runId;
             TryLendLocked();
             return new PublishWindow(this, checkLease);
         }
@@ -343,6 +345,13 @@ internal sealed class WriteGate
         _borrower = next.Turn.Task;
         _returned = NewHoldSignal();
         next.Turn.SetResult();
+    }
+
+    // Closing a window clears the repository to stop new loans, but its run still owns
+    // pending rows until the current borrower returns. Each new window sets its own ID.
+    internal long? LendingRunId
+    {
+        get { lock (_lock) return _borrower == null ? null : _lendingRunId; }
     }
 
     internal bool IsBorrowed(Task turn)
