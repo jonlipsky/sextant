@@ -35,10 +35,12 @@ internal sealed class WriteGate
 
     private static TaskCompletionSource NewHoldSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task? _holderTurn;
-    // A local production can lend the connection without ending its scheduling turn. Only an
-    // uploaded artifact for another repository may borrow it, never another build or retention.
-    private string? _lendingRepository;
-    private long? _lendingRunId;
+    // A closing window stops new loans but the borrower keeps its protection until Release.
+    private WriterLoan? _window;
+    private WriterLoan? _loan;
+    private bool _maintenanceLent;
+    private DateTimeOffset? _maintenanceStarted;
+    private TimeSpan _maintenanceHeld;
     private Task? _borrower;
     private TaskCompletionSource? _returned;
     private bool _holderIsPriority;
@@ -112,8 +114,13 @@ internal sealed class WriteGate
         string? defaultRepository = null, DefaultWriteTurn? defaultTurn = null) =>
         Queue(cancellationToken, priority, expedited, refresh, defaultRepository, defaultTurn, null);
 
+    // Only bounded snapshot deletion and completed-status pruning opt in. Ordinary priority
+    // writes (including the retention tail) still require their own turn.
+    internal Task WaitForMaintenanceAsync(CancellationToken cancellationToken) =>
+        Queue(cancellationToken, true, false, false, null, null, null, maintenance: true);
+
     private Task Queue(CancellationToken cancellationToken, bool priority, bool expedited, bool refresh,
-        string? defaultRepository, DefaultWriteTurn? defaultTurn, string? publishRepository)
+        string? defaultRepository, DefaultWriteTurn? defaultTurn, string? publishRepository, bool maintenance = false)
     {
         if (cancellationToken.IsCancellationRequested)
             return Task.FromCanceled(cancellationToken);
@@ -128,10 +135,8 @@ internal sealed class WriteGate
                 granted.SetResult();
                 return granted.Task;
             }
-            waiter = new Waiter(priority, expedited || refresh, defaultRepository, _defaultGrants, defaultTurn, publishRepository);
+            waiter = new Waiter(priority, expedited || refresh, defaultRepository, _defaultGrants, defaultTurn, publishRepository, maintenance);
             waiter.Node = (priority ? _priority : refresh ? _refresh : expedited ? _expedited : _normal).AddLast(waiter);
-            if (publishRepository != null)
-                TryLendLocked();
             // Registered under the lock, so a grant (Release disposes it after taking the lock) can never run before it
             // is assigned. A token cancelled in the meantime runs Cancel inline (the lock is re-entrant).
             if (cancellationToken.CanBeCanceled)
@@ -140,6 +145,8 @@ internal sealed class WriteGate
                 if (waiter.Node is null)
                     waiter.Registration.Dispose();
             }
+            if (publishRepository != null || maintenance)
+                TryLendLocked();
         }
         return waiter.Turn.Task;
     }
@@ -160,7 +167,13 @@ internal sealed class WriteGate
                 throw new SemaphoreFullException("The write gate was released more often than it was taken.");
             if (_borrower != null)
             {
+                if (_maintenanceStarted is { } started)
+                {
+                    _maintenanceHeld += _time.GetUtcNow() - started;
+                    _maintenanceStarted = null;
+                }
                 _borrower = null;
+                _loan = null;
                 _returned!.SetResult();
                 _returned = null;
                 TryLendLocked();
@@ -296,6 +309,7 @@ internal sealed class WriteGate
         _holderJobId = null;
         _holderIsExpedited = !priority && expedited;
         _holderSince = _time.GetUtcNow();
+        _maintenanceHeld = TimeSpan.Zero;
         if (priority)
             return;
         _priorityBurst = TimeSpan.Zero;
@@ -305,14 +319,15 @@ internal sealed class WriteGate
 
     // Open only outside a transaction, with no live readers. Closing stops new loans and ALWAYS
     // waits for the borrower, even on cancellation or an exception in the local worker.
-    internal IAsyncDisposable AllowExternalPublish(Task turn, string repository, Action checkLease, long? runId = null)
+    internal IAsyncDisposable AllowExternalPublish(Task turn, string repository, Action checkLease, long? runId = null,
+        IReadOnlySet<long>? providerRepositories = null)
     {
         lock (_lock)
         {
-            if (!_held || _holderTurn != turn || _borrower != null || _lendingRepository != null)
+            if (!_held || _holderTurn != turn || _borrower != null || _window != null)
                 throw new InvalidOperationException("Only the local writer can lend its turn.");
-            _lendingRepository = repository;
-            _lendingRunId = runId;
+            _window = new WriterLoan(repository, runId, providerRepositories);
+            _maintenanceLent = false;
             TryLendLocked();
             return new PublishWindow(this, checkLease);
         }
@@ -325,7 +340,7 @@ internal sealed class WriteGate
             Task? returned;
             lock (gate._lock)
             {
-                gate._lendingRepository = null;
+                gate._window = null;
                 returned = gate._returned?.Task;
             }
             if (returned != null) await returned.ConfigureAwait(false);
@@ -333,26 +348,39 @@ internal sealed class WriteGate
         }
     }
 
-    // Called both when a checkpoint opens and when an upload arrives during catalog-free work.
-    // These waiters are non-cancellable resumes. Their continuations always run outside the lock.
+    // Uploads always have first choice. Admit at most one maintenance batch per checkpoint.
+    // Across a production, stop granting maintenance once it has used 5% of elapsed time
+    // (one batch can cross the threshold). Long builds keep earning time as they progress.
     private void TryLendLocked()
     {
-        if (_lendingRepository == null || _borrower != null || _priority.Count == 0) return;
-        var next = _priority.FirstOrDefault(w => w.PublishRepository != null && w.PublishRepository != _lendingRepository);
+        if (_window is not { } window || _borrower != null || _priority.Count == 0) return;
+        var next = _priority.FirstOrDefault(w => w.PublishRepository != null && w.PublishRepository != window.Repository);
+        if (next == null && !_maintenanceLent && _maintenanceHeld <= (_time.GetUtcNow() - _holderSince) / 20)
+            next = _priority.FirstOrDefault(w => w.Maintenance);
         if (next == null) return;
+        if (next.Maintenance)
+        {
+            _maintenanceLent = true;
+            _maintenanceStarted = _time.GetUtcNow();
+        }
         _priority.Remove(next.Node!);
         next.Node = null;
+        // A racing cancellation sees the detached node. Never wait for its callback under _lock.
+        next.Registration.Unregister();
         _borrower = next.Turn.Task;
+        _loan = window;
         _returned = NewHoldSignal();
         next.Turn.SetResult();
     }
 
-    // Closing a window clears the repository to stop new loans, but its run still owns
-    // pending rows until the current borrower returns. Each new window sets its own ID.
-    internal long? LendingRunId
+    internal sealed record WriterLoan(string Repository, long? RunId, IReadOnlySet<long>? ProviderRepositories);
+
+    internal WriterLoan? CurrentLoan
     {
-        get { lock (_lock) return _borrower == null ? null : _lendingRunId; }
+        get { lock (_lock) return _loan; }
     }
+
+    internal long? LendingRunId => CurrentLoan?.RunId;
 
     internal bool IsBorrowed(Task turn)
     {
@@ -398,7 +426,7 @@ internal sealed class WriteGate
     {
         lock (_lock)
             return _held && turn is not null &&
-                ReferenceEquals(turn, _borrower ?? (_lendingRepository == null ? _holderTurn : null));
+                ReferenceEquals(turn, _borrower ?? (_window == null ? _holderTurn : null));
     }
 
     private void Cancel(Waiter waiter)
@@ -415,8 +443,9 @@ internal sealed class WriteGate
     }
 
     private sealed class Waiter(bool priority, bool expedited, string? repository, long queuedAfterGrant, DefaultWriteTurn? defaultTurn,
-        string? publishRepository)
+        string? publishRepository, bool maintenance)
     {
+        public bool Maintenance { get; } = maintenance;
         public string? PublishRepository { get; } = publishRepository;
         public string? Repository { get; } = repository;
         public DefaultWriteTurn? DefaultTurn { get; } = defaultTurn;

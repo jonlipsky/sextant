@@ -109,6 +109,66 @@ public class WriteGatePriorityTests
     }
 
     [TestMethod]
+    public async Task WaitingUploadBorrowsFirst_ThenOnlyOneMaintenanceBatchPerCheckpointWithinBuildBudget()
+    {
+        var clock = new ManualClock();
+        var gate = new WriteGate(clock);
+        var upload = gate.WaitAsync();
+        await upload;
+        gate.Release();
+        var local = gate.WaitAsync();
+        await local;
+        var first = gate.WaitForMaintenanceAsync(default);
+        var second = gate.WaitForMaintenanceAsync(default);
+        var publish = gate.ResumeAsync(upload, publishRepository: "other");
+        var window = gate.AllowExternalPublish(local, "local", () => { }, 17);
+        await publish.WaitAsync(Settle);
+        Assert.IsFalse(first.IsCompleted);
+        gate.Release();
+        await first.WaitAsync(Settle);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        gate.Release();
+        Assert.IsFalse(second.IsCompleted);
+        await window.DisposeAsync();
+
+        await gate.AllowExternalPublish(local, "local", () => { }).DisposeAsync();
+        Assert.IsFalse(second.IsCompleted, "The first second exhausted the short build's allowance.");
+        clock.Advance(TimeSpan.FromSeconds(20));
+        var close = gate.AllowExternalPublish(local, "local", () => { }, 18).DisposeAsync().AsTask();
+        await second.WaitAsync(Settle);
+        Assert.IsFalse(close.IsCompleted);
+        Assert.AreEqual("local", gate.CurrentLoan!.Repository);
+        Assert.AreEqual(18L, gate.LendingRunId);
+        gate.Release();
+        await close.WaitAsync(Settle);
+        Assert.IsTrue(gate.Owns(local));
+        gate.Release();
+    }
+
+    [TestMethod]
+    public async Task MaintenanceCancellationDetachesOnlyQueuedLoans()
+    {
+        var gate = new WriteGate();
+        var local = gate.WaitAsync();
+        await local;
+        using var cancelled = new CancellationTokenSource();
+        var gone = gate.WaitForMaintenanceAsync(cancelled.Token);
+        cancelled.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => gone);
+        await using (gate.AllowExternalPublish(local, "local", () => { }))
+        {
+            using var granted = new CancellationTokenSource();
+            var turn = gate.WaitForMaintenanceAsync(granted.Token);
+            granted.Cancel();
+            await turn.WaitAsync(Settle);
+            Assert.IsTrue(gate.Owns(turn));
+            gate.Release();
+        }
+        Assert.AreEqual(0, gate.PriorityWaiters);
+        gate.Release();
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task ClosingWindowOnCancellationWaitsForUploadAndRechecksLease(bool lost)
@@ -431,6 +491,127 @@ public class WriteGatePriorityTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => timer.WriteAsync<int>(
             h.Service, () => throw new InvalidOperationException("boom"), _ => { }, CancellationToken.None));
         Assert.AreEqual(1, gate.CurrentCount, "a failure releases the gate");
+    }
+
+    [TestMethod]
+    public async Task ScheduledLoansDeleteOtherSnapshots_KeepLenderAndProvidersAndResumeDeferredWorkOnRelease()
+    {
+        await using var h = await Harness.StartAsync(NoLoop() with { BranchIdleRetireDays = 0, RetentionHourUtc = 0 });
+        long Seed(string repo, string commit) => ServiceTestFixtures.PublishComplete(h.Db, ServiceTestFixtures.Request(repo, commit));
+        var ancestor = Seed(Repo, "base");
+        var local = Seed("https://github.com/ACME/P0.git", "previous");
+        // A provider pin can reuse an ordinary primary snapshot before the dependency edge exists.
+        var provider = Seed("https://github.com/acme/library", "pin");
+        var staged = Seed("https://github.com/acme/staged", "pending");
+        var first = Seed(Repo, "old1");
+        var second = Seed(Repo, "old2");
+        for (var i = 0; i < 3; i++) Seed(Repo, $"kept{i}");
+        var conn = h.Db.GetConnection();
+        var snapshots = new SnapshotStore(conn);
+        var providerRepo = snapshots.GetById(provider)!.RepositoryId;
+        var run = new IndexRunStore(conn).BeginRun("full", 1);
+        snapshots.RestageForRun(staged, run);
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE snapshots SET base_snapshot_id = @base WHERE id = @local;";
+            cmd.Parameters.AddWithValue("@base", ancestor);
+            cmd.Parameters.AddWithValue("@local", local);
+            cmd.ExecuteNonQuery();
+        }
+        var text = "not yet mapped"u8.ToArray();
+        var hash = System.Security.Cryptography.SHA256.HashData(text);
+        h.Service.SourceTexts.Put(hash, text);
+        h.Service.EnableWriterTurnGuardForTesting();
+        var holder = h.Produce(0);
+        await h.Worker.WaitForStartAsync("p0");
+        var tick = h.Service.RunMaintenanceTickAsync();
+        async Task Checkpoint()
+        {
+            await WaitUntilAsync(() => h.Service.WriteGateForTesting.PriorityWaiters == 1);
+            await h.Worker.Checkpoint!(run, new HashSet<long> { providerRepo }).DisposeAsync().AsTask().WaitAsync(Settle);
+        }
+        using var reader = h.Db.CreateReadOnlyConnection();
+        var view = new SnapshotStore(reader);
+        await Checkpoint();
+        Assert.IsNull(view.GetById(first));
+        Assert.IsNotNull(view.GetById(second), "A burst must not run on a loan.");
+        await Checkpoint();
+        Assert.IsNull(view.GetById(second));
+        await Checkpoint(); // Only temporarily protected candidates remain.
+        Assert.IsFalse(holder.IsCompleted);
+        Assert.IsFalse(tick.IsCompleted);
+        foreach (var id in new[] { ancestor, local, provider })
+            Assert.AreEqual(SnapshotStatus.Complete, view.GetById(id)!.Status);
+        Assert.AreEqual(SnapshotStatus.Pending, view.GetById(staged)!.Status);
+        Assert.IsNotNull(h.Service.SourceTexts.TryGet(hash), "Global text sweeping must wait for a regular turn.");
+        h.Worker.ReleaseAll();
+        await holder.WaitAsync(Settle);
+        var report = (await tick.WaitAsync(Settle)).RetentionReport!;
+        Assert.AreEqual(5, report.SnapshotsDeleted);
+        Assert.IsNull(view.GetById(local), "The loan must not discard deferred plan entries.");
+        Assert.IsNull(view.GetById(provider));
+        Assert.IsNotNull(view.GetById(staged));
+        Assert.AreEqual(0, h.Service.WriterTraceViolationsForTesting);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task DeadlineDuringBuildReportsOnlyCommittedLoans_AndKeepsTheDayOpen(bool otherRepository)
+    {
+        await using var h = await Harness.StartAsync(NoLoop() with { BranchIdleRetireDays = 0, RetentionHourUtc = 0 });
+        h.Service.ScheduledRetentionAuditWait = TimeSpan.Zero;
+        var repo = otherRepository ? Repo : "https://github.com/acme/p0";
+        for (var i = 0; i < 5; i++)
+            ServiceTestFixtures.PublishComplete(h.Db, ServiceTestFixtures.Request(repo, $"old{i}"));
+        var holder = h.Produce(0);
+        await h.Worker.WaitForStartAsync("p0");
+        var tick = h.Service.RunMaintenanceTickAsync();
+        await WaitUntilAsync(() => h.Service.WriteGateForTesting.PriorityWaiters == 1);
+        await h.Worker.Checkpoint!(null).DisposeAsync().AsTask().WaitAsync(Settle);
+        await WaitUntilAsync(() => h.Service.WriteGateForTesting.PriorityWaiters == 1);
+        h.Clock.Advance(h.Service.MaintenanceStepLimitForTesting + TimeSpan.FromSeconds(1));
+        var report = (await tick.WaitAsync(Settle)).RetentionReport!;
+        Assert.IsFalse(holder.IsCompleted);
+        Assert.AreEqual(otherRepository ? 1 : 0, report.SnapshotsDeleted);
+        Assert.AreEqual(otherRepository ? 1 : 2, report.EligibleSnapshotsRemaining);
+        Assert.AreEqual(otherRepository ? "time_budget" : "starved", report.StopReason);
+        Assert.AreEqual(0, h.Service.WriteGateForTesting.PriorityWaiters);
+        h.Worker.ReleaseAll();
+        await holder.WaitAsync(Settle);
+        var next = await h.Service.RunMaintenanceTickAsync().WaitAsync(Settle);
+        Assert.AreEqual("ran", next.Retention);
+        Assert.AreEqual(report.EligibleSnapshotsRemaining, next.RetentionReport!.SnapshotsDeleted);
+    }
+
+    [TestMethod]
+    public async Task OverdueRefreshHistoryBorrowsWhileRetentionStillWaitsForItsTurn()
+    {
+        await using var h = await Harness.StartAsync(NoLoop() with { BranchIdleRetireDays = 0, RetentionHourUtc = 0 });
+        var conn = h.Db.GetConnection();
+        var repo = new SnapshotStore(conn).EnsureRepository(Repo, 1);
+        using (var seed = conn.CreateCommand())
+        {
+            seed.CommandText = """
+                INSERT INTO completed_refresh_admissions VALUES ('old', @repo, 'main', 1, 1, 'old');
+                INSERT INTO completed_refresh_admissions VALUES ('recent', @repo, 'main', @now, 2, 'new');
+                """;
+            seed.Parameters.AddWithValue("@repo", repo);
+            seed.Parameters.AddWithValue("@now", h.Clock.GetUtcNow().ToUnixTimeMilliseconds());
+            seed.ExecuteNonQuery();
+        }
+        var holder = h.Produce(0);
+        await h.Worker.WaitForStartAsync("p0");
+        var tick = h.Service.RunMaintenanceTickAsync();
+        await WaitUntilAsync(() => h.Service.WriteGateForTesting.PriorityWaiters == 2);
+        await h.Worker.Checkpoint!(null).DisposeAsync().AsTask().WaitAsync(Settle);
+        Assert.IsFalse(tick.IsCompleted, "Global tail work cannot borrow.");
+        using var reader = h.Db.CreateReadOnlyConnection();
+        using var probe = reader.CreateCommand();
+        probe.CommandText = "SELECT group_concat(admission_id) FROM completed_refresh_admissions;";
+        Assert.AreEqual("recent", probe.ExecuteScalar());
+        h.Worker.ReleaseAll();
+        await Task.WhenAll(holder, tick).WaitAsync(Settle);
     }
 
     [TestMethod]
@@ -822,6 +1003,7 @@ public class WriteGatePriorityTests
         private readonly Dictionary<string, TaskCompletionSource> _holds = [];
         private readonly List<string> _started = [];
 
+        public EnsureSnapshotRequest.WriterCheckpoint? Checkpoint { get; private set; }
         public Func<int> RetireAudits { get; set; } = () => 0;
         public Dictionary<string, int> RetiresAuditedWhenStarted { get; } = [];
 
@@ -872,6 +1054,7 @@ public class WriteGatePriorityTests
             Task gate;
             lock (_lock)
             {
+                Checkpoint = request.AllowExternalPublish;
                 _started.Add(key);
                 RetiresAuditedWhenStarted[key] = audits;
                 gate = _releaseAll ? Task.CompletedTask : Hold(key).Task;

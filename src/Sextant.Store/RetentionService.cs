@@ -250,7 +250,17 @@ public sealed class RetentionPlan
         return excluded;
     }
 
-    internal long? PeekSnapshot() => _snapshotCursor < _snapshots.Count ? _snapshots[_snapshotCursor] : null;
+    internal long? PeekSnapshot(int offset = 0) =>
+        _snapshotCursor + offset < _snapshots.Count ? _snapshots[_snapshotCursor + offset] : null;
+
+    // Only reorder unprocessed candidates. A rollback restores the cursor and leaves every
+    // candidate available, including the ones temporarily protected by a writer loan.
+    internal void PromoteSnapshot(int offset)
+    {
+        var index = _snapshotCursor + offset;
+        (_snapshots[_snapshotCursor], _snapshots[index]) = (_snapshots[index], _snapshots[_snapshotCursor]);
+    }
+
     internal void AdvanceSnapshot() => _snapshotCursor++;
     internal RetentionGeneration? PeekRun() => _runCursor < _runs.Count ? _runs[_runCursor] : null;
     internal void AdvanceRun() => _runCursor++;
@@ -756,10 +766,12 @@ public sealed class RetentionService
     /// direct checks (still not pending, on the servable generation, pointed at by a branch or open pull request, and
     /// nothing outside the candidate set reads it through a base or provider edge), skips any that fail, and deletes one
     /// project cascade of the first that passes. Interrupted cascades roll back the whole batch and the plan's position.
+    /// A non-null <paramref name="loanProtectedRepositories"/> restricts this batch to snapshot work
+    /// outside those repositories. A loan with no safe candidate returns zero batches and leaves the plan open.
     /// </summary>
     public RetentionReport ExecuteBatch(RetentionPlan plan, CancellationToken cancellationToken = default,
         TimeSpan? timeLimit = null, Action? beforeCommit = null, TimeSpan? passRemaining = null, TimeSpan? passLimit = null,
-        bool enforceUnitStart = true, bool tailOnly = false)
+        bool enforceUnitStart = true, bool tailOnly = false, IReadOnlySet<long>? loanProtectedRepositories = null)
     {
         var sinceCall = Stopwatch.StartNew();
         using var budget = new RetentionWorkBudget(_connection, timeLimit ?? BatchTimeLimit, cancellationToken);
@@ -797,12 +809,19 @@ public sealed class RetentionService
             var skipped = 0;
 
             // One project cascade at a time, never a whole multi-project snapshot in one transaction.
-            while (!tailOnly && plan.PeekSnapshot() is long id)
+            var offset = 0;
+            while (!tailOnly && plan.PeekSnapshot(offset) is long id)
             {
                 budget.Check();
-                var verdict = VerifySnapshotDeletable(id, plan, servableId, openPullRequests, protections, out var affected);
+                var verdict = VerifySnapshotDeletable(id, plan, servableId, openPullRequests, protections,
+                    loanProtectedRepositories, out var affected);
                 if (verdict != SnapshotVerdict.Deletable)
                 {
+                    if (loanProtectedRepositories != null)
+                    {
+                        offset++;
+                        continue;
+                    }
                     if (verdict == SnapshotVerdict.Protected) skipped++;
                     plan.AdvanceSnapshot();
                     continue;
@@ -819,6 +838,7 @@ public sealed class RetentionService
                         throw new UnitStartBudgetException();
                 }
                 // One unit always gets to finish, up to its own hard cap; a unit over the cap rolls back whole.
+                if (offset > 0) plan.PromoteSnapshot(offset);
                 var unitMark = plan.Mark();
                 // Bound the whole hold, including verification. A cold chunk retries smaller
                 // on the same plan instead of putting the snapshot aside for the day.
@@ -867,9 +887,15 @@ public sealed class RetentionService
                 break;
             }
 
+            // Never fall through to global ledger, API or orphan-file work on a loan, even
+            // when an interleaved slice drained the plan while we waited.
+            if (loanProtectedRepositories != null && projectsDeleted == 0 && snapshotsDeleted == 0 && chunkRowsDeleted == 0)
+                return plan.Report with { DryRun = false, MoreRemaining = true };
+
             // VerifyRunDeletable keeps ledger rows with any remaining snapshot references.
             var deletedRuns = new List<RetentionGeneration>();
-            var tailBatch = (tailOnly || plan.PeekSnapshot() is null) && projectsDeleted == 0 && snapshotsDeleted == 0;
+            var tailBatch = loanProtectedRepositories == null && (tailOnly || plan.PeekSnapshot() is null)
+                && projectsDeleted == 0 && snapshotsDeleted == 0;
             TailBatchInProgress = tailBatch;
             ProjectOrSnapshotDeletedInBatch = projectsDeleted > 0 || snapshotsDeleted > 0;
             if (tailBatch)
@@ -1291,7 +1317,7 @@ public sealed class RetentionService
     /// under this same transaction after verification, without withdrawing any sharing child.
     /// </summary>
     private SnapshotVerdict VerifySnapshotDeletable(long id, RetentionPlan plan, long? servableId, bool openPullRequests,
-        RetentionProtectionSet protections, out List<long> affected)
+        RetentionProtectionSet protections, IReadOnlySet<long>? loanProtectedRepositories, out List<long> affected)
     {
         affected = [];
         if (!SnapshotExists(id)) return SnapshotVerdict.Gone;
@@ -1304,7 +1330,7 @@ public sealed class RetentionService
             _budget?.Check();
             var current = frontier.Dequeue();
             if (!visited.Add(current)) continue;
-            if (!plan.SnapshotSet.Contains(current) || !IsUnprotectedNow(current, plan, servableId, openPullRequests, protections))
+            if (!plan.SnapshotSet.Contains(current) || !IsUnprotectedNow(current, plan, servableId, openPullRequests, protections, loanProtectedRepositories))
                 return SnapshotVerdict.Protected;
             affected.Add(current);
             foreach (var consumer in ConsumersOf(current)) frontier.Enqueue(consumer);
@@ -1337,7 +1363,7 @@ public sealed class RetentionService
         SELECT s.status, s.run_id,
                EXISTS (SELECT 1 FROM branches b WHERE b.snapshot_id = s.id),
                EXISTS (SELECT 1 FROM pull_request_snapshots p WHERE p.snapshot_id = s.id AND p.state = 'open'),
-               (SELECT r.status FROM index_runs r WHERE r.id = s.run_id)
+               (SELECT r.status FROM index_runs r WHERE r.id = s.run_id), s.repository_id
         FROM snapshots s WHERE s.id = @id;
         """;
 
@@ -1345,7 +1371,7 @@ public sealed class RetentionService
         SELECT s.status, s.run_id,
                EXISTS (SELECT 1 FROM branches b WHERE b.snapshot_id = s.id),
                0,
-               (SELECT r.status FROM index_runs r WHERE r.id = s.run_id)
+               (SELECT r.status FROM index_runs r WHERE r.id = s.run_id), s.repository_id
         FROM snapshots s WHERE s.id = @id;
         """;
 
@@ -1386,13 +1412,15 @@ public sealed class RetentionService
     private enum ClosureKind { HardWithPullRequests, Hard, Kept }
 
     private bool IsUnprotectedNow(long id, RetentionPlan plan, long? servableId, bool openPullRequests,
-        RetentionProtectionSet protections)
+        RetentionProtectionSet protections, IReadOnlySet<long>? loanProtectedRepositories)
     {
         using var cmd = _connection.CreateCommand();
         cmd.CommandText = openPullRequests ? UnprotectedNowWithPullRequestsSql : UnprotectedNowSql;
         cmd.Parameters.AddWithValue("@id", id);
         using var reader = cmd.ExecuteReader();
         if (!reader.Read()) return true;
+        // This runs for every consumer WithdrawAffectedPublication would change, not just its root.
+        if (loanProtectedRepositories?.Contains(reader.GetInt64(5)) == true) return false;
         if (reader.GetString(0) == SnapshotStatus.Pending) return false;
         long? runId = reader.IsDBNull(1) ? null : reader.GetInt64(1);
         // A candidate that changed generation since planning is no longer the candidate that was classified.

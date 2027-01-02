@@ -1924,16 +1924,15 @@ public sealed partial class SnapshotService : IDisposable
         {
             // Issue #148: the worker runs on the SERVICE lifetime, never a caller's token — a caller that
             // disconnects or times out must not throw away a long index run. Only shutdown cancels it.
-            if (_options.ExternalRepositories.Length > 0)
+            productionCancellation.ThrowIfCancellationRequested();
+            var localTurn = _writerTurn.Value!;
+            var repository = RemoteUrlIdentity.Normalize(request.RepositoryRemoteUrl);
+            workRequest = workRequest with
             {
-                productionCancellation.ThrowIfCancellationRequested();
-                var turn = _writerTurn.Value!;
-                var repository = RemoteUrlIdentity.Normalize(request.RepositoryRemoteUrl);
-                workRequest = workRequest with
-                {
-                    AllowExternalPublish = run => _writeGate.AllowExternalPublish(turn, repository, EnsureLeaseHeld, run)
-                };
-            }
+                // Maintenance can borrow even when external placement is disabled.
+                AllowExternalPublish = (run, providers) =>
+                    _writeGate.AllowExternalPublish(localTurn, repository, EnsureLeaseHeld, run, providers)
+            };
             _writeGate.RecordProduction(_writerTurn.Value, jobId);
             result = await ContinueOffWorkerStack(_worker.ProduceAsync(workRequest, hash, scratch, productionCancellation)).ConfigureAwait(false);
         }
@@ -3499,10 +3498,11 @@ public sealed partial class SnapshotService : IDisposable
         };
 
         // Runs a writer turn, splitting the time into the wait for the gate and the work under it.
-        public async Task<T> WriteAsync<T>(SnapshotService service, Func<Task<T>> work, Action<double> addWork, CancellationToken ct)
+        public async Task<T> WriteAsync<T>(SnapshotService service, Func<Task<T>> work, Action<double> addWork,
+            CancellationToken ct, bool allowLoan = false)
         {
             if (Priority)
-                return await WriteHeldAsync(service, work, addWork, ct).ConfigureAwait(false);
+                return await WriteHeldAsync(service, work, addWork, ct, allowLoan).ConfigureAwait(false);
 
             var asked = System.Diagnostics.Stopwatch.GetTimestamp();
             long entered = 0;
@@ -3527,7 +3527,8 @@ public sealed partial class SnapshotService : IDisposable
             }
         }
 
-        private async Task<T> WriteHeldAsync<T>(SnapshotService service, Func<Task<T>> work, Action<double> addWork, CancellationToken ct)
+        private async Task<T> WriteHeldAsync<T>(SnapshotService service, Func<Task<T>> work, Action<double> addWork,
+            CancellationToken ct, bool allowLoan)
         {
             if (!_holding)
             {
@@ -3538,7 +3539,8 @@ public sealed partial class SnapshotService : IDisposable
                 try
                 {
                     service.OfferPlan(WaitingPlan);
-                    var turn = service._writeGate.WaitAsync(ct, priority: true);
+                    var turn = allowLoan ? service._writeGate.WaitForMaintenanceAsync(ct)
+                        : service._writeGate.WaitAsync(ct, priority: true);
                     await turn.ConfigureAwait(false);
                     // Set before anything that could throw, so EndTurn always releases a granted turn.
                     _holding = true;
@@ -3567,7 +3569,7 @@ public sealed partial class SnapshotService : IDisposable
             finally
             {
                 addWork(System.Diagnostics.Stopwatch.GetElapsedTime(entered).TotalMilliseconds);
-                if (!completed || Burst <= TimeSpan.Zero || Time.GetUtcNow() - _holdStart >= Burst)
+                if (!completed || service._writeGate.IsBorrowed(_turn!) || Burst <= TimeSpan.Zero || Time.GetUtcNow() - _holdStart >= Burst)
                     EndTurn(service);
             }
         }
@@ -3729,6 +3731,7 @@ public sealed partial class SnapshotService : IDisposable
             pass.CancelAfter(execute ? limit : limit + DryRunGrace);
         var report = new RetentionReport { DryRun = !execute };
         var planning = true;
+        var waitingForRegularTurn = false;
         var passStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
@@ -3782,10 +3785,20 @@ public sealed partial class SnapshotService : IDisposable
             var batchPassBound = false;
             do
             {
+                var borrowed = false;
                 var batch = await timer.WriteAsync(this, () =>
                 {
                     pass.Token.ThrowIfCancellationRequested();
-                    if (timer.Priority && backlog && report.Batches > 0)
+                    waitingForRegularTurn = false;
+                    HashSet<long>? protectedRepositories = null;
+                    if (_writeGate.CurrentLoan is { } loan)
+                    {
+                        borrowed = true;
+                        protectedRepositories = loan.ProviderRepositories?.ToHashSet() ?? [];
+                        if (new SnapshotStore(_conn).GetRepositoryId(loan.Repository) is long repository)
+                            protectedRepositories.Add(repository);
+                    }
+                    if (!borrowed && timer.Priority && backlog && report.Batches > 0)
                     {
                         SweepBacklogTexts(new RetentionService(_conn, _options.Retention), pass.Token, limit, ref report);
                         backlog = false;
@@ -3804,10 +3817,21 @@ public sealed partial class SnapshotService : IDisposable
                                 actor: principal.Actor, detail: principal.Detail("execute_batch"));
                     }, passRemaining: remaining, passLimit: limit,
                     // Until the pass has deleted something its first unit always starts, however long planning took.
-                    enforceUnitStart: timer.Priority ? !SliceFitsAnotherChunk(remaining, report) : MadeRetentionProgress(report) || report.Oversized > 0, tailOnly: tailFirst));
-                }, ms => timer.DeleteMs += ms, pass.Token).ConfigureAwait(false);
-                tailFirst = reserveTail && plan.RemainingSnapshots > 0;
-                reserveTail = false;
+                    enforceUnitStart: timer.Priority ? !SliceFitsAnotherChunk(remaining, report) : MadeRetentionProgress(report) || report.Oversized > 0,
+                    tailOnly: !borrowed && tailFirst, loanProtectedRepositories: protectedRepositories));
+                }, ms => timer.DeleteMs += ms, pass.Token,
+                    allowLoan: !waitingForRegularTurn && plan.RemainingSnapshots > 0).ConfigureAwait(false);
+                if (borrowed)
+                {
+                    // Do not rescan an entirely protected backlog at every checkpoint. Wait
+                    // for a regular turn, keeping the plan available for interleaving.
+                    waitingForRegularTurn = batch.Batches == 0;
+                }
+                else
+                {
+                    tailFirst = reserveTail && plan.RemainingSnapshots > 0;
+                    reserveTail = false;
+                }
                 // A batch cut at its own cap while the pass still had time is not "the budget was spent" (issue #329).
                 if (batch.StopReason == "time_budget" && !batchPassBound)
                     batch = batch with { StopReason = "batch_budget" };
@@ -3927,7 +3951,12 @@ public sealed partial class SnapshotService : IDisposable
                     PlanComplete = false,
                     PlanMs = System.Diagnostics.Stopwatch.GetElapsedTime(passStarted).TotalMilliseconds
                 }
-                : report with { MoreRemaining = true, StopReason = "time_budget" };
+                : report with
+                {
+                    MoreRemaining = true,
+                    // A loan that could only inspect protected candidates made no usable turn.
+                    StopReason = waitingForRegularTurn && report.Batches == 0 ? StarvedStopReason : "time_budget"
+                };
         }
         return report;
     }
@@ -4430,16 +4459,17 @@ public sealed partial class SnapshotService : IDisposable
         }
     }
 
-    private async Task<T> WithWriteAsync<T>(Func<Task<T>> work, CancellationToken cancellationToken = default, bool priority = false)
+    private async Task<T> WithWriteAsync<T>(Func<Task<T>> work, CancellationToken cancellationToken = default,
+        bool priority = false, bool allowLoan = false)
     {
         // Counted like a control write's turn, so a retirement is never coalesced across another write (issue #158).
         Interlocked.Increment(ref _writeAdmissions);
         Interlocked.Increment(ref _ensureAdmissionBarrier);
         // A maintenance write (issue #333) takes the priority lane and records how long it waited, so starvation shows.
         var asked = System.Diagnostics.Stopwatch.GetTimestamp();
-        var turn = _writeGate.WaitAsync(cancellationToken, priority);
+        var turn = allowLoan ? _writeGate.WaitForMaintenanceAsync(cancellationToken) : _writeGate.WaitAsync(cancellationToken, priority);
         await turn.ConfigureAwait(false);
-        if (priority)
+        if (priority || allowLoan)
             _metrics.RecordMaintenanceWriterWait(System.Diagnostics.Stopwatch.GetElapsedTime(asked).TotalMilliseconds);
         try
         {

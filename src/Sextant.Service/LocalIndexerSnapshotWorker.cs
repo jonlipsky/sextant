@@ -414,7 +414,7 @@ public sealed class LocalIndexerSnapshotWorker(
                 // Issue #244: keep the indexed bytes, so the snapshot serves its own source text once the shared
                 // checkout has moved to another commit.
                 SourceTexts = sourceTexts,
-                LendWriterForRun = request.AllowExternalPublish is { } lend ? run => lend(run) : null
+                LendWriterWithProviders = request.AllowExternalPublish is { } lend ? (run, providers) => lend(run, providers) : null
             };
 
             // Timings only: the catalog-wide row count after publishing is the benchmark harness's, not the service's.
