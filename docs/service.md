@@ -2792,6 +2792,17 @@ their snapshots forever. A service-owned loop cleans them up.
   scheduled pass now runs its batches (snapshot units, tail, vacuum steps) in a loop inside ONE priority hold, each
   batch still committing and rolling back on its own, and releases at `SEXTANT_SERVICE_RETENTION_BURST_SECONDS`
   (default 120; `0` = release after every batch, the old behaviour) or when the pass is done, then queues again.
+- **Maintenance during local builds.** When a local build has no open catalog transaction or reader,
+  it can lend the writer during checkout, restore, load, coverage, and between indexing batches.
+  An uploaded artifact for another repository gets first choice. At most one maintenance batch runs
+  per checkpoint. Once maintenance has used more than 5% of the current turn's elapsed time, further
+  loans wait until the build has earned more time. A batch already running can finish.
+  Scheduled retention uses the usual 2 s snapshot batch target. It skips the build's repository and
+  every provider repository registered by that run, including candidates whose removal would
+  withdraw a snapshot in one of those repositories. They stay on the plan for a later turn.
+  Global file and source-text sweeps, generation and API history cleanup, and vacuum wait for a
+  regular writer turn. The bounded prune of expired refresh and settled intent history can also
+  borrow a checkpoint within the same tick deadline. No external worker configuration is needed.
 - **Retention between productions (#470).** A scheduled pass makes its plan available while waiting
   for the writer and between passes. After an actual default-branch production finishes, the holder
   spends up to `SEXTANT_SERVICE_RETENTION_INTERLEAVE_SECONDS` on that backlog before releasing the gate.

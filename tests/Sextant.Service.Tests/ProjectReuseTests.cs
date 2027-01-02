@@ -26,6 +26,8 @@ public class ProjectReuseTests
     [DataRow(true)]
     public async Task ChangedCommitMatchesCleanIndexBeforeAndAfterRetention(bool changeLibrary)
     {
+        // Keep file identities relative to the fixture even when the temp directory is inside a checkout.
+        Directory.CreateDirectory(Path.Combine(_root, ".git"));
         IndexDatabase shared = null!;
         long added = 0;
         await using var incremental = await StartAsync(db =>

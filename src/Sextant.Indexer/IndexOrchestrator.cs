@@ -64,13 +64,17 @@ public sealed class IndexOrchestrator
     /// <summary>
     /// The service can lend its single writer while the local run does no catalog work. Only the
     /// sequential consumer opens these scopes, outside transactions and with no live readers.
-    /// Disposal waits for any publish before the next catalog access, including on unwind.
+    /// Disposal waits for any borrower before the next catalog access, including on unwind.
     /// </summary>
     public Func<IAsyncDisposable>? LendWriter { get; init; }
 
     /// <summary>Like <see cref="LendWriter"/>, with the run ID whose staging rows the borrower
     /// must leave alone. Takes precedence when both callbacks are supplied.</summary>
     public Func<long, IAsyncDisposable>? LendWriterForRun { get; init; }
+
+    /// <summary>Also identifies repositories whose provider rows this run may reuse. The set
+    /// is stable until the loan returns. Takes precedence over the other lending callbacks.</summary>
+    public Func<long, IReadOnlySet<long>, IAsyncDisposable>? LendWriterWithProviders { get; init; }
 
     /// <summary>One non-generated document paired with its project's compilation, the unit of parallel
     /// per-document extraction. The semantic model is built inside the worker so each model is used on
@@ -224,7 +228,10 @@ public sealed class IndexOrchestrator
         using var session = _db.BeginWriteSession(
             detail: snapshotContext is null ? null : $"repository={snapshotContext.RepositoryRemoteUrl} branch={snapshotContext.BranchName} commit={snapshotContext.CommitSha}");
         Func<IAsyncDisposable>? lendWriter = LendWriterForRun is { } lend ? () => lend(runScope.RunId) : LendWriter;
-        // A checkpoint without a long computation still admits an already queued publish. Never
+        var providerRepositories = new HashSet<long>();
+        if (LendWriterWithProviders is { } lendWithProviders)
+            lendWriter = () => lendWithProviders(runScope.RunId, providerRepositories);
+        // A checkpoint without a long computation still admits an already queued borrower. Never
         // interrupt an open batch, including the final transaction that selects the snapshot.
         ValueTask YieldBetweenBatches() => LendIfIdle()?.DisposeAsync() ?? ValueTask.CompletedTask;
         // The session is a raw BEGIN on the shared connection: a publish that borrowed the writer while it
@@ -520,6 +527,9 @@ public sealed class IndexOrchestrator
         (long snapshotId, long repoId, bool complete) StageProviderSnapshot(SubmoduleInfo sub)
         {
             var providerRepoId = snapshotStore!.EnsureProviderRepository(sub.RemoteUrl, now);
+            // Provider edges are published much later. The pin can also resolve to an existing
+            // primary snapshot, so neither snapshot_dependencies nor is_provider is sufficient.
+            providerRepositories.Add(providerRepoId);
             var providerCommitId = snapshotStore.EnsureCommit(providerRepoId, sub.CommitSha, null, now);
             var providerIdentity = new SnapshotIdentity
             {

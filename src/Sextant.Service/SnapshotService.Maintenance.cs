@@ -282,7 +282,7 @@ public sealed partial class SnapshotService
     /// <summary>
     /// Runs one maintenance tick (issue #299): the idle-branch retire pass, the upstream-branch reconcile (issue #338),
     /// the inactive-repository reclaim, then the scheduled retention pass when it is
-    /// due and the writer is free. The loop calls it every <see cref="MaintenancePolicy.Interval"/>; ticks never overlap
+    /// due. The loop calls it every <see cref="MaintenancePolicy.Interval"/>; ticks never overlap
     /// (a call made while one runs waits for it).
     /// </summary>
     public async Task<MaintenanceTickReport> RunMaintenanceTickAsync(CancellationToken cancellationToken = default)
@@ -331,26 +331,15 @@ public sealed partial class SnapshotService
                     $"failed {reclaim.Failed}) in {reclaim.DurationMs:F0} ms.");
             }
 
-            var report = await RunScheduledRetentionIfDueAsync(idle, cancellationToken).ConfigureAwait(false);
-            if (_writeGate.CurrentCount == 0)
-                DeferStep("refresh_status_prune", "writer busy");
-            else
-            {
-                using var step = BeginStep(cancellationToken);
-                try
-                {
-                    var completedRefreshAdmissionsPruned = await WithWriteAsync(
-                        () => Task.FromResult(new PendingRefreshStore(_conn).PruneCompleted(
-                            _timeProvider.GetUtcNow().AddDays(-7).ToUnixTimeMilliseconds())),
-                        step.Token).ConfigureAwait(false);
-                    if (completedRefreshAdmissionsPruned > 0)
-                        Log($"maintenance: pruned {completedRefreshAdmissionsPruned} completed refresh admission status row(s).");
-                }
-                catch (OperationCanceledException) when (step.TimedOut)
-                {
-                    DeferStep("refresh_status_prune", "completed admission statuses");
-                }
-            }
+            // A queued retention pass can use the entire tick waiting for turns. Give an
+            // overdue status prune its own chance at a checkpoint within that same deadline.
+            var retention = RunScheduledRetentionIfDueAsync(idle, cancellationToken);
+            var pruneWhileWaiting = !retention.IsCompleted && _writeGate.CurrentCount == 0;
+            if (pruneWhileWaiting)
+                await Task.WhenAll(retention, PruneRefreshStatusesAsync(cancellationToken)).ConfigureAwait(false);
+            var report = await retention.ConfigureAwait(false);
+            if (!pruneWhileWaiting)
+                await PruneRefreshStatusesAsync(cancellationToken).ConfigureAwait(false);
             // Rule 7 (#273): maintenance never dispatches retries; they start only from their own due-time wake.
             return report with { RepositoryReclaim = reclaim, UpstreamBranches = upstream, OrphanHandoversPruned = handoversPruned };
         }
@@ -681,6 +670,41 @@ public sealed partial class SnapshotService
         foreach (var aside in asides.Where(a => a.Target.Kind == "package folder"))
             RepositoryReclaimer.DeleteUsageRecord(aside.Target);
         return new ReclaimOutcome(asides, current.RemoteUrl, moveFailures);
+    }
+
+    private async Task PruneRefreshStatusesAsync(CancellationToken cancellationToken)
+    {
+        if (StepRemaining() == TimeSpan.Zero)
+        {
+            DeferStep("refresh_status_prune", "completed admission statuses");
+            return;
+        }
+        var cutoff = _timeProvider.GetUtcNow().AddDays(-7).ToUnixTimeMilliseconds();
+        var busy = _writeGate.CurrentCount == 0;
+        if (busy)
+        {
+            using var reader = OpenReadConnection();
+            using var probe = reader.CreateCommand();
+            probe.CommandText = """
+                SELECT EXISTS (SELECT 1 FROM completed_refresh_admissions WHERE completed_at < @cutoff)
+                    OR EXISTS (SELECT 1 FROM branch_intents WHERE state = 'settled' AND settled_at < @cutoff);
+                """;
+            probe.Parameters.AddWithValue("@cutoff", cutoff);
+            if ((long)probe.ExecuteScalar()! == 0) return;
+        }
+        using var step = BeginStep(cancellationToken);
+        try
+        {
+            // Both deletes are indexed, row-limited and restricted to settled history.
+            var count = await WithWriteAsync(() => Task.FromResult(new PendingRefreshStore(_conn).PruneCompleted(cutoff)),
+                step.Token, allowLoan: busy).ConfigureAwait(false);
+            if (count > 0)
+                Log($"maintenance: pruned {count} completed refresh admission status row(s).");
+        }
+        catch (OperationCanceledException) when (step.TimedOut)
+        {
+            DeferStep("refresh_status_prune", "completed admission statuses");
+        }
     }
 
     // Deletes the retired-head records older than MaintenancePolicy.RetiredHeadRetention: a branch idle-retired that long

@@ -254,12 +254,13 @@ public class ExternalLaneTests
             {
                 var hash = request.ToIdentity(options.DefaultConfigHash).Hash;
                 // Hold the first real indexer checkpoint AFTER registration committed pending rows.
-                IAsyncDisposable Checkpoint(long? run)
+                IAsyncDisposable Checkpoint(long? run, IReadOnlySet<long>? providers)
                 {
                     var row = staging.Task.IsCompleted ? null :
                         new SnapshotStore(db.GetConnection()).GetByIdentityHash(checkpointIdentity.Hash);
-                    var window = request.AllowExternalPublish!(run);
+                    var window = request.AllowExternalPublish!(run, providers);
                     if (row is not { Status: SnapshotStatus.Pending }) return window;
+                    if (sharedProvider) Assert.IsTrue(providers!.Contains(row.RepositoryId));
                     staging.SetResult(row);
                     return new HeldWindow(window, resume.Task.WaitAsync(ct));
                 }

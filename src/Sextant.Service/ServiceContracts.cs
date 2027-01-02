@@ -182,7 +182,9 @@ public sealed record EnsureSnapshotRequest
     // Set only on the in-process worker request. Dispose before touching the catalog again.
     // Checkout, restore and load have no index run yet.
     [JsonIgnore]
-    internal Func<long?, IAsyncDisposable>? AllowExternalPublish { get; init; }
+    internal WriterCheckpoint? AllowExternalPublish { get; init; }
+
+    internal delegate IAsyncDisposable WriterCheckpoint(long? runId, IReadOnlySet<long>? providerRepositories = null);
 
     /// <summary>
     /// Set by the host — never bound from the wire — for a caller that may not pick the repository's default
