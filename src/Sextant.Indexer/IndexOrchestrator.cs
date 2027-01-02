@@ -68,6 +68,10 @@ public sealed class IndexOrchestrator
     /// </summary>
     public Func<IAsyncDisposable>? LendWriter { get; init; }
 
+    /// <summary>Like <see cref="LendWriter"/>, with the run ID whose staging rows the borrower
+    /// must leave alone. Takes precedence when both callbacks are supplied.</summary>
+    public Func<long, IAsyncDisposable>? LendWriterForRun { get; init; }
+
     /// <summary>One non-generated document paired with its project's compilation, the unit of parallel
     /// per-document extraction. The semantic model is built inside the worker so each model is used on
     /// a single thread; the compilation is immutable and safely shared.</summary>
@@ -219,13 +223,13 @@ public sealed class IndexOrchestrator
             _profile.ConfigurationHash, _profile.Profile, (long)_profile.Features);
         using var session = _db.BeginWriteSession(
             detail: snapshotContext is null ? null : $"repository={snapshotContext.RepositoryRemoteUrl} branch={snapshotContext.BranchName} commit={snapshotContext.CommitSha}");
+        Func<IAsyncDisposable>? lendWriter = LendWriterForRun is { } lend ? () => lend(runScope.RunId) : LendWriter;
         // A checkpoint without a long computation still admits an already queued publish. Never
         // interrupt an open batch, including the final transaction that selects the snapshot.
-        ValueTask YieldBetweenBatches() => !session.IsOpen && LendWriter != null
-            ? LendWriter().DisposeAsync() : ValueTask.CompletedTask;
+        ValueTask YieldBetweenBatches() => LendIfIdle()?.DisposeAsync() ?? ValueTask.CompletedTask;
         // The session is a raw BEGIN on the shared connection: a publish that borrowed the writer while it
         // is open would write inside this run's transaction. Lend only while no batch is open.
-        IAsyncDisposable? LendIfIdle() => !session.IsOpen ? LendWriter?.Invoke() : null;
+        IAsyncDisposable? LendIfIdle() => !session.IsOpen ? lendWriter?.Invoke() : null;
 
         using var symbolInsert = symbolStore.CreateInsertCommand();
         using var referenceInsert = referenceStore.CreateInsertCommand();
@@ -1227,7 +1231,7 @@ public sealed class IndexOrchestrator
 
             await ParallelExtractionPipeline.RunAsync(
                 projectDescriptors, ExtractOne, PersistProject, _parallelism, cancellationToken,
-                LendWriter == null ? null : () => LendIfIdle()!);
+                lendWriter == null ? null : () => LendIfIdle()!);
             occurrenceWindows.ReleaseAll();
             skeletons = null;
         }

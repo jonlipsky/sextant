@@ -225,7 +225,7 @@ public sealed class LocalIndexerSnapshotWorker(
 
         bool resolved;
         CheckoutResolution resolution;
-        await using (request.AllowExternalPublish?.Invoke())
+        await using (request.AllowExternalPublish?.Invoke(null))
         using (timings.Phase(IndexPhaseNames.Checkout))
             resolved = checkoutProvider.TryResolve(request, out resolution);
         if (!resolved)
@@ -305,7 +305,7 @@ public sealed class LocalIndexerSnapshotWorker(
             {
                 // Restore BEFORE the load and while an unsatisfiable SDK pin is still neutralized, so the restore
                 // resolves the same SDK the load will. A failed or partial restore never fails the job.
-                await using (request.AllowExternalPublish?.Invoke())
+                await using (request.AllowExternalPublish?.Invoke(null))
                 using (timings.Phase(IndexPhaseNames.Restore))
                 {
                     var reuse = packagesDir is not null && packageCache?.RestoreStateDirectory(request.RepositoryRemoteUrl) is { } stateDir
@@ -325,7 +325,7 @@ public sealed class LocalIndexerSnapshotWorker(
                 // Under a time budget the union load stops opening projects at its deadline.
                 // Issue #267: count the BuildHost processes the load starts, and their memory, which the sandbox's
                 // own memory watchdog cannot see.
-                await using (request.AllowExternalPublish?.Invoke())
+                await using (request.AllowExternalPublish?.Invoke(null))
                 using (timings.Phase(IndexPhaseNames.Load))
                 using (var buildHosts = new ChildProcessSampler(ChildProcessSampler.BuildHostMarker))
                 {
@@ -383,7 +383,7 @@ public sealed class LocalIndexerSnapshotWorker(
             List<Sextant.Core.SdkPinOverride> pinOverrides;
             SnapshotCoverageBuilder.Result coverage;
             Dictionary<string, SnapshotCoverage> providerCoverage;
-            await using (request.AllowExternalPublish?.Invoke())
+            await using (request.AllowExternalPublish?.Invoke(null))
             using (timings.Phase(IndexPhaseNames.CoverageScan))
             {
                 var inventory = SnapshotCoverageBuilder.Inventory.Scan(checkoutDir);
@@ -414,7 +414,7 @@ public sealed class LocalIndexerSnapshotWorker(
                 // Issue #244: keep the indexed bytes, so the snapshot serves its own source text once the shared
                 // checkout has moved to another commit.
                 SourceTexts = sourceTexts,
-                LendWriter = request.AllowExternalPublish
+                LendWriterForRun = request.AllowExternalPublish is { } lend ? run => lend(run) : null
             };
 
             // Timings only: the catalog-wide row count after publishing is the benchmark harness's, not the service's.

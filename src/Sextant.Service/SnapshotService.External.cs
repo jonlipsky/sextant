@@ -198,7 +198,8 @@ public sealed partial class SnapshotService
                 run.IndexingProfile, run.Features);
             var (sid, existing, _) = snapshots.BeginPending(identity, repo, commit, runId, now);
             if (existing) return null;
-            var targets = providers.Select(p => p.Stage(snapshots, identity, runId, now)).ToArray();
+            var lendingRun = _writeGate.LendingRunId;
+            var targets = providers.Select(p => p.Stage(_conn, snapshots, identity, runId, now, lendingRun)).ToArray();
             // A fresh provider can be selected by other, locally built parents. Only store
             // it under the service's reuse key when the toolchain and capability agree.
             if (targets.FirstOrDefault(p => !p.Reused) is { } fresh &&

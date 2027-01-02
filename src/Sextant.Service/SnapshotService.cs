@@ -1931,7 +1931,7 @@ public sealed partial class SnapshotService : IDisposable
                 var repository = RemoteUrlIdentity.Normalize(request.RepositoryRemoteUrl);
                 workRequest = workRequest with
                 {
-                    AllowExternalPublish = () => _writeGate.AllowExternalPublish(turn, repository, EnsureLeaseHeld)
+                    AllowExternalPublish = run => _writeGate.AllowExternalPublish(turn, repository, EnsureLeaseHeld, run)
                 };
             }
             _writeGate.RecordProduction(_writerTurn.Value, jobId);
